@@ -8,6 +8,7 @@ from typer.testing import CliRunner
 
 from dsync.cli import app
 from dsync.inventory import InventoryError, initialize, marker, scan
+from dsync.sync import _rsync_command
 
 runner = CliRunner()
 
@@ -15,6 +16,7 @@ runner = CliRunner()
 @pytest.fixture(autouse=True)
 def separate_test_filesystems(monkeypatch):
     monkeypatch.setattr("dsync.sync._device", lambda path: hash(str(Path(path).resolve())))
+    monkeypatch.setattr("dsync.sync._filesystem", lambda path: ("ext4", "/dev/test"))
 
 
 def invoke(*args: str, exit_code: int = 0, input: str | None = None):
@@ -140,6 +142,20 @@ def test_sync_refuses_two_roots_on_same_filesystem(tmp_path, monkeypatch):
     monkeypatch.setattr("dsync.sync._device", lambda _path: 1)
     result = invoke("sync", str(source), str(target), exit_code=1)
     assert "same filesystem" in result.output
+
+
+def test_drvfs_sync_uses_checksums_without_requesting_file_times(tmp_path, monkeypatch):
+    source, target = drives(tmp_path)
+    monkeypatch.setattr(
+        "dsync.sync._filesystem",
+        lambda path: ("9p", "D:\\") if Path(path) == target else ("9p", "C:\\"),
+    )
+
+    command = _rsync_command(source, target, apply=True, checksum=False, delete=False, verify=True)
+
+    assert "-r" in command
+    assert "-rt" not in command
+    assert "--checksum" in command
 
 
 def test_verify_json_report_and_missing_file_failure(tmp_path):

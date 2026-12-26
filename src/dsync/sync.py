@@ -25,6 +25,16 @@ def _device(path: Path) -> int:
     return os.stat(path).st_dev
 
 
+def _filesystem(path: Path) -> tuple[str, str]:
+    completed = subprocess.run(
+        ["findmnt", "--target", str(path), "--noheadings", "--output", "FSTYPE,SOURCE"],
+        text=True,
+        capture_output=True,
+    )
+    fields = completed.stdout.strip().split(maxsplit=1)
+    return (fields + ["", ""])[:2] if completed.returncode == 0 else ("", "")
+
+
 def _rsync_command(source: Path, target: Path, *, apply: bool, checksum: bool,
                    delete: bool, verify: bool) -> list[str]:
     if not shutil.which("rsync"):
@@ -39,12 +49,18 @@ def _rsync_command(source: Path, target: Path, *, apply: bool, checksum: bool,
         raise SyncError("Refusing to synchronize roots with the same dsync drive marker.")
     source_arg = str(source.resolve()).rstrip("/") + "/"
     target_arg = str(target.resolve()).rstrip("/") + "/"
-    command = ["rsync", "-rt", "--modify-window=2", "--itemize-changes", "--human-readable",
+    target_type, target_fs_path = _filesystem(target)
+    drvfs = target_type == "9p" and (
+        ":" in target_fs_path or target_fs_path.startswith("\\\\")
+    )
+    archive_flags = "-r" if drvfs else "-rt"
+    command = ["rsync", archive_flags, "--itemize-changes", "--human-readable",
                "--protect-args", "--exclude=/.dsync/"]
     if not apply:
         command.extend(["--dry-run", "--verbose"])
-    if checksum:
+    if checksum or drvfs:
         command.append("--checksum")
+    command.append("--modify-window=2")
     if verify:
         command.append("--partial")
     if delete:

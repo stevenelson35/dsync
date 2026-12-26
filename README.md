@@ -110,6 +110,8 @@ Exit status `2` means a file was changed or disappeared since the previous inven
 - Each drive gets its own UUID marker; dsync refuses to synchronize roots whose markers are identical.
 - Symlinks and other non-regular files are skipped by both inventory and rsync.
 - Source and target must currently be on different filesystems.
+- On WSL DrvFS/Windows targets, dsync omits timestamp preservation and forces checksum comparison.
+  Windows drives do not always permit rsync to set file times, while content hashing remains reliable.
 
 For recovery, keep at least one drive offline/offsite, back up the psort state separately, and copy
 small `.dsync` inventories into cloud storage periodically.
