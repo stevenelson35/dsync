@@ -1,0 +1,19 @@
+[project]
+name = "dsync"
+version = "0.1.0"
+description = "Checksum-backed synchronization and verification for removable drives"
+requires-python = ">=3.12"
+dependencies = ["typer>=0.15"]
+
+[project.scripts]
+dsync = "dsync.cli:app"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

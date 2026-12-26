@@ -1,0 +1,115 @@
+# dsync
+
+Safe, checksum-backed synchronization for removable drives.
+
+dsync stores an identity marker and a SQLite inventory in `.dsync/` on every registered drive.
+It uses `rsync` for transfer, but keeps its own persistent SHA-256 inventory for fast incremental
+rescans and strong later verification. It does not stage a laptop copy.
+
+## Requirements
+
+- Python 3.12+
+- [`uv`](https://docs.astral.sh/uv/)
+- `rsync`
+
+## Install
+
+```sh
+git clone git@github.com:stevenelson35/dsync.git
+cd dsync
+uv sync
+```
+
+## Register drives
+
+Register each physical drive once. The root should be the top of the dataset, not necessarily the
+drive's filesystem root.
+
+```sh
+uv run dsync init /mnt/e/archive --name archive-a
+uv run dsync init /mnt/f/archive --name archive-b
+uv run dsync init /mnt/g/archive --name archive-c
+```
+
+Registering a copy from a cloned `.dsync` marker is unsafe. Mount each drive and initialize it
+independently so every drive has a unique identity.
+
+## Scan
+
+```sh
+uv run dsync scan /mnt/e/archive
+uv run dsync scan /mnt/f/archive
+```
+
+Normal scans reuse SHA-256 values when a file's size and nanosecond modification time are unchanged.
+Use `--full` periodically or after suspected corruption:
+
+```sh
+uv run dsync scan /mnt/e/archive --full
+uv run dsync scan /mnt/f/archive --full
+```
+
+## Compare
+
+```sh
+uv run dsync compare /mnt/e/archive /mnt/f/archive
+uv run dsync compare /mnt/e/archive /mnt/g/archive --paths
+```
+
+Exit status `2` means the inventories differ.
+
+## Synchronize
+
+Synchronization is always a dry run unless `--apply` is present:
+
+```sh
+uv run dsync sync /mnt/e/archive /mnt/f/archive
+uv run dsync sync /mnt/e/archive /mnt/f/archive --apply
+```
+
+Add `--checksum` for content-based transfer comparison:
+
+```sh
+uv run dsync sync /mnt/e/archive /mnt/f/archive --checksum
+```
+
+Deletion requires `--delete` and confirmation of the target drive's registered name:
+
+```sh
+uv run dsync sync /mnt/e/archive /mnt/f/archive --apply --delete
+```
+
+For a deliberate unattended operation:
+
+```sh
+uv run dsync sync /mnt/e/archive /mnt/f/archive --apply --delete --yes-delete
+```
+
+After an applied sync, dsync performs a full target scan and refuses to report success unless every
+source file exists with the expected SHA-256. If extras are allowed, the source and target are not
+required to match target-only files.
+
+## Verify
+
+```sh
+uv run dsync verify /mnt/f/archive
+uv run dsync verify /mnt/f/archive --full
+uv run dsync verify /mnt/f/archive --full --json ~/dsync-reports/archive-b.json
+```
+
+Exit status `2` means a file was changed or disappeared since the previous inventory.
+
+## Safety model
+
+- A source drive is never modified by `sync`.
+- `.dsync/` metadata is excluded from rsync.
+- rsync dry-run is the default.
+- `--apply` is required for copies.
+- Deletion requires an explicit target-name confirmation or `--yes-delete`.
+- A full SHA-256 scan verifies copied files after an applied sync.
+- Each drive gets its own UUID marker; dsync refuses to synchronize roots whose markers are identical.
+- Symlinks and other non-regular files are skipped by both inventory and rsync.
+- Source and target must currently be on different filesystems.
+
+For recovery, keep at least one drive offline/offsite, back up the psort state separately, and copy
+small `.dsync` inventories into cloud storage periodically.

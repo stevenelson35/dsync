@@ -1,0 +1,75 @@
+"""Safe rsync orchestration."""
+
+import shutil
+import os
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+
+from .compare import Differences
+from .inventory import marker
+
+
+class SyncError(Exception):
+    pass
+
+
+@dataclass
+class SyncResult:
+    command: list[str]
+    returncode: int
+    output: str
+
+
+def _device(path: Path) -> int:
+    return os.stat(path).st_dev
+
+
+def _rsync_command(source: Path, target: Path, *, apply: bool, checksum: bool,
+                   delete: bool, verify: bool) -> list[str]:
+    if not shutil.which("rsync"):
+        raise SyncError("rsync is not installed.")
+    marker(source)
+    marker(target)
+    if source.resolve() == target.resolve():
+        raise SyncError("Source and target resolve to the same directory.")
+    if _device(source) == _device(target):
+        raise SyncError("Source and target are currently on the same filesystem; mount separate drives.")
+    if marker(source)["id"] == marker(target)["id"]:
+        raise SyncError("Refusing to synchronize roots with the same dsync drive marker.")
+    source_arg = str(source.resolve()).rstrip("/") + "/"
+    target_arg = str(target.resolve()).rstrip("/") + "/"
+    command = ["rsync", "-rt", "--modify-window=2", "--itemize-changes", "--human-readable",
+               "--protect-args", "--exclude=/.dsync/"]
+    if not apply:
+        command.extend(["--dry-run", "--verbose"])
+    if checksum:
+        command.append("--checksum")
+    if verify:
+        command.append("--partial")
+    if delete:
+        command.append("--delete")
+    command.extend([source_arg, target_arg])
+    return command
+
+
+def run(source: Path, target: Path, *, apply: bool = False, checksum: bool = False,
+        delete: bool = False) -> SyncResult:
+    command = _rsync_command(source, target, apply=apply, checksum=checksum, delete=delete,
+                             verify=apply)
+    completed = subprocess.run(command, text=True, capture_output=True)
+    output = completed.stdout + completed.stderr
+    if completed.returncode:
+        raise SyncError(f"rsync failed with status {completed.returncode}:\n{output}")
+    return SyncResult(command, completed.returncode, output)
+
+
+def assert_synced(differences: Differences, *, delete: bool) -> None:
+    unresolved = differences.only_source + differences.different
+    if delete:
+        unresolved += differences.only_target
+    if unresolved:
+        raise SyncError(
+            f"Post-sync verification found {len(unresolved)} unresolved file(s). "
+            "Run a full scan and compare before treating the mirror as complete."
+        )
