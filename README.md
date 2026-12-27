@@ -89,6 +89,25 @@ After an applied sync, dsync performs a full target scan and refuses to report s
 source file exists with the expected SHA-256. If extras are allowed, the source and target are not
 required to match target-only files.
 
+## Batch inbox synchronization
+
+The repository's inbox helper registers missing markers, dry-runs each inbox from `E:` to `D:` and
+`F:`, and waits for confirmation before applying those copies:
+
+```sh
+scripts/sync_inboxes.sh
+```
+
+It processes `psort_inbox` followed by `psort_inbox_2` through `psort_inbox_13`. Use `--start` or
+`--end` to process a subset. For a deliberate unattended run, add `--yes-apply`; this still performs
+and displays both dry runs before applying:
+
+```sh
+scripts/sync_inboxes.sh --start 5 --end 8 --yes-apply
+```
+
+The helper never passes `--delete`, so files present only on `D:` or `F:` are retained.
+
 ## Verify
 
 ```sh
