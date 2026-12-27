@@ -1,6 +1,7 @@
 """Command line interface for dsync."""
 
 import json
+import sqlite3
 import time
 from pathlib import Path
 from typing import Annotated
@@ -8,10 +9,159 @@ from typing import Annotated
 import typer
 
 from . import inventory
+from .clone_compare import compare_set
+from .clones import CloneError, CloneRegistry
 from .compare import compare
 from .sync import SyncError, assert_synced, run
 
 app = typer.Typer(no_args_is_help=True, help="Safe checksum-backed removable-drive synchronization.")
+clones_app = typer.Typer(no_args_is_help=True, help="Manage portable clone-set definitions.")
+app.add_typer(clones_app, name="clones")
+
+
+def _registry() -> CloneRegistry:
+    return CloneRegistry(Path.home() / ".local" / "share" / "dsync" / "clones.sqlite3")
+
+
+@clones_app.command("create")
+def clones_create(name: str) -> None:
+    """Create an empty clone set."""
+    registry = _registry()
+    try:
+        registry.create(name)
+        typer.echo(f"Created clone set {name!r}.")
+    except CloneError as exc:
+        typer.secho(str(exc), fg="red", err=True)
+        raise typer.Exit(1) from exc
+    finally:
+        registry.close()
+
+
+@clones_app.command("add")
+def clones_add(name: str, root: Path, directory: Path) -> None:
+    """Add DIRECTORY inside a registered dsync ROOT."""
+    registry = _registry()
+    try:
+        registry.add_member(name, root, directory)
+        typer.echo(f"Added {directory} to {name!r}.")
+    except (CloneError, inventory.InventoryError, OSError) as exc:
+        typer.secho(str(exc), fg="red", err=True)
+        raise typer.Exit(1) from exc
+    finally:
+        registry.close()
+
+
+@clones_app.command("map")
+def clones_map(root: Path) -> None:
+    """Map a registered root to this computer."""
+    registry = _registry()
+    try:
+        drive_id = registry.map_drive(root)
+        typer.echo(f"Mapped {drive_id} to {root}.")
+    except (CloneError, inventory.InventoryError, OSError) as exc:
+        typer.secho(str(exc), fg="red", err=True)
+        raise typer.Exit(1) from exc
+    finally:
+        registry.close()
+
+
+@clones_app.command("list")
+def clones_list() -> None:
+    """List clone sets and their locally mapped roots."""
+    registry = _registry()
+    try:
+        for item in registry.sets():
+            typer.echo(item["name"])
+            for member in registry.members(item["name"]):
+                root = member["root"] or "(not mapped)"
+                typer.echo(f"  {member['drive_name']} [{member['drive_id']}]: {root} / {member['relative_path']}")
+    finally:
+        registry.close()
+
+
+@clones_app.command("compare")
+def clones_compare(
+    name: str,
+    full: Annotated[bool, typer.Option(help="Rehash all files rather than using cached checksums.")] = False,
+    paths: Annotated[bool, typer.Option(help="Print differing paths.")] = False,
+) -> None:
+    """Scan every member and compare regular files and directories."""
+    registry = _registry()
+    previous_label = ""
+    last_report = 0.0
+    latest = (0, 0, 0)
+
+    def report(label: str, checked: int, hashed: int, reused: int) -> None:
+        nonlocal previous_label, last_report, latest
+        now = time.monotonic()
+        if label != previous_label:
+            if previous_label:
+                typer.echo(f"{previous_label}: {latest[0]:,} files checked ({latest[1]:,} hashed, "
+                           f"{latest[2]:,} cached).")
+            typer.echo(f"Scanning {label} (total unknown until complete).")
+            previous_label, last_report = label, now
+        elif now - last_report >= 5:
+            typer.echo(f"{label}: {checked:,} files checked ({hashed:,} hashed, {reused:,} cached).")
+            last_report = now
+        latest = checked, hashed, reused
+
+    try:
+        comparison = compare_set(registry, name, full=full, progress=report)
+        if previous_label:
+            typer.echo(f"{previous_label}: {latest[0]:,} files checked ({latest[1]:,} hashed, "
+                       f"{latest[2]:,} cached).")
+        count = 0
+        for row in comparison.differences():
+            count += 1
+            if paths:
+                typer.echo(
+                    f"{row['path']}\t{row['present']}/{comparison.members} present; "
+                    f"{row['versions']} version(s)"
+                )
+                for detail in comparison.details(row["path"]):
+                    label = f"{detail['drive_name']} [{detail['drive_id'][:8]}]:{detail['relative_path']}"
+                    if detail["kind"] == "file":
+                        value = f"{detail['size']:,} bytes; SHA-256 {detail['digest']}"
+                    else:
+                        value = "directory" if detail["kind"] == "dir" else "missing"
+                    typer.echo(f"  {label}: {value}")
+        if count:
+            typer.echo(f"{count:,} differing path(s).")
+            raise typer.Exit(2)
+        typer.echo("No differences found during the scans.")
+    except (CloneError, sqlite3.Error) as exc:
+        typer.secho(str(exc), fg="red", err=True)
+        raise typer.Exit(1) from exc
+    finally:
+        registry.close()
+
+
+@clones_app.command("export")
+def clones_export(path: Path) -> None:
+    """Write clone-set definitions to a new portable JSON file."""
+    registry = _registry()
+    try:
+        registry.export_file(path)
+        typer.echo(f"Exported clone-set definitions to {path}.")
+    except (CloneError, OSError) as exc:
+        typer.secho(str(exc), fg="red", err=True)
+        raise typer.Exit(1) from exc
+    finally:
+        registry.close()
+
+
+@clones_app.command("import")
+def clones_import(path: Path) -> None:
+    """Import clone-set definitions without replacing conflicting local sets."""
+    registry = _registry()
+    try:
+        registry.import_file(path)
+        typer.echo(f"Imported clone-set definitions from {path}. Map the drives on this computer.")
+    except (CloneError, OSError) as exc:
+        typer.secho(str(exc), fg="red", err=True)
+        raise typer.Exit(1) from exc
+    finally:
+        registry.close()
 
 
 def _root(path: Path) -> Path:

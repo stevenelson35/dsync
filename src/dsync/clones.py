@@ -1,0 +1,196 @@
+"""Local clone-set registry, independent of computer-specific mount paths."""
+
+import json
+import os
+import sqlite3
+import uuid
+from pathlib import Path, PurePosixPath
+
+from .inventory import marker
+
+
+class CloneError(Exception):
+    pass
+
+
+class CloneRegistry:
+    def __init__(self, path: Path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.conn = sqlite3.connect(path)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA foreign_keys=ON")
+        self.conn.executescript("""
+            CREATE TABLE IF NOT EXISTS clone_sets (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL UNIQUE
+            );
+            CREATE TABLE IF NOT EXISTS members (
+                set_id TEXT NOT NULL REFERENCES clone_sets(id),
+                drive_id TEXT NOT NULL,
+                drive_name TEXT NOT NULL,
+                relative_path TEXT NOT NULL,
+                PRIMARY KEY (set_id, drive_id, relative_path)
+            );
+            CREATE TABLE IF NOT EXISTS mounts (
+                drive_id TEXT PRIMARY KEY,
+                root TEXT NOT NULL UNIQUE
+            );
+        """)
+
+    def close(self) -> None:
+        self.conn.close()
+
+    def create(self, name: str) -> str:
+        name = name.strip()
+        if not name:
+            raise CloneError("A clone set must have a name.")
+        set_id = uuid.uuid4().hex
+        try:
+            with self.conn:
+                self.conn.execute("INSERT INTO clone_sets VALUES (?, ?)", (set_id, name))
+        except sqlite3.IntegrityError as exc:
+            raise CloneError(f"Clone set {name!r} already exists.") from exc
+        return set_id
+
+    def get_set(self, name: str) -> sqlite3.Row:
+        row = self.conn.execute("SELECT id, name FROM clone_sets WHERE name = ?", (name,)).fetchone()
+        if row is None:
+            raise CloneError(f"Clone set {name!r} does not exist.")
+        return row
+
+    def map_drive(self, root: Path) -> str:
+        root = root.expanduser().resolve(strict=True)
+        info = marker(root)
+        with self.conn:
+            existing = self.conn.execute(
+                "SELECT root FROM mounts WHERE drive_id = ?", (info["id"],)
+            ).fetchone()
+            if existing and Path(existing["root"]) != root:
+                old_root = Path(existing["root"])
+                old_marker = old_root / ".dsync" / "drive.json"
+                if os.path.lexists(old_marker) and marker(old_root)["id"] == info["id"]:
+                    raise CloneError(
+                        f"Both {old_root} and {root} have the same drive marker; refusing to guess."
+                    )
+            try:
+                self.conn.execute(
+                    "INSERT INTO mounts VALUES (?, ?) ON CONFLICT(drive_id) DO UPDATE SET root=excluded.root",
+                    (info["id"], str(root)),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise CloneError(f"Path {root} is already mapped to a different drive.") from exc
+        return info["id"]
+
+    def add_member(self, name: str, root: Path, directory: Path) -> None:
+        row = self.get_set(name)
+        root, directory = root.expanduser().resolve(strict=True), directory.expanduser().resolve(strict=True)
+        if not directory.is_dir():
+            raise CloneError(f"Not a directory: {directory}")
+        try:
+            relative = directory.relative_to(root)
+        except ValueError as exc:
+            raise CloneError(f"{directory} is not inside registered root {root}.") from exc
+        if relative.parts and relative.parts[0] == ".dsync":
+            raise CloneError("The dsync metadata directory cannot be a clone member.")
+        info = marker(root)
+        for existing in self.members(name):
+            if existing["drive_id"] == info["id"]:
+                other = root / existing["relative_path"]
+            elif existing["root"]:
+                other = Path(existing["root"]) / existing["relative_path"]
+            else:
+                continue
+            other = other.resolve()
+            if directory == other or directory in other.parents or other in directory.parents:
+                raise CloneError("Clone members must not overlap.")
+        self.map_drive(root)
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO members VALUES (?, ?, ?, ?)",
+                (row["id"], info["id"], info["name"], relative.as_posix()),
+            )
+
+    def sets(self) -> list[sqlite3.Row]:
+        return self.conn.execute("SELECT id, name FROM clone_sets ORDER BY name").fetchall()
+
+    def members(self, name: str) -> list[sqlite3.Row]:
+        row = self.get_set(name)
+        return self.conn.execute(
+            """SELECT m.drive_id, m.drive_name, m.relative_path, p.root
+               FROM members m LEFT JOIN mounts p ON p.drive_id=m.drive_id
+               WHERE m.set_id=? ORDER BY m.drive_name, m.relative_path""", (row["id"],)
+        ).fetchall()
+
+    def export_file(self, path: Path) -> None:
+        data = {
+            "version": 1,
+            "sets": [
+                {"id": row["id"], "name": row["name"],
+                 "members": [
+                     {key: member[key] for key in ("drive_id", "drive_name", "relative_path")}
+                     for member in self.members(row["name"])
+                 ]}
+                for row in self.sets()
+            ],
+        }
+        with path.expanduser().open("x", encoding="utf-8") as stream:
+            json.dump(data, stream, indent=2)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+
+    def import_file(self, path: Path) -> None:
+        try:
+            data = json.loads(path.expanduser().read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise CloneError(f"Cannot read clone-set export {path}: {exc}") from exc
+        if not isinstance(data, dict) or data.get("version") != 1 or not isinstance(data.get("sets"), list):
+            raise CloneError("Invalid or unsupported clone-set export.")
+        validated = []
+        for item in data["sets"]:
+            if not isinstance(item, dict):
+                raise CloneError("Invalid clone set in export.")
+            set_id, name, members = item.get("id"), item.get("name"), item.get("members")
+            if not isinstance(set_id, str) or not set_id or not isinstance(name, str) or not name.strip():
+                raise CloneError("Invalid clone-set ID or name in export.")
+            if not isinstance(members, list):
+                raise CloneError("Invalid clone-set members in export.")
+            entries = []
+            for entry in members:
+                if not isinstance(entry, dict):
+                    raise CloneError("Invalid clone-set member in export.")
+                drive_id, drive_name, relative = (entry.get(k) for k in ("drive_id", "drive_name", "relative_path"))
+                if not all(isinstance(value, str) and value for value in (drive_id, drive_name, relative)):
+                    raise CloneError("Invalid drive or path in export.")
+                relative_path = PurePosixPath(relative)
+                if relative_path.is_absolute() or ".." in relative_path.parts or (
+                    relative_path.parts and relative_path.parts[0] == ".dsync"
+                ):
+                    raise CloneError(f"Unsafe clone-set path in export: {relative}")
+                for _, other_id, _, other_relative in entries:
+                    other = PurePosixPath(other_relative)
+                    if drive_id == other_id and (
+                        relative_path == other or relative_path in other.parents or other in relative_path.parents
+                    ):
+                        raise CloneError("Clone members on the same drive must not overlap.")
+                entries.append((set_id, drive_id, drive_name, relative_path.as_posix()))
+            validated.append((set_id, name, entries))
+        try:
+            with self.conn:
+                for set_id, name, entries in validated:
+                    old = self.conn.execute("SELECT id, name FROM clone_sets WHERE id=? OR name=?",
+                                            (set_id, name)).fetchall()
+                    if old:
+                        if len(old) != 1 or old[0]["id"] != set_id or old[0]["name"] != name:
+                            raise CloneError(f"Conflicting clone-set identity or name: {name!r}.")
+                        saved = self.conn.execute(
+                            "SELECT set_id, drive_id, drive_name, relative_path FROM members WHERE set_id=?",
+                            (set_id,),
+                        ).fetchall()
+                        if {tuple(row) for row in saved} != set(entries):
+                            raise CloneError(f"Clone set {name!r} differs from the local definition.")
+                        continue
+                    self.conn.execute("INSERT INTO clone_sets VALUES (?, ?)", (set_id, name))
+                    self.conn.executemany("INSERT INTO members VALUES (?, ?, ?, ?)", entries)
+        except sqlite3.IntegrityError as exc:
+            raise CloneError(f"Invalid or duplicate entries in clone-set export: {exc}") from exc

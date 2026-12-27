@@ -119,6 +119,35 @@ a reboot, a log without that line indicates the run did not exit normally.
 
 For the same progress output when syncing a single pair directly, add `--progress` to `dsync sync`.
 
+## Portable clone-set definitions
+
+The `clones` commands manage definitions and compare members; they do not yet synchronize or queue
+changes. Register each root with `dsync init`, then create a set and add directories within those
+roots:
+
+```sh
+uv run dsync clones create Photos
+uv run dsync clones add Photos /mnt/e/archive /mnt/e/archive/photos
+uv run dsync clones add Photos /mnt/f/archive /mnt/f/archive/photos
+uv run dsync clones list
+uv run dsync clones compare Photos --paths
+uv run dsync clones export ~/photos-clones.json
+```
+
+Definitions and local path mappings are stored in `~/.local/share/dsync/clones.sqlite3`. Keep this
+live SQLite database on local storage, not in OneDrive. Copy the exported JSON to the other computer,
+then run `uv run dsync clones import <file>` and `uv run dsync clones map <registered-root>` for
+each connected root. The export contains drive identities and relative paths, not local mount paths.
+Import refuses conflicting definitions instead of overwriting them. Export does not include inventories,
+jobs, or pending file changes.
+
+Comparison requires every member to be mapped and accessible. It checks relative paths, directories
+(including empty ones), and regular-file contents, and refuses symlinks or other special files rather
+than silently reporting equality. It reports differences with exit status 2. Scans are sequential, not
+an atomic snapshot: avoid changing files or disconnecting drives during a comparison. The local
+inventory reuses hashes when size, timestamps, device and inode match; run `clones compare Photos --full`
+to rehash every file. Initial and full scans of large drives can take a long time.
+
 ## Verify
 
 ```sh

@@ -1,0 +1,248 @@
+import json
+import shutil
+
+import pytest
+from typer.testing import CliRunner
+
+from dsync.cli import app
+from dsync import clone_compare
+from dsync.clone_compare import compare_set
+from dsync.clones import CloneError, CloneRegistry
+from dsync.inventory import initialize
+
+
+@pytest.fixture
+def registered_roots(tmp_path):
+    a, b = tmp_path / "a", tmp_path / "b"
+    for root in (a, b):
+        root.mkdir()
+        (root / "photos").mkdir()
+        initialize(root, root.name)
+    return a, b
+
+
+def test_clone_sets_export_without_mounts_and_import_on_another_machine(tmp_path, registered_roots):
+    a, b = registered_roots
+    registry = CloneRegistry(tmp_path / "one" / "state.sqlite3")
+    registry.create("Photos")
+    registry.add_member("Photos", a, a / "photos")
+    registry.add_member("Photos", b, b / "photos")
+    exported = tmp_path / "portable.json"
+    registry.export_file(exported)
+    registry.close()
+    assert str(a) not in exported.read_text()
+    assert str(b) not in exported.read_text()
+
+    moved = tmp_path / "remounted"
+    shutil.move(a, moved)
+    other = CloneRegistry(tmp_path / "two" / "state.sqlite3")
+    other.import_file(exported)
+    other.import_file(exported)
+    assert all(member["root"] is None for member in other.members("Photos"))
+    other.map_drive(moved)
+    members = other.members("Photos")
+    assert next(row for row in members if row["drive_name"] == "a")["root"] == str(moved)
+    other.close()
+
+
+def test_duplicate_markers_and_overlapping_members_are_rejected(tmp_path, registered_roots):
+    a, b = registered_roots
+    registry = CloneRegistry(tmp_path / "state.sqlite3")
+    registry.create("Photos")
+    registry.add_member("Photos", a, a / "photos")
+    with pytest.raises(CloneError, match="must not overlap"):
+        registry.add_member("Photos", a, a)
+    shutil.copy2(a / ".dsync" / "drive.json", b / ".dsync" / "drive.json")
+    with pytest.raises(CloneError, match="same drive marker"):
+        registry.map_drive(b)
+    registry.close()
+
+
+def test_remapping_succeeds_when_old_mount_directory_is_empty(tmp_path, registered_roots):
+    a, _ = registered_roots
+    registry = CloneRegistry(tmp_path / "state.sqlite3")
+    registry.create("Photos")
+    registry.add_member("Photos", a, a / "photos")
+    moved = tmp_path / "new-mount"
+    shutil.move(a, moved)
+    a.mkdir()
+    registry.map_drive(moved)
+    assert registry.members("Photos")[0]["root"] == str(moved)
+    registry.close()
+
+
+@pytest.mark.parametrize("relative", ["../outside", "/absolute", ".dsync/data"])
+def test_import_rejects_unsafe_paths_atomically(tmp_path, relative):
+    data = {"version": 1, "sets": [
+        {"id": "id", "name": "Photos", "members": [
+            {"drive_id": "drive", "drive_name": "A", "relative_path": relative}
+        ]}
+    ]}
+    exported = tmp_path / "portable.json"
+    exported.write_text(json.dumps(data))
+    registry = CloneRegistry(tmp_path / "state.sqlite3")
+    with pytest.raises(CloneError, match="Unsafe"):
+        registry.import_file(exported)
+    assert registry.sets() == []
+    registry.close()
+
+
+def test_import_rejects_diverged_definitions_without_modifying_registry(tmp_path, registered_roots):
+    a, b = registered_roots
+    one = CloneRegistry(tmp_path / "one.sqlite3")
+    one.create("Photos")
+    one.add_member("Photos", a, a / "photos")
+    exported = tmp_path / "portable.json"
+    one.export_file(exported)
+    two = CloneRegistry(tmp_path / "two.sqlite3")
+    two.import_file(exported)
+    two.add_member("Photos", b, b / "photos")
+    with pytest.raises(CloneError, match="differs"):
+        two.import_file(exported)
+    assert len(two.members("Photos")) == 2
+    one.close()
+    two.close()
+
+
+def test_clone_commands_round_trip_with_different_home(tmp_path, registered_roots, monkeypatch):
+    a, _ = registered_roots
+    runner = CliRunner()
+    monkeypatch.setenv("HOME", str(tmp_path / "home-one"))
+    assert runner.invoke(app, ["clones", "create", "Photos"]).exit_code == 0
+    added = runner.invoke(app, ["clones", "add", "Photos", str(a), str(a / "photos")])
+    assert added.exit_code == 0, added.output
+    exported = tmp_path / "portable.json"
+    assert runner.invoke(app, ["clones", "export", str(exported)]).exit_code == 0
+    monkeypatch.setenv("HOME", str(tmp_path / "home-two"))
+    assert runner.invoke(app, ["clones", "import", str(exported)]).exit_code == 0
+    assert "(not mapped)" in runner.invoke(app, ["clones", "list"]).output
+    assert runner.invoke(app, ["clones", "map", str(a)]).exit_code == 0
+    assert str(a) in runner.invoke(app, ["clones", "list"]).output
+
+
+def test_compare_multiple_members_incremental_and_full(tmp_path, registered_roots):
+    a, b = registered_roots
+    c = tmp_path / "c"
+    c.mkdir()
+    (c / "photos").mkdir()
+    initialize(c, "c")
+    for root in (a, b, c):
+        (root / "photos" / "same.txt").write_text("same")
+    (a / "photos" / "extra.txt").write_text("only on a")
+    (a / "photos" / "different.txt").write_text("one")
+    (b / "photos" / "different.txt").write_text("two")
+    (c / "photos" / "different.txt").write_text("one")
+    (c / "photos" / "empty").mkdir()
+    registry = CloneRegistry(tmp_path / "state.sqlite3")
+    registry.create("Photos")
+    for root in (a, b, c):
+        registry.add_member("Photos", root, root / "photos")
+    updates = []
+    comparison = compare_set(registry, "Photos", progress=lambda *args: updates.append(args))
+    differences = {row["path"]: (row["present"], row["versions"]) for row in comparison.differences()}
+    assert differences == {"different.txt": (3, 2), "empty": (1, 1), "extra.txt": (1, 1)}
+    assert updates[-1][2:] == (2, 0)
+
+    updates.clear()
+    compare_set(registry, "Photos", progress=lambda *args: updates.append(args))
+    assert updates[-1][2:] == (0, 2)
+    updates.clear()
+    compare_set(registry, "Photos", full=True, progress=lambda *args: updates.append(args))
+    assert updates[-1][2:] == (2, 0)
+    registry.close()
+
+
+def test_compare_refuses_offline_member_and_changed_marker(tmp_path, registered_roots):
+    a, b = registered_roots
+    registry = CloneRegistry(tmp_path / "state.sqlite3")
+    registry.create("Photos")
+    registry.add_member("Photos", a, a / "photos")
+    registry.add_member("Photos", b, b / "photos")
+    shutil.move(b, tmp_path / "unplugged")
+    with pytest.raises(CloneError, match="comparison is incomplete|Cannot access"):
+        compare_set(registry, "Photos")
+    shutil.move(tmp_path / "unplugged", b)
+    shutil.copy2(a / ".dsync" / "drive.json", b / ".dsync" / "drive.json")
+    with pytest.raises(CloneError, match="marker changed"):
+        compare_set(registry, "Photos")
+    registry.close()
+
+
+def test_compare_refuses_symlinks_and_rolls_back_failed_scan(tmp_path, registered_roots):
+    a, b = registered_roots
+    (a / "photos" / "safe.txt").write_text("old")
+    (b / "photos" / "safe.txt").write_text("old")
+    registry = CloneRegistry(tmp_path / "state.sqlite3")
+    registry.create("Photos")
+    registry.add_member("Photos", a, a / "photos")
+    registry.add_member("Photos", b, b / "photos")
+    assert list(compare_set(registry, "Photos").differences()) == []
+    (a / "photos" / "safe.txt").write_text("changed")
+    (b / "photos" / "link").symlink_to(b / "photos" / "safe.txt")
+    with pytest.raises(CloneError, match="symlink"):
+        compare_set(registry, "Photos")
+    old = registry.conn.execute(
+        "SELECT size FROM clone_entries WHERE drive_id=? AND path='safe.txt'",
+        (next(member["drive_id"] for member in registry.members("Photos") if member["drive_name"] == "a"),),
+    ).fetchone()
+    assert old["size"] == 3
+    registry.close()
+
+
+def test_compare_cli_reports_inconsistency_with_exit_two(tmp_path, registered_roots, monkeypatch):
+    a, b = registered_roots
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    runner = CliRunner()
+    assert runner.invoke(app, ["clones", "create", "Photos"]).exit_code == 0
+    for root in (a, b):
+        assert runner.invoke(app, ["clones", "add", "Photos", str(root), str(root / "photos")]).exit_code == 0
+    (a / "photos" / "only.txt").write_text("only")
+    result = runner.invoke(app, ["clones", "compare", "Photos", "--paths"])
+    assert result.exit_code == 2, result.output
+    assert "only.txt\t1/2 present; 1 version(s)" in result.output
+    assert "SHA-256" in result.output
+    assert "missing" in result.output
+    assert "1 differing path(s)." in result.output
+
+
+def test_compare_stops_if_drive_disappears_during_scan(tmp_path, registered_roots):
+    a, b = registered_roots
+    (a / "photos" / "file").write_text("data")
+    (b / "photos" / "file").write_text("data")
+    registry = CloneRegistry(tmp_path / "state.sqlite3")
+    registry.create("Photos")
+    for root in (a, b):
+        registry.add_member("Photos", root, root / "photos")
+    moved = False
+
+    def disconnect(label, checked, hashed, reused):
+        nonlocal moved
+        if label.startswith("b ") and checked == 1 and not moved:
+            shutil.move(b, tmp_path / "disconnected")
+            moved = True
+
+    with pytest.raises(CloneError, match="Cannot access|changed"):
+        compare_set(registry, "Photos", progress=disconnect)
+    assert registry.conn.execute("SELECT COUNT(*) FROM clone_entries").fetchone()[0] == 0
+    registry.close()
+
+
+def test_compare_stops_if_file_changes_before_hashing(tmp_path, registered_roots, monkeypatch):
+    a, b = registered_roots
+    (a / "photos" / "file").write_text("original")
+    (b / "photos" / "file").write_text("original")
+    registry = CloneRegistry(tmp_path / "state.sqlite3")
+    registry.create("Photos")
+    for root in (a, b):
+        registry.add_member("Photos", root, root / "photos")
+    original_hash = clone_compare._hash_file
+
+    def change_file(path, expected, progress):
+        path.write_text("changed contents")
+        return original_hash(path, expected, progress)
+
+    monkeypatch.setattr(clone_compare, "_hash_file", change_file)
+    with pytest.raises(CloneError, match="File changed"):
+        compare_set(registry, "Photos")
+    assert registry.conn.execute("SELECT COUNT(*) FROM clone_entries").fetchone()[0] == 0
+    registry.close()
