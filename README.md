@@ -183,8 +183,32 @@ Import rejects a job if its clone-set membership no longer matches the export; c
 members have been added or removed.
 Keep the live SQLite database on local storage and do not run jobs against the same drives from
 multiple computers at once. Exports are explicit snapshots, not automatic two-way synchronization.
-Adding a file to a clone by other means does not automatically queue it; use `queue-add`. Moving,
-renaming, and a TUI are not implemented yet.
+Adding a file to a clone by other means does not automatically queue it; use `queue-add`.
+
+### Copy a file into a clone
+
+`copy-to` previews by default. `--apply` copies a single regular file into the selected member and
+automatically queues that file for the other members. It never removes the original or overwrites a
+different destination file. Propagation remains a separate, confirmed operation:
+
+```sh
+uv run dsync clones copy-to Photos 1 ~/incoming/image.jpg 'trip/image.jpg'
+uv run dsync clones copy-to Photos 1 ~/incoming/image.jpg 'trip/image.jpg' --apply
+uv run dsync clones queue-list
+uv run dsync clones queue-apply <job-id>
+```
+
+The copy is journaled before destination writes. If interrupted, inspect `dsync clones copy-list`
+and use `dsync clones copy-resume <copy-id>`; it will ask before proceeding. The verified copy and
+its propagation job are recorded together, so retrying does not duplicate the job. Pending copy
+journals contain a local source path and are not included in portable job exports. Finish the copy
+on its original computer, then export its propagation job for use elsewhere. If the file was copied
+but the original computer is unavailable, remap the destination drive on the other computer and use
+`queue-add` on the copied file. If the original file is unavailable when resuming on the original
+computer, a fully written partial can still be verified and published; an incomplete or mismatched
+partial is kept for review.
+
+Moving, renaming, and a TUI are not implemented yet.
 
 ## Verify
 

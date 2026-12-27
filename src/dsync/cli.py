@@ -9,6 +9,7 @@ from typing import Annotated
 import typer
 
 from . import inventory
+from . import clone_copy
 from . import clone_queue
 from .clone_compare import compare_set
 from .clones import CloneError, CloneRegistry
@@ -156,6 +157,89 @@ def clones_queue_add(name: str, member: int, path: str) -> None:
         with clone_queue.job_lock(registry):
             job_id = clone_queue.add_file(registry, name, member, path, progress=report)
         typer.echo(f"Queued job {job_id}. Review with `dsync clones queue-list` before applying.")
+    except (CloneError, sqlite3.Error, OSError) as exc:
+        typer.secho(str(exc), fg="red", err=True)
+        raise typer.Exit(1) from exc
+    finally:
+        registry.close()
+
+
+@clones_app.command("copy-to")
+def clones_copy_to(
+    name: str,
+    member: int,
+    source: Path,
+    path: str,
+    apply: Annotated[bool, typer.Option(help="Copy the file and queue propagation.")] = False,
+) -> None:
+    """Preview or copy SOURCE into MEMBER and queue the other members."""
+    registry = _registry()
+    try:
+        with clone_queue.job_lock(registry):
+            selected, root, source_path, info = clone_copy.inspect_copy(registry, name, member, source, path)
+            typer.echo(f"Source: {source_path} ({info.st_size:,} bytes)")
+            typer.echo(f"Destination: {selected['drive_name']} [{selected['drive_id'][:8]}]: {root} / {path}")
+            typer.echo("Conflicting destination files are not overwritten; propagation requires confirmation.")
+            if not apply:
+                typer.echo("Preview only. Add --apply to copy and queue propagation.")
+                return
+            typer.echo("Hashing source file...")
+            last_report = time.monotonic()
+
+            def report() -> None:
+                nonlocal last_report
+                now = time.monotonic()
+                if now - last_report >= 5:
+                    typer.echo("Still hashing the source file...")
+                    last_report = now
+
+            copy_id = clone_copy.start_copy(
+                registry, name, member, source_path, path, progress=report,
+                expected_member=(selected["drive_id"], selected["relative_path"]),
+            )
+            typer.echo(f"Journaled copy {copy_id}; use `dsync clones copy-resume {copy_id}` if interrupted.")
+            clone_copy.finish_copy(registry, copy_id, progress=typer.echo)
+            typer.echo("Propagation is pending; review with `dsync clones queue-list`.")
+    except (CloneError, sqlite3.Error, OSError) as exc:
+        typer.secho(str(exc), fg="red", err=True)
+        raise typer.Exit(1) from exc
+    finally:
+        registry.close()
+
+
+@clones_app.command("copy-list")
+def clones_copy_list() -> None:
+    """List journaled copies and their queueing status."""
+    registry = _registry()
+    try:
+        for copy in clone_copy.copies(registry):
+            typer.echo(f"{copy['id']}  {copy['name']}: {copy['source_path']} -> "
+                       f"{copy['drive_name']}:{copy['member_path']}/{copy['path']} ({copy['status']})")
+    except (CloneError, sqlite3.Error, OSError) as exc:
+        typer.secho(str(exc), fg="red", err=True)
+        raise typer.Exit(1) from exc
+    finally:
+        registry.close()
+
+
+@clones_app.command("copy-resume")
+def clones_copy_resume(copy_id: str) -> None:
+    """Confirm and resume an interrupted copy into a clone member."""
+    registry = _registry()
+    try:
+        with clone_queue.job_lock(registry):
+            copy = clone_copy.describe_copy(registry, copy_id)
+            typer.echo(f"Source: {copy['source_path']} ({copy['size']:,} bytes)")
+            typer.echo(f"Destination: {copy['drive_name']}:{copy['member_path']}/{copy['path']}")
+            if copy["status"] == "queued":
+                clone_copy.finish_copy(registry, copy_id)
+                typer.echo(f"Copy already completed; propagation job {copy['id']} is queued.")
+                return
+            if not typer.confirm("Resume the copy and queue propagation?", default=False):
+                typer.echo("No files copied.")
+                return
+            clone_copy.finish_copy(registry, copy_id, progress=typer.echo)
+            typer.echo("Propagation is pending; review with `dsync clones queue-list`.")
     except (CloneError, sqlite3.Error, OSError) as exc:
         typer.secho(str(exc), fg="red", err=True)
         raise typer.Exit(1) from exc

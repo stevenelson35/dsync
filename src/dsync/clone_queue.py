@@ -90,6 +90,25 @@ def _member(registry: CloneRegistry, set_id: str, drive_id: str, relative: str) 
     return row
 
 
+def _insert_job(registry: CloneRegistry, job_id: str, set_id: str, source_drive: str,
+                source_member: str, relative: str, size: int, digest: str) -> None:
+    members = registry.conn.execute(
+        "SELECT drive_id, relative_path FROM members WHERE set_id=?", (set_id,)
+    ).fetchall()
+    keys = {(item["drive_id"], item["relative_path"]) for item in members}
+    if len(keys) < 2 or (source_drive, source_member) not in keys:
+        raise CloneError("Clone set must contain the source and at least one other member.")
+    registry.conn.execute(
+        "INSERT INTO clone_jobs VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (job_id, set_id, source_drive, source_member, relative, size, digest),
+    )
+    registry.conn.executemany(
+        "INSERT INTO clone_job_targets VALUES (?, ?, ?, ?, 'pending')",
+        [(uuid.uuid4().hex, job_id, drive_id, member_path)
+         for drive_id, member_path in sorted(keys - {(source_drive, source_member)})],
+    )
+
+
 def add_file(registry: CloneRegistry, name: str, member_number: int, relative_path: str,
              progress: Callable[[], None] | None = None) -> str:
     """Remember this file's current content; do not copy it yet."""
@@ -113,16 +132,9 @@ def add_file(registry: CloneRegistry, name: str, member_number: int, relative_pa
         raise CloneError("Source drive changed while reading the file.")
     job_id = uuid.uuid4().hex
     with registry.conn:
-        registry.conn.execute(
-            "INSERT INTO clone_jobs VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (job_id, set_id, member["drive_id"], member["relative_path"],
-             relative.as_posix(), info.st_size, digest),
-        )
-        registry.conn.executemany(
-            "INSERT INTO clone_job_targets VALUES (?, ?, ?, ?, 'pending')",
-            [(uuid.uuid4().hex, job_id, item["drive_id"], item["relative_path"])
-             for index, item in enumerate(members) if index != member_number - 1],
-        )
+        registry.conn.execute("BEGIN IMMEDIATE")
+        _insert_job(registry, job_id, set_id, member["drive_id"], member["relative_path"],
+                    relative.as_posix(), info.st_size, digest)
     return job_id
 
 
@@ -290,6 +302,41 @@ def _digest_stream(stream, total: int, progress: Callable[[int, int], None] | No
     return hasher.hexdigest()
 
 
+def _publish_partial(dst, destination_fd: int, name: str, partial_fd: int, partial_name: str,
+                     size: int, digest: str, progress: Callable[[int, int], None] | None) -> None:
+    dst.flush()
+    partial_info = os.fstat(dst.fileno())
+    if not stat.S_ISREG(partial_info.st_mode) or partial_info.st_nlink != 1 or partial_info.st_size != size:
+        raise CloneError(f"Partial file is incomplete or unsafe: {partial_name}")
+    os.fsync(dst.fileno())
+    dst.seek(0)
+    verification_start = os.fstat(dst.fileno())
+    verified = _digest_stream(dst, size, progress)
+    dst.seek(0)
+    verified_again = _digest_stream(dst, size, progress)
+    verified_info = os.fstat(dst.fileno())
+    if (verified_info.st_size != size or verified != digest or verified_again != digest
+            or _fingerprint(verification_start) != _fingerprint(verified_info)):
+        raise CloneError(f"Destination verification failed for {partial_name}")
+    current = os.stat(partial_name, dir_fd=partial_fd, follow_symlinks=False)
+    if _fingerprint(current) != _fingerprint(verified_info):
+        raise CloneError(f"Partial file changed before publishing: {partial_name}")
+    try:
+        os.link(partial_name, name, src_dir_fd=partial_fd, dst_dir_fd=destination_fd, follow_symlinks=False)
+    except FileExistsError as exc:
+        raise CloneError(f"Destination appeared during copying; nothing was overwritten: {name}") from exc
+    published = os.stat(name, dir_fd=destination_fd, follow_symlinks=False)
+    current = os.stat(partial_name, dir_fd=partial_fd, follow_symlinks=False)
+    expected_id = (verified_info.st_dev, verified_info.st_ino)
+    if (published.st_dev, published.st_ino) != expected_id or (
+        current.st_dev, current.st_ino
+    ) != expected_id:
+        raise CloneError(f"Partial or destination changed during publishing: {name}")
+    os.fsync(destination_fd)
+    os.unlink(partial_name, dir_fd=partial_fd)
+    os.fsync(partial_fd)
+
+
 def _copy_verified(source: Path, destination_fd: int, name: str, partial_fd: int, partial_name: str,
                    size: int, digest: str,
                    progress: Callable[[int, int], None] | None) -> None:
@@ -322,7 +369,17 @@ def _copy_verified(source: Path, destination_fd: int, name: str, partial_fd: int
                 os.fsync(partial_fd)
         return
     flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW
-    with os.fdopen(os.open(source, os.O_RDONLY | os.O_NOFOLLOW), "rb") as src:
+    try:
+        source_fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError as exc:
+        try:
+            partial = os.open(partial_name, os.O_RDWR | os.O_NOFOLLOW, dir_fd=partial_fd)
+        except FileNotFoundError:
+            raise CloneError(f"Source is unavailable and no complete partial exists: {source}") from exc
+        with os.fdopen(partial, "r+b") as dst:
+            _publish_partial(dst, destination_fd, name, partial_fd, partial_name, size, digest, progress)
+        return
+    with os.fdopen(source_fd, "rb") as src:
         before = os.fstat(src.fileno())
         if not stat.S_ISREG(before.st_mode) or before.st_size != size:
             raise CloneError(f"Source file changed: {source}")
@@ -345,36 +402,9 @@ def _copy_verified(source: Path, destination_fd: int, name: str, partial_fd: int
                 hasher.update(block)
                 if progress:
                     progress(src.tell(), size)
-            dst.flush()
-            os.fsync(dst.fileno())
             if hasher.hexdigest() != digest or _fingerprint(os.fstat(src.fileno())) != _fingerprint(before):
                 raise CloneError(f"Source file changed since the job was queued: {source}")
-            dst.seek(0)
-            verification_start = os.fstat(dst.fileno())
-            verified = _digest_stream(dst, size, progress)
-            dst.seek(0)
-            verified_again = _digest_stream(dst, size, progress)
-            verified_info = os.fstat(dst.fileno())
-            if (verified_info.st_size != size or verified != digest or verified_again != digest
-                    or _fingerprint(verification_start) != _fingerprint(verified_info)):
-                raise CloneError(f"Destination verification failed for {partial_name}")
-            current = os.stat(partial_name, dir_fd=partial_fd, follow_symlinks=False)
-            if _fingerprint(current) != _fingerprint(verified_info):
-                raise CloneError(f"Partial file changed before publishing: {partial_name}")
-            try:
-                os.link(partial_name, name, src_dir_fd=partial_fd, dst_dir_fd=destination_fd, follow_symlinks=False)
-            except FileExistsError as exc:
-                raise CloneError(f"Destination appeared during copying; nothing was overwritten: {name}") from exc
-            published = os.stat(name, dir_fd=destination_fd, follow_symlinks=False)
-            current = os.stat(partial_name, dir_fd=partial_fd, follow_symlinks=False)
-            expected_id = (verified_info.st_dev, verified_info.st_ino)
-            if (published.st_dev, published.st_ino) != expected_id or (
-                current.st_dev, current.st_ino
-            ) != expected_id:
-                raise CloneError(f"Partial or destination changed during publishing: {name}")
-            os.fsync(destination_fd)
-            os.unlink(partial_name, dir_fd=partial_fd)
-            os.fsync(partial_fd)
+            _publish_partial(dst, destination_fd, name, partial_fd, partial_name, size, digest, progress)
 
 
 def apply_job(registry: CloneRegistry, job_id: str,
