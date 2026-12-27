@@ -3,6 +3,7 @@
 import json
 import sqlite3
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Annotated
 
@@ -10,6 +11,7 @@ import typer
 
 from . import inventory
 from . import clone_copy
+from . import clone_discovery
 from . import clone_queue
 from .clone_compare import compare_set
 from .clones import CloneError, CloneRegistry
@@ -61,6 +63,46 @@ def clones_map(root: Path) -> None:
         drive_id = registry.map_drive(root)
         typer.echo(f"Mapped {drive_id} to {root}.")
     except (CloneError, inventory.InventoryError, OSError) as exc:
+        typer.secho(str(exc), fg="red", err=True)
+        raise typer.Exit(1) from exc
+    finally:
+        registry.close()
+
+
+@clones_app.command("discover")
+def clones_discover(
+    search_root: Path,
+    depth: Annotated[int, typer.Option(min=0, help="Maximum directory levels below SEARCH_ROOT.")] = 2,
+    apply: Annotated[bool, typer.Option(help="Apply the displayed mappings.")] = False,
+) -> None:
+    """Find known drive markers and preview or apply local mappings."""
+    registry = _registry()
+    last_report = time.monotonic()
+
+    def report(checked: int) -> None:
+        nonlocal last_report
+        now = time.monotonic()
+        if now - last_report >= 5:
+            typer.echo(f"Checked {checked:,} directories for drive markers.")
+            last_report = now
+
+    try:
+        with clone_queue.job_lock(registry) if apply else nullcontext():
+            typer.echo(f"Searching {search_root} to depth {depth}; directory symlinks are not followed.")
+            plan = clone_discovery.discover(registry, search_root, depth, progress=report)
+            for item in plan.mappings:
+                previous = item.previous or "(not mapped)"
+                typer.echo(f"  {item.name} [{item.drive_id[:8]}]: {previous} -> {item.root}")
+            for drive_id, root in plan.displaced:
+                typer.echo(f"  [{drive_id[:8]}]: {root} -> (not mapped; path now belongs to another drive)")
+            if not plan.mappings:
+                typer.echo("No known clone drives found in the searched directories.")
+            elif apply:
+                clone_discovery.apply(registry, plan)
+                typer.echo("Mappings updated.")
+            else:
+                typer.echo("Preview only. Add --apply to update these mappings.")
+    except (CloneError, sqlite3.Error, OSError) as exc:
         typer.secho(str(exc), fg="red", err=True)
         raise typer.Exit(1) from exc
     finally:

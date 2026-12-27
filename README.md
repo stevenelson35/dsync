@@ -140,6 +140,21 @@ each connected root. The export contains drive identities and relative paths, no
 Import refuses conflicting definitions instead of overwriting them. This export contains only clone-set
 definitions, not inventories or jobs.
 
+To locate known drives after their mount paths change, search a directory containing the mount points:
+
+```sh
+uv run dsync clones discover /mnt --depth 2
+uv run dsync clones discover /mnt --depth 2 --apply
+```
+
+The first command previews mappings; the second searches again and applies the displayed mappings.
+Depth counts directory levels below the search path: depth 2 finds `/mnt/e/archive`. Discovery checks
+drive markers, not file contents; it skips directory symlinks and stops if a directory cannot be read.
+Search deeply enough to include all registered roots: duplicate markers in the searched paths, or at
+an existing mapping, cause discovery to refuse to choose. A stale mapping whose path now belongs to
+another discovered drive is shown and removed; other mappings are left unchanged. Do not disconnect
+or remount drives during discovery or other clone operations.
+
 Comparison requires every member to be mapped and accessible. It checks relative paths, directories
 (including empty ones), and regular-file contents, and refuses symlinks or other special files rather
 than silently reporting equality. It reports differences with exit status 2. Scans are sequential, not

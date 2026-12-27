@@ -83,7 +83,8 @@ def marker(root: Path) -> dict:
         data = json.loads(path.read_text())
     except (OSError, ValueError) as exc:
         raise InventoryError(f"Cannot read drive marker {path}: {exc}") from exc
-    if not data.get("id") or not data.get("name"):
+    if (not isinstance(data, dict) or not isinstance(data.get("id"), str) or not data["id"]
+            or not isinstance(data.get("name"), str) or not data["name"]):
         raise InventoryError(f"Invalid drive marker: {path}")
     return data
 

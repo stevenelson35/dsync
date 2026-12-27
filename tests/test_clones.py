@@ -1,11 +1,12 @@
 import json
 import shutil
+import sqlite3
 
 import pytest
 from typer.testing import CliRunner
 
 from dsync.cli import app
-from dsync import clone_compare
+from dsync import clone_compare, clone_discovery
 from dsync.clone_compare import compare_set
 from dsync.clones import CloneError, CloneRegistry
 from dsync.inventory import initialize
@@ -68,6 +69,151 @@ def test_remapping_succeeds_when_old_mount_directory_is_empty(tmp_path, register
     a.mkdir()
     registry.map_drive(moved)
     assert registry.members("Photos")[0]["root"] == str(moved)
+    registry.close()
+
+
+def test_discovery_previews_and_atomically_remaps_swapped_roots(tmp_path, registered_roots, monkeypatch):
+    a, b = registered_roots
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    registry = CloneRegistry(home / ".local" / "share" / "dsync" / "clones.sqlite3")
+    registry.create("Photos")
+    for root in (a, b):
+        registry.add_member("Photos", root, root / "photos")
+    original = {row["drive_name"]: row["root"] for row in registry.members("Photos")}
+    registry.close()
+    a.rename(tmp_path / "temporary")
+    b.rename(a)
+    (tmp_path / "temporary").rename(b)
+    runner = CliRunner()
+    args = ["clones", "discover", str(tmp_path), "--depth", "1"]
+    result = runner.invoke(app, args)
+    assert result.exit_code == 0, result.output
+    assert "Preview only" in result.output
+    registry = CloneRegistry(home / ".local" / "share" / "dsync" / "clones.sqlite3")
+    assert {row["drive_name"]: row["root"] for row in registry.members("Photos")} == original
+    registry.close()
+    result = runner.invoke(app, [*args, "--apply"])
+    assert result.exit_code == 0, result.output
+    assert "Mappings updated" in result.output
+    registry = CloneRegistry(home / ".local" / "share" / "dsync" / "clones.sqlite3")
+    assert {row["drive_name"]: row["root"] for row in registry.members("Photos")} == {
+        "a": str(b), "b": str(a),
+    }
+    registry.close()
+
+
+def test_discovery_unmaps_only_displaced_stale_root(tmp_path, registered_roots):
+    a, b = registered_roots
+    registry = CloneRegistry(tmp_path / "state.sqlite3")
+    registry.create("Photos")
+    for root in (a, b):
+        registry.add_member("Photos", root, root / "photos")
+    a.rename(tmp_path / "offline")
+    b.rename(a)
+    plan = clone_discovery.discover(registry, a, 0)
+    assert len(plan.displaced) == 1
+    clone_discovery.apply(registry, plan)
+    assert {row["drive_name"]: row["root"] for row in registry.members("Photos")} == {
+        "a": None, "b": str(a),
+    }
+    registry.close()
+
+
+def test_discovery_respects_depth_and_does_not_follow_symlinks(tmp_path, registered_roots):
+    a, _ = registered_roots
+    registry = CloneRegistry(tmp_path / "state.sqlite3")
+    registry.create("Photos")
+    registry.add_member("Photos", a, a / "photos")
+    (tmp_path / "alias").symlink_to(a, target_is_directory=True)
+    assert not clone_discovery.discover(registry, tmp_path, 0).mappings
+    plan = clone_discovery.discover(registry, tmp_path, 1)
+    assert [item.root for item in plan.mappings] == [a]
+    registry.close()
+
+
+def test_discovery_refuses_duplicate_markers_without_changing_mappings(tmp_path, registered_roots):
+    a, b = registered_roots
+    registry = CloneRegistry(tmp_path / "state.sqlite3")
+    registry.create("Photos")
+    for root in (a, b):
+        registry.add_member("Photos", root, root / "photos")
+    original = [row["root"] for row in registry.members("Photos")]
+    shutil.copy2(a / ".dsync" / "drive.json", b / ".dsync" / "drive.json")
+    with pytest.raises(CloneError, match="same drive marker"):
+        clone_discovery.discover(registry, tmp_path, 1)
+    assert [row["root"] for row in registry.members("Photos")] == original
+    registry.close()
+
+
+def test_discovery_refuses_duplicate_at_existing_mapping_outside_search(tmp_path, registered_roots):
+    a, _ = registered_roots
+    registry = CloneRegistry(tmp_path / "state.sqlite3")
+    registry.create("Photos")
+    registry.add_member("Photos", a, a / "photos")
+    duplicate = tmp_path / "duplicate"
+    (duplicate / ".dsync").mkdir(parents=True)
+    shutil.copy2(a / ".dsync" / "drive.json", duplicate / ".dsync" / "drive.json")
+    with pytest.raises(CloneError, match="same drive marker"):
+        clone_discovery.discover(registry, duplicate, 0)
+    assert registry.members("Photos")[0]["root"] == str(a)
+    registry.close()
+
+
+def test_discovery_rechecks_marker_before_applying(tmp_path, registered_roots):
+    a, b = registered_roots
+    registry = CloneRegistry(tmp_path / "state.sqlite3")
+    registry.create("Photos")
+    for root in (a, b):
+        registry.add_member("Photos", root, root / "photos")
+    original = [row["root"] for row in registry.members("Photos")]
+    plan = clone_discovery.discover(registry, tmp_path, 1)
+    shutil.copy2(a / ".dsync" / "drive.json", b / ".dsync" / "drive.json")
+    with pytest.raises(CloneError, match="marker changed"):
+        clone_discovery.apply(registry, plan)
+    assert [row["root"] for row in registry.members("Photos")] == original
+    registry.close()
+
+
+def test_discovery_rolls_back_all_mappings_on_database_failure(tmp_path, registered_roots):
+    a, b = registered_roots
+    registry = CloneRegistry(tmp_path / "state.sqlite3")
+    registry.create("Photos")
+    for root in (a, b):
+        registry.add_member("Photos", root, root / "photos")
+    original = {row["drive_name"]: row["root"] for row in registry.members("Photos")}
+    a.rename(tmp_path / "temporary")
+    b.rename(a)
+    (tmp_path / "temporary").rename(b)
+    plan = clone_discovery.discover(registry, tmp_path, 1)
+    registry.conn.execute("""
+        CREATE TRIGGER fail_mapping BEFORE INSERT ON mounts
+        BEGIN SELECT RAISE(ABORT, 'simulated failure'); END
+    """)
+    with pytest.raises(sqlite3.IntegrityError, match="simulated failure"):
+        clone_discovery.apply(registry, plan)
+    assert {row["drive_name"]: row["root"] for row in registry.members("Photos")} == original
+    registry.close()
+
+
+def test_discovery_reports_invalid_marker_and_scan_errors(tmp_path, registered_roots, monkeypatch):
+    a, _ = registered_roots
+    registry = CloneRegistry(tmp_path / "state.sqlite3")
+    registry.create("Photos")
+    registry.add_member("Photos", a, a / "photos")
+    marker = a / ".dsync" / "drive.json"
+    original = marker.read_text()
+    marker.write_text("[]")
+    with pytest.raises(CloneError, match="Invalid drive marker"):
+        clone_discovery.discover(registry, a, 0)
+    marker.write_text(original)
+
+    def unreadable(path):
+        raise PermissionError(f"Cannot read {path}")
+
+    monkeypatch.setattr(clone_discovery.os, "scandir", unreadable)
+    with pytest.raises(CloneError, match="Cannot read"):
+        clone_discovery.discover(registry, a, 1)
     registry.close()
 
 
