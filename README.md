@@ -133,6 +133,13 @@ uv run dsync clones compare Photos --paths
 uv run dsync clones export ~/photos-clones.json
 ```
 
+For an interactive view, run `uv run dsync tui`. The initial dashboard lists clone sets, member
+availability, and pending propagation-job counts. Create sets and add members by entering paths to
+previously registered roots and their directories. Select a set to compare it or open a two-pane
+read-only file browser. Comparison scans and updates the local comparison index; it does not change
+the files being compared. The browser does not yet move, rename, delete, or copy files; use the CLI
+for supported operations. Press Escape in the browser to return to the dashboard.
+
 Definitions and local path mappings are stored in `~/.local/share/dsync/clones.sqlite3`. Keep this
 live SQLite database on local storage, not in OneDrive. Copy the exported JSON to the other computer,
 then run `uv run dsync clones import <file>` and `uv run dsync clones map <registered-root>` for
@@ -223,7 +230,7 @@ but the original computer is unavailable, remap the destination drive on the oth
 computer, a fully written partial can still be verified and published; an incomplete or mismatched
 partial is kept for review.
 
-Moving, renaming, and a TUI are not implemented yet.
+Moving, renaming, and bulk operations are not implemented in the TUI yet.
 
 ## Verify
 

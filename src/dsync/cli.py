@@ -27,6 +27,14 @@ def _registry() -> CloneRegistry:
     return CloneRegistry(Path.home() / ".local" / "share" / "dsync" / "clones.sqlite3")
 
 
+@app.command("tui")
+def terminal_ui() -> None:
+    """Open the clone dashboard and read-only file browser."""
+    from .tui import DsyncApp
+
+    DsyncApp(Path.home() / ".local" / "share" / "dsync" / "clones.sqlite3").run()
+
+
 @clones_app.command("create")
 def clones_create(name: str) -> None:
     """Create an empty clone set."""
