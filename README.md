@@ -121,9 +121,8 @@ For the same progress output when syncing a single pair directly, add `--progres
 
 ## Portable clone-set definitions
 
-The `clones` commands manage definitions and compare members; they do not yet synchronize or queue
-changes. Register each root with `dsync init`, then create a set and add directories within those
-roots:
+The `clones` commands manage definitions, compare members, and queue individual files for copying.
+Register each root with `dsync init`, then create a set and add directories within those roots:
 
 ```sh
 uv run dsync clones create Photos
@@ -138,8 +137,8 @@ Definitions and local path mappings are stored in `~/.local/share/dsync/clones.s
 live SQLite database on local storage, not in OneDrive. Copy the exported JSON to the other computer,
 then run `uv run dsync clones import <file>` and `uv run dsync clones map <registered-root>` for
 each connected root. The export contains drive identities and relative paths, not local mount paths.
-Import refuses conflicting definitions instead of overwriting them. Export does not include inventories,
-jobs, or pending file changes.
+Import refuses conflicting definitions instead of overwriting them. This export contains only clone-set
+definitions, not inventories or jobs.
 
 Comparison requires every member to be mapped and accessible. It checks relative paths, directories
 (including empty ones), and regular-file contents, and refuses symlinks or other special files rather
@@ -147,6 +146,45 @@ than silently reporting equality. It reports differences with exit status 2. Sca
 an atomic snapshot: avoid changing files or disconnecting drives during a comparison. The local
 inventory reuses hashes when size, timestamps, device and inode match; run `clones compare Photos --full`
 to rehash every file. Initial and full scans of large drives can take a long time.
+
+### Queue a known file
+
+If a file is already present in one member, record its relative path without rescanning the entire
+set. Use the member number printed by `clones list`:
+
+```sh
+uv run dsync clones queue-add Photos 1 'trip/image.jpg'
+uv run dsync clones queue-list
+uv run dsync clones queue-apply <job-id>
+```
+
+Adding a job hashes the source but does not copy files. Applying displays the source and pending
+targets and asks for confirmation. It checks the source again, copies to available targets, and
+verifies each copy. Existing files are never overwritten: identical files are verified; conflicting
+files stop the job. Offline or unmapped members stay pending; reconnect or remap them and apply again.
+Jobs and per-target completion are stored in the local database. A retry can reuse a matching partial
+file in the target root's `.dsync/partials/` directory. A mismatched partial stops the job and must be
+reviewed before removing it. Copies are reread twice before publishing, which adds I/O for large files.
+Avoid changing source or target files during a job. Copying currently requires Linux or WSL, plus target
+filesystem support for hard links and directory fsync; failures are reported without marking the target
+complete.
+
+To move job definitions between computers, export a new file to OneDrive, wait for it to finish
+syncing, and import it after importing the clone-set definitions:
+
+```sh
+uv run dsync clones queue-export ~/jobs-export.json
+uv run dsync clones queue-import ~/jobs-export.json
+```
+
+Job exports contain no local mount paths or completion states. Imported targets start pending and
+are rechecked when applied; reimporting an existing job does not undo its local completion state.
+Import rejects a job if its clone-set membership no longer matches the export; create a new job when
+members have been added or removed.
+Keep the live SQLite database on local storage and do not run jobs against the same drives from
+multiple computers at once. Exports are explicit snapshots, not automatic two-way synchronization.
+Adding a file to a clone by other means does not automatically queue it; use `queue-add`. Moving,
+renaming, and a TUI are not implemented yet.
 
 ## Verify
 

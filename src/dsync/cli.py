@@ -9,6 +9,7 @@ from typing import Annotated
 import typer
 
 from . import inventory
+from . import clone_queue
 from .clone_compare import compare_set
 from .clones import CloneError, CloneRegistry
 from .compare import compare
@@ -72,9 +73,10 @@ def clones_list() -> None:
     try:
         for item in registry.sets():
             typer.echo(item["name"])
-            for member in registry.members(item["name"]):
+            for number, member in enumerate(registry.members(item["name"]), start=1):
                 root = member["root"] or "(not mapped)"
-                typer.echo(f"  {member['drive_name']} [{member['drive_id']}]: {root} / {member['relative_path']}")
+                typer.echo(f"  {number}. {member['drive_name']} [{member['drive_id']}]: "
+                           f"{root} / {member['relative_path']}")
     finally:
         registry.close()
 
@@ -130,6 +132,112 @@ def clones_compare(
             raise typer.Exit(2)
         typer.echo("No differences found during the scans.")
     except (CloneError, sqlite3.Error) as exc:
+        typer.secho(str(exc), fg="red", err=True)
+        raise typer.Exit(1) from exc
+    finally:
+        registry.close()
+
+
+@clones_app.command("queue-add")
+def clones_queue_add(name: str, member: int, path: str) -> None:
+    """Queue a file already in MEMBER for copying to other members."""
+    registry = _registry()
+    last_report = time.monotonic()
+
+    def report() -> None:
+        nonlocal last_report
+        now = time.monotonic()
+        if now - last_report >= 5:
+            typer.echo("Still hashing the source file...")
+            last_report = now
+
+    try:
+        typer.echo("Hashing source file; no files will be copied yet.")
+        with clone_queue.job_lock(registry):
+            job_id = clone_queue.add_file(registry, name, member, path, progress=report)
+        typer.echo(f"Queued job {job_id}. Review with `dsync clones queue-list` before applying.")
+    except (CloneError, sqlite3.Error, OSError) as exc:
+        typer.secho(str(exc), fg="red", err=True)
+        raise typer.Exit(1) from exc
+    finally:
+        registry.close()
+
+
+@clones_app.command("queue-list")
+def clones_queue_list() -> None:
+    """Show queued file propagation jobs."""
+    registry = _registry()
+    try:
+        for job in clone_queue.jobs(registry):
+            typer.echo(f"{job['id']}  {job['name']}: {job['path']} ({job['size']:,} bytes; "
+                       f"{job['pending']}/{job['targets']} pending)")
+            typer.echo(f"  Source: {job['source_name']}:{job['source_member']}; SHA-256 {job['digest']}")
+            for target in clone_queue.targets(registry, job["id"]):
+                typer.echo(f"  {target['drive_name']} [{target['drive_id'][:8]}]:"
+                           f"{target['member_path']} - {target['status']}")
+    except (CloneError, sqlite3.Error, OSError) as exc:
+        typer.secho(str(exc), fg="red", err=True)
+        raise typer.Exit(1) from exc
+    finally:
+        registry.close()
+
+
+@clones_app.command("queue-apply")
+def clones_queue_apply(job_id: str) -> None:
+    """Confirm and copy a queued file to available clone members."""
+    registry = _registry()
+    try:
+        with clone_queue.job_lock(registry):
+            job = clone_queue.describe_job(registry, job_id)
+            pending = [row for row in clone_queue.targets(registry, job_id) if row["status"] == "pending"]
+            if not pending:
+                typer.echo("No pending targets.")
+                return
+            typer.echo(f"File: {job['name']} / {job['path']} ({job['size']:,} bytes)")
+            typer.echo(f"Source: {job['source_name']}:{job['source_member']}; SHA-256 {job['digest']}")
+            typer.echo("Pending targets:")
+            for target in pending:
+                typer.echo(f"  {target['drive_name']} [{target['drive_id'][:8]}]:{target['member_path']}")
+            if not typer.confirm("Copy the queued file to available targets?", default=False):
+                typer.echo("No files copied.")
+                return
+            remaining = clone_queue.apply_job(registry, job_id, progress=typer.echo)
+            if remaining:
+                typer.secho(f"{remaining} target(s) remain pending; reconnect or remap and retry.",
+                            fg="yellow", err=True)
+                raise typer.Exit(2)
+            typer.echo("All queued targets verified.")
+    except (CloneError, sqlite3.Error, OSError) as exc:
+        typer.secho(str(exc), fg="red", err=True)
+        raise typer.Exit(1) from exc
+    finally:
+        registry.close()
+
+
+@clones_app.command("queue-export")
+def clones_queue_export(path: Path) -> None:
+    """Export queued job definitions to a new portable JSON file."""
+    registry = _registry()
+    try:
+        with clone_queue.job_lock(registry):
+            clone_queue.export_jobs(registry, path)
+        typer.echo(f"Exported job definitions to {path}; completion status is not exported.")
+    except (CloneError, sqlite3.Error, OSError) as exc:
+        typer.secho(str(exc), fg="red", err=True)
+        raise typer.Exit(1) from exc
+    finally:
+        registry.close()
+
+
+@clones_app.command("queue-import")
+def clones_queue_import(path: Path) -> None:
+    """Import job definitions as pending after importing their clone sets."""
+    registry = _registry()
+    try:
+        with clone_queue.job_lock(registry):
+            clone_queue.import_jobs(registry, path)
+        typer.echo("Imported job definitions; review and confirm before copying.")
+    except (CloneError, sqlite3.Error, OSError) as exc:
         typer.secho(str(exc), fg="red", err=True)
         raise typer.Exit(1) from exc
     finally:
