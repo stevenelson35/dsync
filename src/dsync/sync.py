@@ -1,10 +1,14 @@
 """Safe rsync orchestration."""
 
-import shutil
+import codecs
+import locale
 import os
+import re
+import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable
 
 from .compare import Differences
 from .inventory import marker
@@ -70,9 +74,28 @@ def _rsync_command(source: Path, target: Path, *, apply: bool, checksum: bool,
 
 
 def run(source: Path, target: Path, *, apply: bool = False, checksum: bool = False,
-        delete: bool = False) -> SyncResult:
+        delete: bool = False, progress: Callable[[str], None] | None = None) -> SyncResult:
     command = _rsync_command(source, target, apply=apply, checksum=checksum, delete=delete,
                              verify=apply)
+    if progress:
+        command[1:1] = ["--info=progress2", "--outbuf=L"]
+        with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as process:
+            assert process.stdout is not None
+            decoder = codecs.getincrementaldecoder(locale.getpreferredencoding(False))(errors="replace")
+            pending = ""
+            while chunk := process.stdout.read1(8192):
+                pending += decoder.decode(chunk)
+                while match := re.search(r"[\r\n]", pending):
+                    line, pending = pending[:match.start()], pending[match.end():]
+                    if line:
+                        progress(line + "\n")
+            pending += decoder.decode(b"", final=True)
+            if pending:
+                progress(pending + "\n")
+            returncode = process.wait()
+        if returncode:
+            raise SyncError(f"rsync failed with status {returncode}; see the output above.")
+        return SyncResult(command, returncode, "")
     completed = subprocess.run(command, text=True, capture_output=True)
     output = completed.stdout + completed.stderr
     if completed.returncode:

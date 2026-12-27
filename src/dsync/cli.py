@@ -1,6 +1,7 @@
 """Command line interface for dsync."""
 
 import json
+import time
 from pathlib import Path
 from typing import Annotated
 
@@ -15,6 +16,29 @@ app = typer.Typer(no_args_is_help=True, help="Safe checksum-backed removable-dri
 
 def _root(path: Path) -> Path:
     return path.expanduser().resolve()
+
+
+def _scan_with_progress(root: Path, label: str, *, full: bool = False) -> None:
+    started = time.monotonic()
+    last_report = started
+    typer.echo(f"{label}: scanning (total file count unknown until complete).")
+
+    def report(stats: inventory.ScanStats) -> None:
+        nonlocal last_report
+        now = time.monotonic()
+        if now - last_report >= 5:
+            typer.echo(
+                f"{label}: {stats.scanned:,} files checked "
+                f"({stats.hashed:,} hashed, {stats.reused:,} reused; {now - started:.0f}s elapsed)."
+            )
+            last_report = now
+
+    stats = inventory.scan(root, full=full, progress=report)
+    typer.echo(
+        f"{label}: completed {stats.scanned:,} files "
+        f"({stats.hashed:,} hashed, {stats.reused:,} reused; "
+        f"{time.monotonic() - started:.0f}s elapsed)."
+    )
 
 
 @app.command("init")
@@ -92,6 +116,7 @@ def sync(
     checksum: Annotated[bool, typer.Option("-c", "--checksum", help="Compare file contents while transferring.")] = False,
     delete: Annotated[bool, typer.Option(help="Also delete target-only files.")] = False,
     yes_delete: Annotated[bool, typer.Option("--yes-delete", help="Confirm deletion non-interactively.")] = False,
+    progress: Annotated[bool, typer.Option(help="Show live scan and rsync progress.")] = False,
 ) -> None:
     """Copy source to target with rsync. Dry-run by default; --delete is explicit."""
     source, target = _root(source), _root(target)
@@ -105,14 +130,24 @@ def sync(
                 typer.secho("Deletion cancelled; the drive name did not match.", fg="red", err=True)
                 raise typer.Exit(1)
         typer.echo(f"Updating inventories: {source_info['name']} -> {target_info['name']}")
-        inventory.scan(source)
-        inventory.scan(target)
-        result = run(source, target, apply=apply, checksum=checksum, delete=delete)
-        typer.echo(result.output, nl=bool(result.output and not result.output.endswith("\n")))
+        if progress:
+            _scan_with_progress(source, "Source inventory")
+            _scan_with_progress(target, "Target inventory")
+            typer.echo("Rsync: checking and transferring files." if apply else "Rsync: checking files (dry run).")
+        else:
+            inventory.scan(source)
+            inventory.scan(target)
+        result = run(source, target, apply=apply, checksum=checksum, delete=delete,
+                     progress=(lambda line: typer.echo(line, nl=False)) if progress else None)
+        if not progress:
+            typer.echo(result.output, nl=bool(result.output and not result.output.endswith("\n")))
         if not apply:
             typer.echo("Dry run complete. Add --apply to copy files.")
             return
-        inventory.scan(target, full=True)
+        if progress:
+            _scan_with_progress(target, "Target verification", full=True)
+        else:
+            inventory.scan(target, full=True)
         differences = compare(source, target)
         assert_synced(differences, delete=delete)
         typer.echo("Post-sync full checksum verification passed.")

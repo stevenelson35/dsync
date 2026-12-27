@@ -108,6 +108,17 @@ scripts/sync_inboxes.sh --start 5 --end 8 --yes-apply
 
 The helper never passes `--delete`, so files present only on `D:` or `F:` are retained.
 
+Each run writes its output to a new file under `~/dsync-logs/` and prints the log path at startup.
+During each sync, it reports completed file counts for source and target inventory scans and target
+verification, and streams rsync's progress during its file-checking and transfer phase. File totals
+are unknown until each inventory scan finishes. Rsync's progress estimates apply to its own phase,
+not the entire batch, and can change as files are discovered. A separate 30-second heartbeat reports
+the current operation and elapsed time even when it makes no progress; it does not prove that the
+underlying command is advancing. The final log line records exit status and total elapsed time. After
+a reboot, a log without that line indicates the run did not exit normally.
+
+For the same progress output when syncing a single pair directly, add `--progress` to `dsync sync`.
+
 ## Verify
 
 ```sh

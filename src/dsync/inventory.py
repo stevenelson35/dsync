@@ -8,6 +8,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Callable
 
 INVENTORY_VERSION = 1
 META_DIR = ".dsync"
@@ -29,11 +30,13 @@ class ScanStats:
     removed: int = 0
 
 
-def _sha256(path: Path) -> str:
+def _sha256(path: Path, progress: Callable[[], None] | None = None) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:
         for block in iter(lambda: stream.read(1 << 20), b""):
             digest.update(block)
+            if progress:
+                progress()
     return digest.hexdigest()
 
 
@@ -134,7 +137,8 @@ def iter_files(root: Path):
             yield path.relative_to(root).as_posix(), path, stat
 
 
-def scan(root: Path, full: bool = False) -> ScanStats:
+def scan(root: Path, full: bool = False,
+         progress: Callable[[ScanStats], None] | None = None) -> ScanStats:
     root = root.resolve()
     marker(root)
     stats = ScanStats()
@@ -148,7 +152,6 @@ def scan(root: Path, full: bool = False) -> ScanStats:
     now = datetime.now(timezone.utc).isoformat()
     try:
         for relative, path, stat in iter_files(root):
-            stats.scanned += 1
             seen.add(relative)
             old = previous.get(relative)
             unchanged = old and old["size"] == stat.st_size and old["mtime_ns"] == stat.st_mtime_ns
@@ -159,7 +162,7 @@ def scan(root: Path, full: bool = False) -> ScanStats:
                     "UPDATE files SET verified_at = ? WHERE path = ?", (now, relative)
                 )
             else:
-                digest = _sha256(path)
+                digest = _sha256(path, (lambda: progress(stats)) if progress else None)
                 stats.hashed += 1
                 if old is None:
                     stats.added += 1
@@ -173,6 +176,9 @@ def scan(root: Path, full: bool = False) -> ScanStats:
                          verified_at = excluded.verified_at""",
                     (relative, stat.st_size, stat.st_mtime_ns, digest, now),
                 )
+            stats.scanned += 1
+            if progress:
+                progress(stats)
         missing = sorted(set(previous) - seen)
         stats.removed = len(missing)
         conn.executemany("DELETE FROM files WHERE path = ?", [(path,) for path in missing])

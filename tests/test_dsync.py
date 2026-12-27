@@ -1,6 +1,7 @@
 import json
 import os
 import shutil
+import threading
 from pathlib import Path
 
 import pytest
@@ -8,7 +9,7 @@ from typer.testing import CliRunner
 
 from dsync.cli import app
 from dsync.inventory import InventoryError, initialize, marker, scan
-from dsync.sync import _rsync_command
+from dsync.sync import SyncError, _rsync_command, run
 
 runner = CliRunner()
 
@@ -105,6 +106,80 @@ def test_sync_is_dry_run_by_default_then_applies_and_verifies(tmp_path):
     assert "Post-sync full checksum verification passed" in apply.output
     assert (target / "new.txt").read_text() == "new"
     assert not (target / ".dsync" / "inventory.sqlite3.part").exists()
+
+
+def test_sync_progress_reports_phases_and_preserves_target_extras(tmp_path, monkeypatch):
+    source, target = drives(tmp_path)
+    (source / "new.txt").write_text("new")
+    (target / "extra.txt").write_text("extra")
+    ticks = iter(range(1000))
+    monkeypatch.setattr("dsync.cli.time.monotonic", lambda: next(ticks) * 5)
+
+    dry = invoke("sync", str(source), str(target), "--progress")
+    assert "Source inventory: 1 files checked" in dry.output
+    assert "Rsync: checking files (dry run)." in dry.output
+    assert not (target / "new.txt").exists()
+
+    applied = invoke("sync", str(source), str(target), "--apply", "--progress")
+    assert "Rsync: checking and transferring files." in applied.output
+    assert "Target verification: completed 2 files" in applied.output
+    assert "Post-sync full checksum verification passed." in applied.output
+    assert (target / "new.txt").read_text() == "new"
+    assert (target / "extra.txt").read_text() == "extra"
+    assert not (source / "extra.txt").exists()
+
+
+def test_scan_progress_counts_only_completed_files_during_hashing(tmp_path):
+    source, _ = drives(tmp_path)
+    (source / "large.bin").write_bytes(b"x" * ((1 << 20) + 1))
+    counts = []
+    stats = scan(source, progress=lambda s: counts.append((s.scanned, s.hashed)))
+    assert counts == [(0, 0), (0, 0), (1, 1)]
+    assert stats.scanned == 1
+
+
+def test_rsync_progress_is_streamed_before_process_finishes(tmp_path, monkeypatch):
+    gate = tmp_path / "gate"
+    fake = tmp_path / "fake-rsync"
+    fake.write_text(
+        "#!/bin/sh\nprintf 'first update\\r'\n"
+        f"while [ ! -f '{gate}' ]; do /usr/bin/sleep 0.05; done\n"
+        "printf 'last update\\n'\n"
+    )
+    fake.chmod(0o755)
+    monkeypatch.setattr("dsync.sync._rsync_command", lambda *args, **kwargs: [str(fake)])
+    received = []
+    first = threading.Event()
+    errors = []
+
+    def execute():
+        try:
+            run(tmp_path, tmp_path, progress=lambda line: (received.append(line), first.set()))
+        except Exception as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=execute)
+    thread.start()
+    try:
+        assert first.wait(5), "rsync output was not streamed while the process was running"
+        assert thread.is_alive()
+    finally:
+        gate.touch()
+        thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert not errors
+    assert received == ["first update\n", "last update\n"]
+
+
+def test_streamed_rsync_error_is_visible_and_fails(tmp_path, monkeypatch):
+    fake = tmp_path / "fake-rsync"
+    fake.write_text("#!/bin/sh\nprintf 'disk error\\n' >&2\nexit 23\n")
+    fake.chmod(0o755)
+    monkeypatch.setattr("dsync.sync._rsync_command", lambda *args, **kwargs: [str(fake)])
+    output = []
+    with pytest.raises(SyncError, match="rsync failed with status 23"):
+        run(tmp_path, tmp_path, progress=output.append)
+    assert output == ["disk error\n"]
 
 
 def test_delete_requires_confirmation_and_name_match(tmp_path):

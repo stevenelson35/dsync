@@ -8,6 +8,7 @@ Usage: scripts/sync_inboxes.sh [--start 1] [--end 13] [--yes-apply]
 
 Registers missing dsync markers, dry-runs E: to D: and F:, then prompts before
 applying each inbox. The --yes-apply option applies without prompting.
+Output is saved to a new log in ~/dsync-logs, with periodic elapsed-time updates.
 
 Inbox 1 is /mnt/<drive>/psort_inbox; later inboxes have a _2 through _13 suffix.
 EOF
@@ -52,13 +53,6 @@ fi
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$repo_root"
 
-for drive in d e f; do
-    if ! mountpoint -q "/mnt/$drive"; then
-        echo "/mnt/$drive is not mounted. Connect the drive and mount it in WSL first." >&2
-        exit 1
-    fi
-done
-
 inbox_root() {
     local drive=$1
     local number=$2
@@ -91,8 +85,31 @@ register_if_missing() {
     fi
 
     echo "Registering $root as $name"
-    uv run dsync init "$root" --name "$name"
+    run_with_status "Registering $root" uv run dsync init "$root" --name "$name"
 }
+
+run_with_status() (
+    local label=$1
+    shift
+    local started=$SECONDS heartbeat_pid
+
+    (
+        timer=
+        trap 'kill "$timer" 2>/dev/null || true; exit' TERM
+        while true; do
+            sleep 30 &
+            timer=$!
+            wait "$timer" || exit
+            printf '[%s] Still running: %s (elapsed %ds)\n' \
+                "$(date '+%Y-%m-%d %H:%M:%S%z')" "$label" "$((SECONDS - started))"
+        done
+    ) &
+    heartbeat_pid=$!
+    trap 'kill "$heartbeat_pid" 2>/dev/null || true; wait "$heartbeat_pid" 2>/dev/null || true' EXIT
+    "$@"
+    printf '[%s] Finished: %s (elapsed %ds)\n' \
+        "$(date '+%Y-%m-%d %H:%M:%S%z')" "$label" "$((SECONDS - started))"
+)
 
 validate_markers() {
     local source=$1
@@ -128,6 +145,28 @@ for root, marker_id in markers.items():
 PY
 }
 
+mkdir -p "$HOME/dsync-logs"
+log_file=$(mktemp "$HOME/dsync-logs/sync-inboxes-$(date '+%Y%m%d-%H%M%S')-XXXXXX.log")
+
+{
+started=$SECONDS
+finish_log() {
+    local status=$?
+    printf '[%s] Run ended with exit status %d (elapsed %ds)\n' \
+        "$(date '+%Y-%m-%d %H:%M:%S%z')" "$status" "$((SECONDS - started))"
+}
+trap finish_log EXIT
+
+printf '[%s] Log: %s\n' "$(date '+%Y-%m-%d %H:%M:%S%z')" "$log_file"
+printf 'Inbox range: %s through %s; automatic apply: %s\n' "$start" "$end" "$yes_apply"
+
+for drive in d e f; do
+    if ! mountpoint -q "/mnt/$drive"; then
+        echo "/mnt/$drive is not mounted. Connect the drive and mount it in WSL first." >&2
+        exit 1
+    fi
+done
+
 for number in $(seq "$start" "$end"); do
     source=$(inbox_root e "$number")
     target_d=$(inbox_root d "$number")
@@ -153,10 +192,10 @@ for number in $(seq "$start" "$end"); do
 
     echo
     echo "Dry run: E: -> D:"
-    uv run dsync sync "$source" "$target_d"
+    run_with_status "Inbox $number dry run E: -> D:" uv run dsync sync "$source" "$target_d" --progress
     echo
     echo "Dry run: E: -> F:"
-    uv run dsync sync "$source" "$target_f"
+    run_with_status "Inbox $number dry run E: -> F:" uv run dsync sync "$source" "$target_f" --progress
 
     apply=false
     if "$yes_apply"; then
@@ -174,10 +213,10 @@ for number in $(seq "$start" "$end"); do
     if [[ "$apply" == true ]]; then
         echo
         echo "Applying: E: -> D:"
-        uv run dsync sync "$source" "$target_d" --apply
+        run_with_status "Inbox $number apply E: -> D:" uv run dsync sync "$source" "$target_d" --apply --progress
         echo
         echo "Applying: E: -> F:"
-        uv run dsync sync "$source" "$target_f" --apply
+        run_with_status "Inbox $number apply E: -> F:" uv run dsync sync "$source" "$target_f" --apply --progress
     else
         echo "Apply skipped for inbox $number."
     fi
@@ -185,3 +224,4 @@ done
 
 echo
 echo "Inbox synchronization range complete."
+} 2>&1 | tee "$log_file"
