@@ -15,6 +15,7 @@ from dsync.tui import DirectoryPane, DsyncApp
 from dsync.tui_files import _check_local_rename, directory_anchor, rename_anchor
 from dsync.tui_local_move import LocalMoveScreen
 from dsync.tui_local_move_jobs import ConfirmLocalMoveJobScreen, LocalMoveJobsScreen
+from dsync.tui_bulk_local_transfer import BulkLocalMoveScreen
 
 
 @pytest.fixture
@@ -416,3 +417,152 @@ def test_clone_copy_cannot_use_pending_move_source(move_environment, tmp_path):
     with pytest.raises(CloneError, match="pending local move"):
         clone_copy.start_copy(registry, "Photos", 1, source / "photo.jpg", "photo.jpg")
     assert (source / "photo.jpg").read_bytes() == b"photo data"
+
+
+@pytest.mark.parametrize("size", [(80, 24), (120, 40)])
+def test_browser_bulk_moves_files_across_filesystems(move_environment, tmp_path, monkeypatch, size):
+    registry, source, destination = move_environment
+    (source / "second.jpg").write_bytes(b"second")
+    monkeypatch.setenv("HOME", str(source))
+
+    async def exercise():
+        app = DsyncApp(tmp_path / "state.sqlite3")
+        async with app.run_test(size=size) as pilot:
+            await pilot.click("#browse")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            left, right = list(app.screen.query(DirectoryPane))
+            right.query_one(".directory-path").value = str(destination)
+            await pilot.click(right.query_one(".open"))
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            for name in ("photo.jpg", "second.jpg"):
+                left.query_one(".directory-entries").highlighted = next(
+                    i for i, entry in enumerate(left.entries) if entry[0] == name
+                )
+                await pilot.pause()
+                await pilot.click(left.query_one(".mark-entry"))
+                await pilot.pause(0.25)
+            await pilot.click(left.query_one(".move-marked"))
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert isinstance(app.screen, BulkLocalMoveScreen)
+            assert not app.screen.query_one("#bulk-local-move-confirm").disabled
+            assert (source / "photo.jpg").exists() and (source / "second.jpg").exists()
+            await pilot.click("#bulk-local-move-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert not (source / "photo.jpg").exists() and not (source / "second.jpg").exists()
+            assert (destination / "photo.jpg").read_bytes() == b"photo data"
+            assert (destination / "second.jpg").read_bytes() == b"second"
+
+    asyncio.run(exercise())
+    assert len(local_moves.moves(registry)) == 2
+    assert all(move["status"] == "completed" for move in local_moves.moves(registry))
+
+
+def test_bulk_cross_filesystem_move_retains_failed_job_for_recovery(move_environment, tmp_path, monkeypatch):
+    registry, source, destination = move_environment
+    (source / "second.jpg").write_bytes(b"second")
+    monkeypatch.setenv("HOME", str(source))
+    finish = local_moves.finish_move
+
+    def interrupt(registry, move_id, *args, **kwargs):
+        if local_moves.describe_move(registry, move_id)["name"] == "second.jpg":
+            raise CloneError("test interruption")
+        return finish(registry, move_id, *args, **kwargs)
+
+    monkeypatch.setattr(local_moves, "finish_move", interrupt)
+
+    async def exercise():
+        app = DsyncApp(tmp_path / "state.sqlite3")
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.click("#browse")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            left, right = list(app.screen.query(DirectoryPane))
+            right.query_one(".directory-path").value = str(destination)
+            await pilot.click(right.query_one(".open"))
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            for name in ("photo.jpg", "second.jpg"):
+                left.query_one(".directory-entries").highlighted = next(
+                    i for i, entry in enumerate(left.entries) if entry[0] == name
+                )
+                await pilot.pause()
+                await pilot.click(left.query_one(".mark-entry"))
+                await pilot.pause(0.25)
+            await pilot.click(left.query_one(".move-marked"))
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await pilot.click("#bulk-local-move-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            status = str(app.screen.query_one("#bulk-local-move-status").content)
+            assert "Moved 1/2" in status and "journaled" in status
+            assert app.screen.current_job in status
+            assert (destination / "photo.jpg").read_bytes() == b"photo data"
+            assert (source / "second.jpg").read_bytes() == b"second"
+            await pilot.press("escape")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert set(left.marked) == {"second.jpg"}
+
+    asyncio.run(exercise())
+    pending = [row for row in local_moves.moves(registry) if row["status"] != "completed"]
+    assert len(pending) == 1 and pending[0]["name"] == "second.jpg"
+    monkeypatch.setattr(local_moves, "finish_move", finish)
+    local_moves.finish_move(registry, pending[0]["id"])
+    assert (destination / "second.jpg").read_bytes() == b"second"
+
+
+def test_bulk_cross_filesystem_move_can_pause_after_journaling(move_environment, tmp_path, monkeypatch):
+    registry, source, destination = move_environment
+    monkeypatch.setenv("HOME", str(source))
+    entered, release = threading.Event(), threading.Event()
+    finish = local_moves.finish_move
+
+    def wait_then_finish(*args, **kwargs):
+        entered.set()
+        if not release.wait(10):
+            raise RuntimeError("Timed out waiting for pause test")
+        return finish(*args, **kwargs)
+
+    monkeypatch.setattr(local_moves, "finish_move", wait_then_finish)
+
+    async def exercise():
+        app = DsyncApp(tmp_path / "state.sqlite3")
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.click("#browse")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            left, right = list(app.screen.query(DirectoryPane))
+            right.query_one(".directory-path").value = str(destination)
+            await pilot.click(right.query_one(".open"))
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            left.query_one(".directory-entries").highlighted = next(
+                i for i, entry in enumerate(left.entries) if entry[0] == "photo.jpg"
+            )
+            await pilot.pause()
+            await pilot.click(left.query_one(".mark-entry"))
+            await pilot.click(left.query_one(".move-marked"))
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await pilot.click("#bulk-local-move-confirm")
+            try:
+                assert await asyncio.to_thread(entered.wait, 5)
+                await pilot.click("#bulk-local-move-pause")
+            finally:
+                release.set()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            status = str(app.screen.query_one("#bulk-local-move-status").content)
+            assert "Paused after 0/1" in status and "journaled" in status
+            assert (source / "photo.jpg").exists() and not (destination / "photo.jpg").exists()
+
+    asyncio.run(exercise())
+    job = local_moves.moves(registry)[0]
+    monkeypatch.setattr(local_moves, "finish_move", finish)
+    local_moves.finish_move(registry, job["id"])
+    assert (destination / "photo.jpg").read_bytes() == b"photo data"

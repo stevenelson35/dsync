@@ -227,8 +227,10 @@ refreshes, but are cleared when changing directories. All entries are checked be
 and rechecked before the batch starts; each move is checked again individually. The batch stops at
 the first error without undoing earlier moves. Successfully moved entries are unmarked; after a
 failure, inspect both paths for the failed entry before retrying. **Clear marks** removes the
-remaining selection. The same local-move restrictions apply, and no clone job is created.
-The batch is not journaled or resumable; after interruption, inspect both locations before retrying.
+remaining selection. No clone job is created. Same-filesystem batches are not journaled or
+resumable. Across filesystems, the batch accepts regular files only and journals each file
+individually; **Pause** requests a safe stop, and interrupted file moves can be reviewed and
+resumed under **Local moves**.
 For several regular files within one clone member, **Move clone marks** previews the selected
 files and the other pane's destination, then journals each source move. Other members require
 separate confirmation under **Renames**. The batch stops at the first error; an interrupted

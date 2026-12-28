@@ -1376,8 +1376,10 @@ def test_bulk_local_move_preflight_protects_destinations_and_symlink_aliases(tmp
         _validate_batch(tmp_path / "state.sqlite3", (rename_anchor(alias / "source", "a"),), destination)
     other_device = replace(destination, device=destination.device + 1)
     monkeypatch.setattr("dsync.tui_local_move.directory_anchor", lambda root: other_device)
+    _validate_batch(tmp_path / "state.sqlite3", sources, other_device)
+    (source / "folder").mkdir()
     with pytest.raises(CloneError, match="across filesystems"):
-        _validate_batch(tmp_path / "state.sqlite3", sources, other_device)
+        _validate_batch(tmp_path / "state.sqlite3", (rename_anchor(source, "folder"),), other_device)
 
 
 def test_bulk_local_move_preflight_protects_clone_and_pending_sources(browser_copy_environment):

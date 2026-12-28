@@ -1,6 +1,7 @@
 """Review and transfer marked non-clone entries without overwriting."""
 
 import sqlite3
+import threading
 import time
 from pathlib import Path
 
@@ -12,11 +13,19 @@ from textual.screen import ModalScreen
 from textual.widgets import Button, Static
 from textual.worker import get_current_worker
 
-from . import clone_copy, clone_queue
+from . import clone_copy, clone_queue, local_moves
 from .clones import CloneError, CloneRegistry
 from .tui_files import DirectoryAnchor, RenameAnchor
 from .tui_local_copy import _validate as _validate_copy, copy_local
 from .tui_local_move import _validate as _validate_move, move_local
+
+
+class BulkTransferStopped(Exception):
+    pass
+
+
+class BulkTransferPaused(Exception):
+    pass
 
 
 def _validate_batch(registry_path: Path, sources: tuple[RenameAnchor, ...], destination: DirectoryAnchor,
@@ -31,7 +40,10 @@ def _validate_batch(registry_path: Path, sources: tuple[RenameAnchor, ...], dest
             clone_copy._schema(registry)
             for source in sources:
                 try:
-                    (_validate_copy if copying else _validate_move)(registry, source, destination)
+                    if copying:
+                        _validate_copy(registry, source, destination)
+                    else:
+                        _validate_move(registry, source, destination, allow_cross_file=True)
                 except (CloneError, OSError) as exc:
                     raise CloneError(f"{source.directory.root / source.name}: {exc}") from exc
     finally:
@@ -65,6 +77,8 @@ class BulkLocalTransferScreen(ModalScreen[bool]):
         self.valid = False
         self.running = False
         self.started = False
+        self.current_job: str | None = None
+        self.pause_requested = threading.Event()
 
     @property
     def prefix(self) -> str:
@@ -83,11 +97,19 @@ class BulkLocalTransferScreen(ModalScreen[bool]):
                     "Only the displayed regular files will be copied, outside clone sets. Sources remain in place. "
                     "A failed copy may leave a partial or completed destination. "
                     if copying else
+                    "Only the displayed regular files will be moved across filesystems, outside clone sets. "
+                    "Each source is retained until its destination is verified. Ordinary permission bits and "
+                    "modification time are preserved when supported; other metadata may not be. "
+                    if self.sources and self.sources[0].directory.device != self.destination.device else
                     "Only the displayed entries will be moved, outside clone sets and on the same filesystem. "
                 ) + (
                     "Existing destinations are never overwritten. The batch stops at the first error; "
                     + ("earlier completed operations remain; interrupted source jobs can be resumed under Renames."
                        if self.clone_mode else
+                       "earlier moves remain; each file is journaled and interrupted moves can be reviewed "
+                       "under Local moves."
+                       if not copying and self.sources
+                       and self.sources[0].directory.device != self.destination.device else
                        "earlier completed operations remain. The batch is not resumable and creates no clone job.")
                 ))
                 details = Text()
@@ -99,6 +121,7 @@ class BulkLocalTransferScreen(ModalScreen[bool]):
             with Horizontal(id=f"{self.prefix}-actions", classes="bulk-local-actions"):
                 yield Button(f"{self.operation.capitalize()} marked", id=f"{self.prefix}-confirm", variant="warning",
                              compact=True, disabled=True)
+                yield Button("Pause", id=f"{self.prefix}-pause", compact=True, disabled=True)
                 yield Button("Cancel", id=f"{self.prefix}-cancel", compact=True)
 
     def on_mount(self) -> None:
@@ -133,6 +156,8 @@ class BulkLocalTransferScreen(ModalScreen[bool]):
             self.action_cancel()
         elif event.button.id == f"{self.prefix}-confirm":
             self.confirm()
+        elif event.button.id == f"{self.prefix}-pause":
+            self.pause()
 
     def confirm(self) -> None:
         if not self.valid or self.running:
@@ -140,6 +165,10 @@ class BulkLocalTransferScreen(ModalScreen[bool]):
         self.started = self.running = True
         self.query_one(f"#{self.prefix}-confirm", Button).disabled = True
         self.query_one(f"#{self.prefix}-cancel", Button).disabled = True
+        self.query_one(f"#{self.prefix}-pause", Button).disabled = (
+            self.operation != "move" or self.clone_mode or not self.sources
+            or self.sources[0].directory.device == self.destination.device
+        )
         self.query_one(f"#{self.prefix}-status", Static).update("Rechecking all marked entries...")
         self.app.run_worker(self._transfer, thread=True, exclusive=True, group=self.prefix, exit_on_error=False)
 
@@ -160,6 +189,20 @@ class BulkLocalTransferScreen(ModalScreen[bool]):
                 )
                 last_report = now
 
+        def checkpoint() -> None:
+            if worker.is_cancelled:
+                raise BulkTransferStopped()
+            if self.pause_requested.is_set():
+                raise BulkTransferPaused()
+
+        def report(message: str) -> None:
+            nonlocal last_report
+            checkpoint()
+            now = time.monotonic()
+            if not message.startswith("Copying or verifying:") or now - last_report >= 1:
+                self.app.call_from_thread(self._status, message)
+                last_report = now
+
         try:
             _validate_batch(self.registry_path, self.sources, self.destination, copying=copying)
             for current in self.sources:
@@ -171,9 +214,30 @@ class BulkLocalTransferScreen(ModalScreen[bool]):
                 )
                 if copying:
                     copy_local(self.registry_path, current, self.destination, progress)
+                elif current.directory.device != self.destination.device:
+                    checkpoint()
+                    registry = CloneRegistry(self.registry_path)
+                    try:
+                        with clone_queue.job_lock(registry):
+                            self.current_job = local_moves.start_move(registry, current, self.destination, checkpoint)
+                            local_moves.finish_move(registry, self.current_job, progress=report, checkpoint=checkpoint)
+                    finally:
+                        registry.close()
+                    self.current_job = None
                 else:
                     move_local(self.registry_path, current, self.destination)
                 self.completed.append(current.name)
+        except BulkTransferStopped:
+            return
+        except BulkTransferPaused:
+            if not worker.is_cancelled:
+                recovery = (f" Move {self.current_job} is journaled; review it under Local moves."
+                            if self.current_job else "")
+                self.app.call_from_thread(
+                    self._failed,
+                    f"Paused after {len(self.completed)}/{len(self.sources)} moves.{recovery}",
+                )
+            return
         except (CloneError, sqlite3.Error, OSError) as exc:
             if not worker.is_cancelled:
                 location = f" at {current.name}" if current is not None else (
@@ -181,6 +245,8 @@ class BulkLocalTransferScreen(ModalScreen[bool]):
                 )
                 self.app.call_from_thread(
                     self._failed, f"{verb} {len(self.completed)}/{len(self.sources)}; stopped{location}: {exc}"
+                    + (f" Move {self.current_job} is journaled; review it under Local moves."
+                       if self.current_job else "")
                 )
             return
         if not worker.is_cancelled:
@@ -191,8 +257,15 @@ class BulkLocalTransferScreen(ModalScreen[bool]):
 
     def _failed(self, message: str) -> None:
         self.running = self.valid = False
+        self.query_one(f"#{self.prefix}-pause", Button).disabled = True
         self.query_one(f"#{self.prefix}-cancel", Button).disabled = False
         self._status(message)
+
+    def pause(self) -> None:
+        if self.running and not self.query_one(f"#{self.prefix}-pause", Button).disabled:
+            self.pause_requested.set()
+            self.query_one(f"#{self.prefix}-pause", Button).disabled = True
+            self._status("Pause requested; stopping at a safe checkpoint...")
 
     def action_cancel(self) -> None:
         if not self.running:
