@@ -29,6 +29,7 @@ from .tui_copy_jobs import CopyJobsScreen
 from .tui_files import DirectoryAnchor, CreateDirectoryScreen, RenameAnchor, RenameScreen, directory_anchor, rename_anchor
 from .tui_jobs import JobsScreen
 from .tui_local_copy import LocalCopyScreen
+from .tui_local_delete import LocalDeleteScreen
 from .tui_local_move import LocalMoveScreen
 from .tui_members import RemoveMemberScreen
 from .tui_picker import DirectoryPicker
@@ -95,6 +96,8 @@ class DirectoryPane(Vertical):
             yield Button("Local move to other pane", classes="move-local", compact=True, disabled=True)
         with Horizontal(classes="pane-controls"):
             yield Button("Local copy to other pane", classes="copy-local", compact=True, disabled=True)
+        with Horizontal(classes="pane-controls"):
+            yield Button("Local delete...", classes="delete-local", compact=True, disabled=True)
         yield Static("Loading...", classes="directory-status")
         yield OptionList(classes="directory-entries", markup=False)
 
@@ -147,6 +150,7 @@ class DirectoryPane(Vertical):
         self.query_one(".delete-entry", Button).disabled = True
         self.query_one(".move-local", Button).disabled = True
         self.query_one(".copy-local", Button).disabled = True
+        self.query_one(".delete-local", Button).disabled = True
         start = self.page * self.PAGE_SIZE
         visible = self.entries[start:start + self.PAGE_SIZE]
         options.add_options([
@@ -221,6 +225,7 @@ class DirectoryPane(Vertical):
         self.query_one(".move-to-other", Button).disabled = link or directory or self.set_name is None
         self.query_one(".move-local", Button).disabled = link
         self.query_one(".copy-local", Button).disabled = link or directory
+        self.query_one(".delete-local", Button).disabled = link
         quarantine = self.query_one(".quarantine-entry", Button)
         quarantine.label = "Restore" if original_name(name) is not None else "Quarantine"
         quarantine.disabled = link or directory or self.set_name is None
@@ -338,6 +343,25 @@ class DirectoryPane(Vertical):
                 self.query_one(".directory-status", Static).update(Text(str(exc)))
                 return
             self.post_message(self.CopyLocal(self, source))
+
+    @on(Button.Pressed, ".delete-local")
+    def delete_local(self) -> None:
+        if self.current is None or self.selected_entry is None:
+            return
+        try:
+            anchor = rename_anchor(self.current, self.selected_entry)
+            screen = LocalDeleteScreen(self.registry_path, anchor)
+        except CloneError as exc:
+            self.query_one(".directory-status", Static).update(Text(str(exc)))
+            return
+
+        def deleted(confirmed: bool | None) -> None:
+            if confirmed:
+                self.notify("Deleted the local entry; no clone job was created.")
+            if screen.started:
+                self.load_directory(anchor.directory.root)
+
+        self.app.push_screen(screen, deleted)
 
     @on(OptionList.OptionSelected)
     def select_entry(self, event: OptionList.OptionSelected) -> None:

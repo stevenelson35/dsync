@@ -200,6 +200,14 @@ timestamps and other metadata are not preserved. An interrupted or failed copy m
 `.dsync-local-copy-*.partial` file or a completed destination. Check the reported paths before
 retrying; partial copies are not automatically resumed or deleted.
 
+For a regular file or empty directory outside clone sets, **Local delete...** previews permanent
+deletion and requires typing `DELETE`. It does not recursively delete directories, use a recycle bin,
+or create a clone job. The entry is first renamed to the displayed hidden staging name, and files
+are verified before unlinking. If interrupted or a failure occurs, check the original and staging
+paths; the entry may still exist under the staging name, or deletion may already have completed.
+Clone paths, the registry, pending copy sources, and directory paths that cannot be checked safely
+remain protected. Avoid changing files or directories during deletion.
+
 For a regular file in the selected clone set, **Quarantine** previews and renames only that
 copy to a hidden sibling whose name preserves its original filename. It does not delete the file,
 free space, change other members, or create a propagation job. Select the quarantined file in

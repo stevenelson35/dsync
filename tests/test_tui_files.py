@@ -23,6 +23,7 @@ from dsync.tui_clone_quarantine import (
 from dsync.tui_clone_rename import _preview
 from dsync.tui_files import create_directory, directory_anchor, directory_parts, rename_anchor, rename_local
 from dsync.tui_local_copy import LocalCopyScreen, copy_local
+from dsync.tui_local_delete import LocalDeleteScreen, delete_local
 from dsync.tui_local_move import LocalMoveScreen, move_local
 
 
@@ -513,6 +514,160 @@ def test_browser_local_copy_without_clone_set_requires_confirmation(tmp_path, mo
             await pilot.pause()
             assert (source / "entry").read_text() == (target / "entry").read_text() == "contents"
             assert any(entry[0] == "entry" for entry in right.entries)
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("kind", ["file", "directory"])
+def test_local_delete_removes_only_selected_entry(tmp_path, kind):
+    source = tmp_path / "source"
+    source.mkdir()
+    entry = source / "entry"
+    if kind == "file":
+        entry.write_text("contents")
+    else:
+        entry.mkdir()
+    (source / "keep").write_text("keep")
+    delete_local(tmp_path / "state.sqlite3", rename_anchor(source, "entry"),
+                 ".dsync-local-delete-test--entry")
+    assert not entry.exists()
+    assert (source / "keep").read_text() == "keep"
+    assert sorted(p.name for p in source.iterdir()) == ["keep"]
+
+
+def test_local_delete_refuses_nonempty_directory_and_changed_entry(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    entry = source / "entry"
+    entry.mkdir()
+    (entry / "keep").write_text("contents")
+    with pytest.raises(CloneError, match="Only empty directories"):
+        delete_local(tmp_path / "state.sqlite3", rename_anchor(source, "entry"), ".stage")
+    assert (entry / "keep").read_text() == "contents"
+    file = source / "file"
+    file.write_text("first")
+    anchor = rename_anchor(source, "file")
+    file.write_text("changed")
+    with pytest.raises(CloneError, match="changed since preview"):
+        delete_local(tmp_path / "state.sqlite3", anchor, ".stage")
+    assert file.read_text() == "changed"
+
+
+def test_local_delete_rejects_clone_paths_pending_sources_and_aliases(browser_copy_environment, tmp_path):
+    registry_path, source, roots = browser_copy_environment
+    nested = roots[0] / "nested"
+    nested.mkdir()
+    (nested / "entry").write_text("clone")
+    with pytest.raises(CloneError, match="clone members"):
+        delete_local(registry_path, rename_anchor(nested, "entry"), ".stage")
+    alias = tmp_path / "alias"
+    alias.symlink_to(roots[0], target_is_directory=True)
+    with pytest.raises(CloneError, match="canonical path"):
+        delete_local(registry_path, rename_anchor(alias / "nested", "entry"), ".stage")
+    registry = CloneRegistry(registry_path)
+    try:
+        clone_copy.start_copy(registry, "Photos", 1, source / "photo.jpg", "photo.jpg")
+    finally:
+        registry.close()
+    with pytest.raises(CloneError, match="pending copy references"):
+        delete_local(registry_path, rename_anchor(source, "photo.jpg"), ".stage")
+    assert (source / "photo.jpg").read_bytes() == b"photo data"
+    assert (nested / "entry").read_text() == "clone"
+
+
+def test_local_delete_keeps_changed_staged_file(tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "entry").write_text("contents")
+    stage = ".dsync-local-delete-test--entry"
+    hash_at = clone_rename._hash_at
+
+    def change_stage(fd, name, progress=None):
+        result = hash_at(fd, name, progress)
+        if name == stage:
+            (source / stage).write_text("changed")
+        return result
+
+    monkeypatch.setattr("dsync.tui_local_delete.clone_rename._hash_at", change_stage)
+    with pytest.raises(CloneError, match="No deletion was attempted"):
+        delete_local(tmp_path / "state.sqlite3", rename_anchor(source, "entry"), stage)
+    assert not (source / "entry").exists()
+    assert (source / stage).read_text() == "changed"
+
+
+def test_local_delete_reports_uncertainty_after_unlink(tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "entry").write_text("contents")
+    unlink = os.unlink
+
+    def fail_after_unlink(*args, **kwargs):
+        unlink(*args, **kwargs)
+        raise OSError("simulated failure")
+
+    monkeypatch.setattr("dsync.tui_local_delete.os.unlink", fail_after_unlink)
+    monkeypatch.setattr(os, "supports_dir_fd", os.supports_dir_fd | {fail_after_unlink})
+    with pytest.raises(CloneError, match="Deletion may have completed"):
+        delete_local(tmp_path / "state.sqlite3", rename_anchor(source, "entry"), ".stage")
+    assert not (source / "entry").exists()
+    assert not (source / ".stage").exists()
+
+
+def test_local_delete_refuses_directory_populated_after_staging(tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "entry").mkdir()
+    stage = ".stage"
+    from dsync.tui_local_delete import _empty_directory
+
+    def populate_stage(fd, name, anchor):
+        if name == stage:
+            (source / stage / "keep").write_text("contents")
+        _empty_directory(fd, name, anchor)
+
+    monkeypatch.setattr("dsync.tui_local_delete._empty_directory", populate_stage)
+    with pytest.raises(CloneError, match="No deletion was attempted"):
+        delete_local(tmp_path / "state.sqlite3", rename_anchor(source, "entry"), stage)
+    assert (source / stage / "keep").read_text() == "contents"
+
+
+@pytest.mark.parametrize("size", [(80, 24), (120, 40)])
+@pytest.mark.parametrize("kind", ["file", "directory"])
+def test_browser_local_delete_requires_confirmation(tmp_path, monkeypatch, size, kind):
+    source = tmp_path / "source"
+    source.mkdir()
+    entry = source / "entry"
+    if kind == "file":
+        entry.write_text("contents")
+    else:
+        entry.mkdir()
+    monkeypatch.setenv("HOME", str(source))
+
+    async def exercise():
+        app = DsyncApp(tmp_path / "state.sqlite3")
+        async with app.run_test(size=size) as pilot:
+            await pilot.click("#browse")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            left = list(app.screen.query(DirectoryPane))[0]
+            assert left.query_one(".directory-entries").region.height > 0
+            left.query_one(".directory-entries").highlighted = next(
+                i for i, item in enumerate(left.entries) if item[0] == "entry"
+            )
+            await pilot.pause()
+            await pilot.click(left.query_one(".delete-local"))
+            assert isinstance(app.screen, LocalDeleteScreen)
+            assert app.screen.query_one("#local-delete-confirm").disabled
+            await pilot.press("escape")
+            assert entry.exists()
+            await pilot.click(left.query_one(".delete-local"))
+            app.screen.query_one("#local-delete-confirmation", Input).value = "DELETE"
+            await pilot.pause()
+            await pilot.click("#local-delete-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert not entry.exists()
+            assert not any(item[0] == "entry" for item in left.entries)
 
     asyncio.run(exercise())
 
