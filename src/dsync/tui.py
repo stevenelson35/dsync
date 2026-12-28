@@ -1,5 +1,6 @@
 """Clone-set dashboard, comparison results, and file browser."""
 
+import asyncio
 import os
 import sqlite3
 import stat
@@ -13,6 +14,7 @@ from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.message import Message
 from textual.screen import ModalScreen, Screen
+from textual.suggester import Suggester
 from textual.widgets import Button, Footer, Header, Input, OptionList, Static
 from textual.widgets.option_list import Option
 from textual.worker import get_current_worker
@@ -46,6 +48,44 @@ from .tui_local_move_jobs import LocalMoveJobsScreen
 from .tui_members import RemoveMemberScreen
 from .tui_picker import DirectoryPicker
 from .tui_rename_jobs import RenameJobsScreen
+
+
+class DirectoryPathSuggester(Suggester):
+    def __init__(self, pane: "DirectoryPane"):
+        super().__init__(use_cache=False, case_sensitive=True)
+        self.pane = pane
+
+    @staticmethod
+    def _suggest(value: str) -> str | None:
+        parent, fragment = os.path.split(value)
+        prefix = value[:len(value) - len(fragment)] if fragment else value
+        directory = os.path.expanduser(parent or ".")
+        try:
+            with os.scandir(directory) as entries:
+                matches = []
+                for entry in entries:
+                    if (not entry.name.startswith(fragment)
+                            or (entry.name.startswith(".") and not fragment.startswith("."))):
+                        continue
+                    try:
+                        if entry.is_dir():
+                            matches.append(entry.name)
+                    except FileNotFoundError:
+                        continue
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        if not matches:
+            return None
+        name = fragment if fragment in matches else min(matches, key=lambda item: (item.casefold(), item))
+        return f"{prefix}{name}/"
+
+    async def get_suggestion(self, value: str) -> str | None:
+        try:
+            return await asyncio.to_thread(self._suggest, value)
+        except (OSError, ValueError) as exc:
+            if self.pane.is_mounted and self.pane.query_one(".directory-path", Input).value == value:
+                self.pane.query_one(".directory-status", Static).update(Text(f"Cannot suggest directories: {exc}"))
+            return None
 
 
 class DirectoryPane(Vertical):
@@ -112,8 +152,9 @@ class DirectoryPane(Vertical):
         self.marked: dict[str, RenameAnchor] = {}
 
     def compose(self) -> ComposeResult:
-        yield Static(self.title, classes="pane-title")
-        yield Input(str(self.initial), placeholder="Directory path", classes="directory-path")
+        yield Static(f"{self.title} (Right arrow: complete path)", classes="pane-title")
+        yield Input(str(self.initial), placeholder="Directory path", classes="directory-path",
+                    suggester=DirectoryPathSuggester(self))
         with Horizontal(classes="pane-controls"):
             yield Button("Open", classes="open", compact=True)
             yield Button("Up", classes="up", compact=True)

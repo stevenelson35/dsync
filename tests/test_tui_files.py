@@ -14,7 +14,7 @@ from dsync import clone_copy, clone_queue, clone_rename
 from dsync.cli import app as cli_app
 from dsync.clones import CloneError, CloneRegistry
 from dsync.inventory import initialize
-from dsync.tui import BrowserScreen, DirectoryPane, DsyncApp
+from dsync.tui import BrowserScreen, DirectoryPane, DirectoryPathSuggester, DsyncApp
 from dsync.tui_bulk_local_delete import BulkLocalDeleteScreen, _validate_batch as _validate_delete_batch
 from dsync.tui_bulk_clone_rename import BulkCloneRenameScreen
 from dsync.tui_bulk_clone_copy import BulkCloneCopyScreen
@@ -91,6 +91,88 @@ def test_directory_creation_rejects_metadata_as_anchor(tmp_path):
     metadata.mkdir()
     with pytest.raises(CloneError, match="metadata"):
         directory_anchor(metadata)
+
+
+def test_directory_suggestions_handle_paths_and_refresh(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / "repos").mkdir()
+    (tmp_path / "reports").mkdir()
+    (tmp_path / ".private").mkdir()
+    (tmp_path / "readme").write_text("not a directory")
+    (tmp_path / "alias").symlink_to(tmp_path / "repos", target_is_directory=True)
+    suggest = DirectoryPathSuggester._suggest
+    assert suggest("~/repo") == "~/reports/"
+    assert suggest("~/repos") == "~/repos/"
+    assert suggest("~/.p") == "~/.private/"
+    assert suggest("~/read") is None
+    assert suggest("~/a") == "~/alias/"
+    assert suggest("~/missing/child") is None
+    (tmp_path / "reports").rename(tmp_path / "archive")
+    assert suggest("~/repo") == "~/repos/"
+
+
+@pytest.mark.parametrize("pane_index", [0, 1])
+def test_browser_directory_path_suggestion_acceptance(tmp_path, monkeypatch, pane_index):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / "repos").mkdir()
+    (tmp_path / "repos" / "projects").mkdir()
+
+    async def exercise():
+        app = DsyncApp(tmp_path / "state.sqlite3")
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.click("#browse")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            pane = list(app.screen.query(DirectoryPane))[pane_index]
+            field = pane.query_one(".directory-path", Input)
+            field.focus()
+            field.value = f"{tmp_path}/re"
+            field.cursor_position = len(field.value)
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert field._suggestion == f"{tmp_path}/repos/"
+            await pilot.press("right")
+            assert field.value == f"{tmp_path}/repos/"
+            assert pane.current == tmp_path
+            await pilot.press("tab")
+            assert not field.has_focus
+            field.focus()
+            field.value += "pro"
+            field.cursor_position = len(field.value)
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await pilot.press("right")
+            assert field.value == f"{tmp_path}/repos/projects/"
+            await pilot.press("enter")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert pane.current == tmp_path / "repos" / "projects"
+
+    asyncio.run(exercise())
+
+
+def test_browser_directory_suggestion_reports_unreadable_parent(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    def refuse(value):
+        raise PermissionError("directory access denied")
+
+    async def exercise():
+        app = DsyncApp(tmp_path / "state.sqlite3")
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.click("#browse")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            pane = list(app.screen.query(DirectoryPane))[0]
+            monkeypatch.setattr(DirectoryPathSuggester, "_suggest", staticmethod(refuse))
+            field = pane.query_one(".directory-path", Input)
+            field.value = f"{tmp_path}/x"
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert "directory access denied" in str(pane.query_one(".directory-status", Static).content)
+            assert field.value == f"{tmp_path}/x"
+
+    asyncio.run(exercise())
 
 
 def test_browser_previews_and_creates_directories_only_after_confirmation(tmp_path, monkeypatch):
