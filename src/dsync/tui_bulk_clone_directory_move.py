@@ -3,6 +3,7 @@
 import os
 import sqlite3
 import stat
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -18,6 +19,7 @@ from textual.worker import get_current_worker
 from . import clone_directory, clone_queue
 from .clone_compare import _fingerprint, _member_path
 from .clones import CloneError, CloneRegistry
+from .tui_clone_directory import DirectoryMoveCancelled, DirectoryMovePaused
 from .tui_files import DirectoryAnchor, RenameAnchor, directory_anchor
 
 
@@ -118,6 +120,7 @@ class BulkCloneDirectoryMoveScreen(ModalScreen[bool]):
         self.current_job: str | None = None
         self.running = False
         self.started = False
+        self.pause_requested = threading.Event()
 
     def compose(self) -> ComposeResult:
         with Vertical(id="bulk-clone-directory-dialog"):
@@ -134,6 +137,7 @@ class BulkCloneDirectoryMoveScreen(ModalScreen[bool]):
             with Horizontal(id="bulk-clone-directory-actions"):
                 yield Button("Move marked", id="bulk-clone-directory-confirm", variant="warning",
                              compact=True, disabled=True)
+                yield Button("Pause", id="bulk-clone-directory-pause", compact=True, disabled=True)
                 yield Button("Cancel", id="bulk-clone-directory-cancel", compact=True)
 
     def on_mount(self) -> None:
@@ -182,6 +186,7 @@ class BulkCloneDirectoryMoveScreen(ModalScreen[bool]):
         self.running = self.started = True
         for selector in ("#bulk-clone-directory-confirm", "#bulk-clone-directory-cancel"):
             self.query_one(selector).disabled = True
+        self.query_one("#bulk-clone-directory-pause", Button).disabled = False
         self.query_one("#bulk-clone-directory-status", Static).update("Rechecking all marked directories...")
         self._move(self.previews)
 
@@ -194,7 +199,9 @@ class BulkCloneDirectoryMoveScreen(ModalScreen[bool]):
         def checkpoint() -> None:
             nonlocal last_report
             if worker.is_cancelled:
-                raise InterruptedError("Bulk directory move was interrupted.")
+                raise DirectoryMoveCancelled()
+            if self.pause_requested.is_set():
+                raise DirectoryMovePaused()
             now = time.monotonic()
             if now - last_report >= 5:
                 self.app.call_from_thread(self._status, "Still verifying the current directory tree...")
@@ -227,7 +234,17 @@ class BulkCloneDirectoryMoveScreen(ModalScreen[bool]):
                         self.current_job = None
             finally:
                 registry.close()
-        except InterruptedError:
+        except DirectoryMoveCancelled:
+            return
+        except DirectoryMovePaused:
+            if not worker.is_cancelled:
+                recovery = (
+                    f" Job {self.current_job} is journaled; review it under Directory moves."
+                    if self.current_job else ""
+                )
+                self.app.call_from_thread(
+                    self._failed, f"Paused after {len(self.completed)}/{len(self.sources)} moves.{recovery}"
+                )
             return
         except (CloneError, sqlite3.Error, OSError) as exc:
             if not worker.is_cancelled:
@@ -250,8 +267,16 @@ class BulkCloneDirectoryMoveScreen(ModalScreen[bool]):
     def _failed(self, message: str) -> None:
         self.running = False
         self.previews = ()
+        self.query_one("#bulk-clone-directory-pause", Button).disabled = True
         self.query_one("#bulk-clone-directory-cancel", Button).disabled = False
         self._status(message)
+
+    @on(Button.Pressed, "#bulk-clone-directory-pause")
+    def pause(self) -> None:
+        if self.running and not self.query_one("#bulk-clone-directory-pause", Button).disabled:
+            self.pause_requested.set()
+            self.query_one("#bulk-clone-directory-pause", Button).disabled = True
+            self._status("Pause requested; stopping at a safe checkpoint...")
 
     @on(Button.Pressed, "#bulk-clone-directory-cancel")
     def action_cancel(self) -> None:

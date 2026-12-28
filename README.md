@@ -244,7 +244,8 @@ only files or only directories. Each selected directory is independently tree-ve
 the destination parent must already exist inside the same clone member. Only the selected member moves
 initially. Review and confirm other members separately under **Directory moves**. Earlier directory
 moves remain completed if a later one fails; an interrupted current move can be resumed under
-**Directory moves**.
+**Directory moves**. **Pause** stops at a safe checkpoint; review any journaled current move there,
+then select remaining directories again.
 
 For a file or directory outside clone sets, **Local copy >** previews and copies it to the
 other pane, including across filesystems. It retains the source, never overwrites a destination,
