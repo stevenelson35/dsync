@@ -209,6 +209,14 @@ timestamps and other metadata are not preserved. An interrupted or failed copy m
 `.dsync-local-copy-*.partial` file or a completed destination. Check the reported paths before
 retrying; partial copies are not automatically resumed or deleted.
 
+For several regular files outside clone sets, use **Mark** and **Copy marked** to review and
+confirm copies into the other pane, including across filesystems. Directories cannot be copied;
+unmark them before starting. All marked entries are checked before confirmation and again before
+copying begins; each file is checked and verified individually. The batch stops at the first
+error, retains sources and earlier copies, and unmarks successful copies. Inspect any reported
+partial or completed destination before retrying. Like local bulk moves, this batch creates no
+clone job and is not journaled or resumable.
+
 For a regular file or empty directory outside clone sets, **Local delete...** previews permanent
 deletion and requires typing `DELETE`. It does not recursively delete directories, use a recycle bin,
 or create a clone job. The entry is first renamed to the displayed hidden staging name, and files

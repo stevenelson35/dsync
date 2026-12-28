@@ -15,7 +15,7 @@ from dsync.cli import app as cli_app
 from dsync.clones import CloneError, CloneRegistry
 from dsync.inventory import initialize
 from dsync.tui import BrowserScreen, DirectoryPane, DsyncApp
-from dsync.tui_bulk_local_move import BulkLocalMoveScreen, _validate_batch
+from dsync.tui_bulk_local_transfer import BulkLocalCopyScreen, BulkLocalMoveScreen, _validate_batch
 from dsync.tui_clone_rename import CloneRenameScreen
 from dsync.tui_clone_copy import CloneCopyScreen
 from dsync.tui_clone_delete import CloneDeleteScreen, _delete_local
@@ -968,7 +968,7 @@ def test_bulk_local_move_stops_on_uncertain_failure_and_retains_marks(tmp_path, 
             raise CloneError("The move may have completed; check both paths.")
         return result
 
-    monkeypatch.setattr("dsync.tui_bulk_local_move.move_local", fail_after_second)
+    monkeypatch.setattr("dsync.tui_bulk_local_transfer.move_local", fail_after_second)
 
     async def exercise():
         app = DsyncApp(tmp_path / "state.sqlite3")
@@ -1092,6 +1092,173 @@ def test_bulk_local_move_preflight_protects_registry(tmp_path):
     with pytest.raises(CloneError, match="registry"):
         _validate_batch(registry_path, (rename_anchor(tmp_path, registry_path.name),), directory_anchor(target))
     assert registry_path.exists()
+
+
+async def open_marked_local_copy(app, pilot, target, names):
+    await pilot.click("#browse")
+    await app.workers.wait_for_complete()
+    await pilot.pause()
+    left, right = list(app.screen.query(DirectoryPane))
+    right.query_one(".directory-path", Input).value = str(target)
+    await pilot.click(right.query_one(".open"))
+    await app.workers.wait_for_complete()
+    await pilot.pause()
+    for name in names:
+        left.query_one(".directory-entries").highlighted = next(
+            i for i, entry in enumerate(left.entries) if entry[0] == name
+        )
+        await pilot.pause()
+        await pilot.click(left.query_one(".mark-entry"))
+        await pilot.pause(0.25)
+    await pilot.click(left.query_one(".copy-marked"))
+    await app.workers.wait_for_complete()
+    await pilot.pause()
+    assert isinstance(app.screen, BulkLocalCopyScreen)
+    return left, right
+
+
+@pytest.mark.parametrize("size", [(80, 24), (120, 40)])
+def test_browser_bulk_local_copy_requires_confirmation_and_keeps_sources(tmp_path, monkeypatch, size):
+    source, target = tmp_path / "source", tmp_path / "target"
+    source.mkdir()
+    target.mkdir()
+    for name in ("a", "b"):
+        (source / name).write_text(name * 100)
+    monkeypatch.setenv("HOME", str(source))
+
+    async def exercise():
+        app = DsyncApp(tmp_path / "state.sqlite3")
+        async with app.run_test(size=size) as pilot:
+            left, right = await open_marked_local_copy(app, pilot, target, ("a", "b"))
+            details = str(app.screen.query_one("#bulk-local-copy-details", Static).content)
+            assert all(str(path / name) in details for path in (source, target) for name in ("a", "b"))
+            assert not app.screen.query_one("#bulk-local-copy-confirm").disabled
+            await pilot.press("escape")
+            assert not any(target.iterdir()) and set(left.marked) == {"a", "b"}
+            await pilot.click(left.query_one(".copy-marked"))
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await pilot.click("#bulk-local-copy-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            for name in ("a", "b"):
+                assert (source / name).read_text() == (target / name).read_text() == name * 100
+            assert not left.marked
+            assert {"a", "b"} <= {entry[0] for entry in right.entries}
+
+    asyncio.run(exercise())
+
+
+def test_browser_bulk_local_copy_across_filesystems(tmp_path, monkeypatch):
+    shared = Path("/dev/shm")
+    if not shared.is_dir() or not os.access(shared, os.W_OK) or shared.stat().st_dev == tmp_path.stat().st_dev:
+        pytest.skip("No writable second filesystem available")
+    source = tmp_path / "source"
+    source.mkdir()
+    for name in ("a", "b"):
+        (source / name).write_bytes(name.encode())
+    monkeypatch.setenv("HOME", str(source))
+
+    async def exercise(target):
+        app = DsyncApp(tmp_path / "state.sqlite3")
+        async with app.run_test(size=(120, 40)) as pilot:
+            await open_marked_local_copy(app, pilot, target, ("a", "b"))
+            await pilot.click("#bulk-local-copy-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            for name in ("a", "b"):
+                assert (source / name).read_bytes() == (target / name).read_bytes() == name.encode()
+
+    with tempfile.TemporaryDirectory(prefix="dsync-test-", dir=shared) as directory:
+        asyncio.run(exercise(Path(directory)))
+
+
+def test_bulk_local_copy_rechecks_all_sources_before_writing(tmp_path, monkeypatch):
+    source, target = tmp_path / "source", tmp_path / "target"
+    source.mkdir()
+    target.mkdir()
+    for name in ("a", "b"):
+        (source / name).write_text(name)
+    monkeypatch.setenv("HOME", str(source))
+
+    async def exercise():
+        app = DsyncApp(tmp_path / "state.sqlite3")
+        async with app.run_test(size=(120, 40)) as pilot:
+            left, _ = await open_marked_local_copy(app, pilot, target, ("a", "b"))
+            (source / "b").write_text("changed")
+            await pilot.click("#bulk-local-copy-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            status = str(app.screen.query_one("#bulk-local-copy-status", Static).content)
+            assert "before copying any entries" in status and "changed since preview" in status
+            assert not any(target.iterdir()) and set(left.marked) == {"a", "b"}
+
+    asyncio.run(exercise())
+
+
+def test_bulk_local_copy_stops_after_failure_and_preserves_partial_details(tmp_path, monkeypatch):
+    source, target = tmp_path / "source", tmp_path / "target"
+    source.mkdir()
+    target.mkdir()
+    for name in ("a", "b", "c"):
+        (source / name).write_text(name)
+    monkeypatch.setenv("HOME", str(source))
+    partial = target / ".dsync-local-copy-test.partial"
+
+    def fail_second(registry_path, anchor, destination, progress):
+        if anchor.name == "b":
+            partial.write_text("partial")
+            raise CloneError(f"The source was retained. A partial may remain; check {partial}.")
+        return copy_local(registry_path, anchor, destination, progress)
+
+    monkeypatch.setattr("dsync.tui_bulk_local_transfer.copy_local", fail_second)
+
+    async def exercise():
+        app = DsyncApp(tmp_path / "state.sqlite3")
+        async with app.run_test(size=(120, 40)) as pilot:
+            left, _ = await open_marked_local_copy(app, pilot, target, ("a", "b", "c"))
+            await pilot.click("#bulk-local-copy-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            status = str(app.screen.query_one("#bulk-local-copy-status", Static).content)
+            assert "Copied 1/3" in status and "stopped at b" in status and str(partial) in status
+            assert (target / "a").read_text() == "a" and partial.read_text() == "partial"
+            assert not (target / "c").exists()
+            assert all((source / name).exists() for name in ("a", "b", "c"))
+            await pilot.press("escape")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert set(left.marked) == {"b", "c"}
+
+    asyncio.run(exercise())
+
+
+def test_bulk_local_copy_preflight_rejects_directory_collision_and_protected_paths(browser_copy_environment):
+    registry_path, source, roots = browser_copy_environment
+    target = source / "target"
+    target.mkdir()
+    (source / "directory").mkdir()
+    ordinary = rename_anchor(source, "photo.jpg")
+    destination = directory_anchor(target)
+    with pytest.raises(CloneError, match="regular files only"):
+        _validate_batch(registry_path, (ordinary, rename_anchor(source, "directory")), destination, copying=True)
+    (target / "photo.jpg").write_text("keep")
+    with pytest.raises(CloneError, match="Destination already exists"):
+        _validate_batch(registry_path, (ordinary,), destination, copying=True)
+    (target / "photo.jpg").unlink()
+    with pytest.raises(CloneError, match="clone members"):
+        _validate_batch(registry_path, (ordinary,), directory_anchor(roots[0]), copying=True)
+    registry = CloneRegistry(registry_path)
+    try:
+        clone_copy.start_copy(registry, "Photos", 1, source / "photo.jpg", "photo.jpg")
+    finally:
+        registry.close()
+    with pytest.raises(CloneError, match="pending copy references"):
+        _validate_batch(registry_path, (ordinary,), destination, copying=True)
+    assert (source / "photo.jpg").read_bytes() == b"photo data"
+    assert not (target / "photo.jpg").exists()
 
 
 @pytest.fixture

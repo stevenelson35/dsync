@@ -20,7 +20,7 @@ from . import clone_queue, clone_rename
 from .clone_compare import Comparison, _member_path, compare_set
 from .clones import CloneError, CloneRegistry
 from .inventory import InventoryError, marker
-from .tui_bulk_local_move import BulkLocalMoveScreen
+from .tui_bulk_local_transfer import BulkLocalCopyScreen, BulkLocalMoveScreen
 from .tui_clone_copy import CloneCopyScreen
 from .tui_clone_delete import CloneDeleteScreen
 from .tui_clone_move import CloneMoveScreen
@@ -41,6 +41,12 @@ class DirectoryPane(Vertical):
     PAGE_SIZE = 250
 
     class MoveMarkedToOther(Message):
+        def __init__(self, pane: "DirectoryPane", sources: tuple[RenameAnchor, ...]):
+            super().__init__()
+            self.pane = pane
+            self.sources = sources
+
+    class CopyMarkedToOther(Message):
         def __init__(self, pane: "DirectoryPane", sources: tuple[RenameAnchor, ...]):
             super().__init__()
             self.pane = pane
@@ -106,10 +112,11 @@ class DirectoryPane(Vertical):
             yield Button("Local copy to other pane", classes="copy-local", compact=True, disabled=True)
         with Horizontal(classes="pane-controls"):
             yield Button("Local delete...", classes="delete-local", compact=True, disabled=True)
+            yield Button("Clear marks", classes="clear-marks", compact=True, disabled=True)
         with Horizontal(classes="pane-controls"):
             yield Button("Mark", classes="mark-entry", compact=True, disabled=True)
             yield Button("Move marked", classes="move-marked", compact=True, disabled=True)
-            yield Button("Clear marks", classes="clear-marks", compact=True, disabled=True)
+            yield Button("Copy marked", classes="copy-marked", compact=True, disabled=True)
         yield Static("Loading...", classes="directory-status")
         yield OptionList(classes="directory-entries", markup=False)
 
@@ -193,6 +200,7 @@ class DirectoryPane(Vertical):
         mark.disabled = self.selected_entry is None
         mark.label = "Unmark" if self.selected_entry in self.marked else "Mark"
         self.query_one(".move-marked", Button).disabled = not self.marked
+        self.query_one(".copy-marked", Button).disabled = not self.marked
         self.query_one(".clear-marks", Button).disabled = not self.marked
 
     def _update_marks(self) -> None:
@@ -232,6 +240,11 @@ class DirectoryPane(Vertical):
     def move_marked(self) -> None:
         if self.marked:
             self.post_message(self.MoveMarkedToOther(self, tuple(self.marked.values())))
+
+    @on(Button.Pressed, ".copy-marked")
+    def copy_marked(self) -> None:
+        if self.marked:
+            self.post_message(self.CopyMarkedToOther(self, tuple(self.marked.values())))
 
     @on(Input.Submitted)
     def submitted(self, event: Input.Submitted) -> None:
@@ -532,28 +545,36 @@ class BrowserScreen(Screen):
 
     @on(DirectoryPane.MoveMarkedToOther)
     def move_marked(self, event: DirectoryPane.MoveMarkedToOther) -> None:
+        self._transfer_marked(event.pane, event.sources, copying=False)
+
+    @on(DirectoryPane.CopyMarkedToOther)
+    def copy_marked(self, event: DirectoryPane.CopyMarkedToOther) -> None:
+        self._transfer_marked(event.pane, event.sources, copying=True)
+
+    def _transfer_marked(self, pane: DirectoryPane, sources: tuple[RenameAnchor, ...], *, copying: bool) -> None:
         panes = list(self.query(DirectoryPane))
-        target = next((pane for pane in panes if pane is not event.pane), None)
+        target = next((other for other in panes if other is not pane), None)
         if target is None or target.current is None:
-            event.pane.query_one(".directory-status", Static).update("Open the destination directory in the other pane.")
+            pane.query_one(".directory-status", Static).update("Open the destination directory in the other pane.")
             return
         try:
             destination = directory_anchor(target.current)
         except CloneError as exc:
-            event.pane.query_one(".directory-status", Static).update(Text(str(exc)))
+            pane.query_one(".directory-status", Static).update(Text(str(exc)))
             return
-        screen = BulkLocalMoveScreen(self.registry_path, event.sources, destination)
+        screen = (BulkLocalCopyScreen if copying else BulkLocalMoveScreen)(self.registry_path, sources, destination)
 
-        def moved(success: bool | None) -> None:
+        def transferred(success: bool | None) -> None:
             for name in screen.completed:
-                event.pane.marked.pop(name, None)
+                pane.marked.pop(name, None)
             if success:
-                self.notify(f"Moved {len(screen.completed):,} entries locally; no clone job was created.")
+                verb = "Copied" if copying else "Moved"
+                self.notify(f"{verb} {len(screen.completed):,} entries locally; no clone job was created.")
             if screen.started:
-                event.pane.load_directory(event.sources[0].directory.root)
+                pane.load_directory(sources[0].directory.root)
                 target.load_directory(destination.root)
 
-        self.app.push_screen(screen, moved)
+        self.app.push_screen(screen, transferred)
 
     @on(DirectoryPane.CopyLocal)
     def copy_local(self, event: DirectoryPane.CopyLocal) -> None:
