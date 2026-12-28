@@ -25,6 +25,7 @@ from .tui_bulk_local_delete import BulkLocalDeleteScreen
 from .tui_bulk_clone_rename import BulkCloneRenameScreen
 from .tui_bulk_clone_move import BulkCloneMoveScreen
 from .tui_bulk_clone_directory_move import BulkCloneDirectoryMoveScreen
+from .tui_bulk_clone_copy import BulkCloneCopyScreen
 from .tui_bulk_clone_delete import BulkCloneDeleteScreen
 from .tui_bulk_local_rename import BulkLocalRenameScreen
 from .tui_bulk_local_transfer import BulkLocalCopyScreen, BulkLocalMoveScreen
@@ -57,6 +58,12 @@ class DirectoryPane(Vertical):
             self.sources = sources
 
     class CopyMarkedToOther(Message):
+        def __init__(self, pane: "DirectoryPane", sources: tuple[RenameAnchor, ...]):
+            super().__init__()
+            self.pane = pane
+            self.sources = sources
+
+    class CopyMarkedClonesToOther(Message):
         def __init__(self, pane: "DirectoryPane", sources: tuple[RenameAnchor, ...]):
             super().__init__()
             self.pane = pane
@@ -141,6 +148,8 @@ class DirectoryPane(Vertical):
         with Horizontal(classes="pane-controls"):
             yield Button("Rename marked", classes="rename-marked", compact=True, disabled=True)
             yield Button("Rename clone marks", classes="rename-marked-clones", compact=True, disabled=True)
+        with Horizontal(classes="pane-controls"):
+            yield Button("Copy clone marks", classes="copy-marked-clones", compact=True, disabled=True)
         yield Static("Loading...", classes="directory-status")
         yield OptionList(classes="directory-entries", markup=False)
 
@@ -230,6 +239,7 @@ class DirectoryPane(Vertical):
         self.query_one(".rename-marked", Button).disabled = not self.marked
         self.query_one(".rename-marked-clones", Button).disabled = not self.marked or self.set_name is None
         self.query_one(".move-marked-clones", Button).disabled = not self.marked or self.set_name is None
+        self.query_one(".copy-marked-clones", Button).disabled = not self.marked or self.set_name is None
         self.query_one(".delete-marked-clones", Button).disabled = not self.marked or self.set_name is None
         self.query_one(".clear-marks", Button).disabled = not self.marked
 
@@ -280,6 +290,11 @@ class DirectoryPane(Vertical):
     def copy_marked(self) -> None:
         if self.marked:
             self.post_message(self.CopyMarkedToOther(self, tuple(self.marked.values())))
+
+    @on(Button.Pressed, ".copy-marked-clones")
+    def copy_marked_clones(self) -> None:
+        if self.marked and self.set_name is not None:
+            self.post_message(self.CopyMarkedClonesToOther(self, tuple(self.marked.values())))
 
     @on(Button.Pressed, ".delete-marked")
     def delete_marked(self) -> None:
@@ -690,6 +705,32 @@ class BrowserScreen(Screen):
     @on(DirectoryPane.CopyMarkedToOther)
     def copy_marked(self, event: DirectoryPane.CopyMarkedToOther) -> None:
         self._transfer_marked(event.pane, event.sources, copying=True)
+
+    @on(DirectoryPane.CopyMarkedClonesToOther)
+    def copy_marked_clones(self, event: DirectoryPane.CopyMarkedClonesToOther) -> None:
+        if self.set_name is None:
+            return
+        target = next((pane for pane in self.query(DirectoryPane) if pane is not event.pane), None)
+        if target is None or target.current is None:
+            event.pane.query_one(".directory-status", Static).update("Open the destination directory in the other pane.")
+            return
+        try:
+            destination = directory_anchor(target.current)
+        except CloneError as exc:
+            event.pane.query_one(".directory-status", Static).update(Text(str(exc)))
+            return
+        screen = BulkCloneCopyScreen(self.registry_path, self.set_name, event.sources, destination)
+
+        def copied(success: bool | None) -> None:
+            for name in screen.completed:
+                event.pane.marked.pop(name, None)
+            if success:
+                self.notify(f"Copied {len(screen.completed):,} files; review queued targets under Jobs.")
+            if screen.started:
+                event.pane.load_directory(event.sources[0].directory.root)
+                target.load_directory(destination.root)
+
+        self.app.push_screen(screen, copied)
 
     @on(DirectoryPane.MoveMarkedClonesToOther)
     def move_marked_clones(self, event: DirectoryPane.MoveMarkedClonesToOther) -> None:

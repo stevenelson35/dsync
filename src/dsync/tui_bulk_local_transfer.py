@@ -102,6 +102,9 @@ class BulkLocalTransferScreen(ModalScreen[bool]):
                               f"{'clone' if self.clone_mode else 'local'} {self.operation}(s)"))
             with VerticalScroll(id=f"{self.prefix}-details-scroll", classes="bulk-local-details-scroll"):
                 yield Static((
+                    "Only the displayed regular files will be copied into one clone member. Sources remain in place. "
+                    "Each copy is journaled; other members require separate confirmation under Jobs. "
+                    if self.clone_mode and copying else
                     "Only the displayed regular files will be moved within one clone member on the same filesystem. "
                     "Each source move is journaled; other members require separate confirmation under Renames. "
                     if self.clone_mode else
@@ -121,7 +124,9 @@ class BulkLocalTransferScreen(ModalScreen[bool]):
                     "Only the displayed entries will be moved, outside clone sets and on the same filesystem. "
                 ) + (
                     "Existing destinations are never overwritten. The batch stops at the first error; "
-                    + ("earlier completed operations remain; interrupted source jobs can be resumed under Renames."
+                    + ("earlier copies remain; interrupted copies can be reviewed and resumed under Copies."
+                       if self.clone_mode and copying else
+                       "earlier completed operations remain; interrupted source jobs can be resumed under Renames."
                        if self.clone_mode else
                        "earlier moves remain; each file is journaled and interrupted moves can be reviewed "
                        "under Local moves."

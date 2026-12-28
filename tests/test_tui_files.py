@@ -17,6 +17,7 @@ from dsync.inventory import initialize
 from dsync.tui import BrowserScreen, DirectoryPane, DsyncApp
 from dsync.tui_bulk_local_delete import BulkLocalDeleteScreen, _validate_batch as _validate_delete_batch
 from dsync.tui_bulk_clone_rename import BulkCloneRenameScreen
+from dsync.tui_bulk_clone_copy import BulkCloneCopyScreen
 from dsync.tui_bulk_clone_move import BulkCloneMoveScreen
 from dsync.tui_bulk_clone_delete import BulkCloneDeleteScreen, _preview_all as _preview_delete_batch
 from dsync.tui_bulk_local_rename import BulkLocalRenameScreen, _validate_batch as _validate_rename_batch
@@ -206,6 +207,120 @@ def test_browser_copy_refuses_changed_preview(browser_copy_environment):
             assert not (roots[0] / "photo.jpg").exists()
 
     asyncio.run(exercise())
+
+
+async def open_marked_clone_copy(app, pilot):
+    await pilot.click("#browse")
+    await app.workers.wait_for_complete()
+    await pilot.pause()
+    pane = list(app.screen.query(DirectoryPane))[0]
+    for name in ("photo.jpg", "second.jpg"):
+        pane.query_one(".directory-entries").highlighted = next(
+            i for i, entry in enumerate(pane.entries) if entry[0] == name
+        )
+        await pilot.pause()
+        await pilot.click(pane.query_one(".mark-entry"))
+        await pilot.pause(0.25)
+    assert set(pane.marked) == {"photo.jpg", "second.jpg"}
+    await pilot.click(pane.query_one(".copy-marked-clones"))
+    await app.workers.wait_for_complete()
+    await pilot.pause()
+    assert isinstance(app.screen, BulkCloneCopyScreen)
+    return pane
+
+
+@pytest.mark.parametrize("size", [(80, 24), (120, 40)])
+def test_bulk_clone_copy_queues_each_file_for_separate_confirmation(browser_copy_environment, size):
+    registry_path, source, roots = browser_copy_environment
+    (source / "second.jpg").write_bytes(b"second")
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=size) as pilot:
+            pane = await open_marked_clone_copy(app, pilot)
+            details = str(app.screen.query_one("#bulk-local-copy-details", Static).content)
+            assert "photo.jpg" in details and "second.jpg" in details and str(roots[1]) in details
+            await pilot.press("escape")
+            assert not (roots[0] / "photo.jpg").exists()
+            await pilot.click(pane.query_one(".copy-marked-clones"))
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await pilot.click("#bulk-local-copy-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert (source / "photo.jpg").read_bytes() == (roots[0] / "photo.jpg").read_bytes() == b"photo data"
+            assert (source / "second.jpg").read_bytes() == (roots[0] / "second.jpg").read_bytes() == b"second"
+            assert not (roots[1] / "photo.jpg").exists() and not (roots[1] / "second.jpg").exists()
+
+    asyncio.run(exercise())
+    registry = CloneRegistry(registry_path)
+    try:
+        jobs = clone_queue.jobs(registry)
+        assert len(jobs) == 2 and all(job["pending"] == 1 for job in jobs)
+        for job in jobs:
+            assert clone_queue.apply_job(registry, job["id"]) == 0
+        assert (roots[1] / "photo.jpg").read_bytes() == b"photo data"
+        assert (roots[1] / "second.jpg").read_bytes() == b"second"
+    finally:
+        registry.close()
+
+
+def test_bulk_clone_copy_rechecks_all_files_before_copying(browser_copy_environment):
+    registry_path, source, roots = browser_copy_environment
+    (source / "second.jpg").write_bytes(b"second")
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await open_marked_clone_copy(app, pilot)
+            (source / "second.jpg").write_bytes(b"changed")
+            await pilot.click("#bulk-local-copy-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert "changed" in str(app.screen.query_one("#bulk-local-copy-status", Static).content)
+            assert not (roots[0] / "photo.jpg").exists() and not (roots[0] / "second.jpg").exists()
+
+    asyncio.run(exercise())
+
+
+def test_bulk_clone_copy_reports_interrupted_copy_job(browser_copy_environment, monkeypatch):
+    registry_path, source, roots = browser_copy_environment
+    (source / "second.jpg").write_bytes(b"second")
+    finish = clone_copy.finish_copy
+    calls = 0
+
+    def interrupt_second(registry, copy_id, *args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise CloneError("simulated interruption")
+        return finish(registry, copy_id, *args, **kwargs)
+
+    monkeypatch.setattr(clone_copy, "finish_copy", interrupt_second)
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await open_marked_clone_copy(app, pilot)
+            await pilot.click("#bulk-local-copy-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            status = str(app.screen.query_one("#bulk-local-copy-status", Static).content)
+            assert "Copied 1/2" in status and "journaled" in status and "Copies" in status
+            assert (roots[0] / "photo.jpg").read_bytes() == b"photo data"
+            assert not (roots[0] / "second.jpg").exists()
+            assert not (roots[1] / "photo.jpg").exists()
+
+    asyncio.run(exercise())
+    registry = CloneRegistry(registry_path)
+    try:
+        pending = [row for row in clone_copy.copies(registry) if row["status"] == "pending"]
+        assert len(pending) == 1
+        finish(registry, pending[0]["id"])
+        assert (roots[0] / "second.jpg").read_bytes() == b"second"
+        assert len(clone_queue.jobs(registry)) == 2
+    finally:
+        registry.close()
 
 
 def test_browser_copy_reports_journal_and_supports_resume(browser_copy_environment, monkeypatch):

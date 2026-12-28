@@ -375,6 +375,12 @@ selected clone set. Review and confirm the copy; the source remains in place and
 queued for separate confirmation under **Jobs**. Interrupted copies can be reviewed and resumed
 under **Copies** on the dashboard. Resuming shows the current destination mapping and members for
 review. Different destination files are not overwritten.
+
+For several regular files, mark them and choose **Copy clone marks**. The batch reviews each source,
+destination, and clone member, then journals each confirmed copy independently. Target propagation
+still requires separate confirmation under **Jobs**. The batch stops at the first error; earlier copies
+remain and an interrupted copy can be resumed under **Copies**. Directories are not supported.
+
 To move a regular file, select it in one pane, open a directory in the same clone member in the other,
 and choose **Move to other pane**. Review and confirm the move; the selected file is moved, not copied,
 and the other members are queued for separate confirmation under **Renames**. Interrupted moves can
