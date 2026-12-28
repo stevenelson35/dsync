@@ -6,6 +6,7 @@ import os
 import re
 import sqlite3
 import stat
+import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
@@ -226,9 +227,9 @@ def _validate_targets(registry: CloneRegistry, rename: sqlite3.Row, members: lis
         raise CloneError("Clone membership changed since the rename was queued; review the job.")
 
 
-def start_file_rename(registry: CloneRegistry, name: str, member_number: int, path: str, new_name: str,
-                      progress: Callable[[], None] | None = None) -> str:
-    """Persist the rename and pending target definitions before changing any file."""
+def inspect_file_rename(registry: CloneRegistry, name: str, member_number: int, path: str,
+                        new_name: str) -> tuple[sqlite3.Row, Path, os.stat_result]:
+    """Validate a rename preview without modifying the filesystem or recording a job."""
     _schema(registry)
     set_id = registry.get_set(name)["id"]
     members = registry.members(name)
@@ -247,7 +248,40 @@ def start_file_rename(registry: CloneRegistry, name: str, member_number: int, pa
         with _parent(root, old.parts[:-1]) as fd:
             if _stat_at(fd, new.name) is not None:
                 raise CloneError(f"Destination already exists; nothing was overwritten: {new}")
+            info = _stat_at(fd, old.name)
+            if info is None or not stat.S_ISREG(info.st_mode):
+                raise CloneError(f"Not a regular file: {old}")
+            _check_parent(root, old.parts[:-1], fd)
+        current_root = root.stat()
+        if (_member_path(member) != root or
+                (current_root.st_dev, current_root.st_ino) != (root_info.st_dev, root_info.st_ino)):
+            raise CloneError("Source drive changed while inspecting the file.")
+    except OSError as exc:
+        raise CloneError(f"Cannot inspect source file: {exc}") from exc
+    return member, root, info
+
+
+def start_file_rename(registry: CloneRegistry, name: str, member_number: int, path: str, new_name: str,
+                      progress: Callable[[], None] | None = None, *,
+                      expected_member: tuple[str, str] | None = None,
+                      expected_stat: os.stat_result | None = None) -> str:
+    """Persist the rename and pending target definitions before changing any file."""
+    member, root, inspected = inspect_file_rename(registry, name, member_number, path, new_name)
+    if expected_member and (member["drive_id"], member["relative_path"]) != expected_member:
+        raise CloneError("Clone membership changed since the rename preview; preview it again.")
+    if expected_stat and _fingerprint(inspected) != _fingerprint(expected_stat):
+        raise CloneError("The selected file changed since the rename preview; preview it again.")
+    set_id = registry.get_set(name)["id"]
+    members = registry.members(name)
+    old, new = _relative(path), _new_path(_relative(path), new_name)
+    root_info = root.stat()
+    try:
+        with _parent(root, old.parts[:-1]) as fd:
+            if _stat_at(fd, new.name) is not None:
+                raise CloneError(f"Destination already exists; nothing was overwritten: {new}")
             info, digest = _hash_at(fd, old.name, progress)
+            if _fingerprint(info) != _fingerprint(inspected):
+                raise CloneError("The selected file changed since inspection; preview it again.")
             _check_parent(root, old.parts[:-1], fd)
         current_root = root.stat()
         if (_member_path(member) != root or
@@ -257,11 +291,16 @@ def start_file_rename(registry: CloneRegistry, name: str, member_number: int, pa
         raise CloneError(f"Cannot verify source file: {exc}") from exc
     rename_id = uuid.uuid4().hex
     expected_members = {(m["drive_id"], m["relative_path"]) for m in members}
+    source_key = (member["drive_id"], member["relative_path"])
+    if len(expected_members) < 2 or source_key not in expected_members:
+        raise CloneError("Clone membership changed during preview; compare again.")
     with registry.conn:
         registry.conn.execute("BEGIN IMMEDIATE")
         current_members = registry.members(name)
         if {(m["drive_id"], m["relative_path"]) for m in current_members} != expected_members:
             raise CloneError("Clone membership changed during preview; compare again.")
+        if next(m["root"] for m in current_members if (m["drive_id"], m["relative_path"]) == source_key) != member["root"]:
+            raise CloneError("Source drive mapping changed during preview; compare again.")
         _check_other_sets(registry, set_id, current_members, old, new)
         _check_pending(registry, set_id, current_members, old, new)
         registry.conn.execute(
@@ -315,6 +354,26 @@ def renames(registry: CloneRegistry) -> list[sqlite3.Row]:
            LEFT JOIN clone_file_rename_targets t ON t.rename_id=r.id
            GROUP BY r.id ORDER BY r.rowid"""
     ).fetchall()
+
+
+def describe_rename(registry: CloneRegistry, rename_id: str) -> sqlite3.Row:
+    rename = _rename(registry, rename_id)
+    result = registry.conn.execute(
+        """SELECT r.*, s.name, m.drive_name AS source_name, p.root AS source_root
+           FROM clone_file_renames r JOIN clone_sets s ON s.id=r.set_id
+           LEFT JOIN members m ON m.set_id=r.set_id AND m.drive_id=r.source_drive
+             AND m.relative_path=r.source_member
+           LEFT JOIN mounts p ON p.drive_id=r.source_drive WHERE r.id=?""",
+        (rename["id"],),
+    ).fetchone()
+    if result is None:
+        raise CloneError("The clone set for this rename no longer exists.")
+    return result
+
+
+def validate_rename_members(registry: CloneRegistry, rename_id: str) -> None:
+    rename = describe_rename(registry, rename_id)
+    _validate_targets(registry, rename, registry.members(rename["name"]))
 
 
 def targets(registry: CloneRegistry, rename_id: str) -> list[sqlite3.Row]:
@@ -476,7 +535,16 @@ def apply_file_rename(registry: CloneRegistry, rename_id: str,
                 continue
             if progress:
                 progress(f"Verifying and renaming {member['drive_name']}:{old}")
-            if not _rename_one(root, old, new, rename["size"], rename["digest"]):
+            last_report = time.monotonic()
+
+            def heartbeat() -> None:
+                nonlocal last_report
+                now = time.monotonic()
+                if progress and now - last_report >= 5:
+                    progress(f"Still verifying {member['drive_name']}:{old}")
+                    last_report = now
+
+            if not _rename_one(root, old, new, rename["size"], rename["digest"], heartbeat):
                 if progress:
                     progress(f"Pending {member['drive_name']}: neither name exists.")
                 continue
@@ -484,8 +552,8 @@ def apply_file_rename(registry: CloneRegistry, rename_id: str,
                 raise CloneError("A drive changed during renaming; review both names before retrying.")
             registry.conn.execute("UPDATE clone_file_rename_targets SET status='completed' WHERE id=?",
                                   (target["id"],))
-            if progress:
-                progress(f"Verified {member['drive_name']}:{new}")
+        if progress:
+            progress(f"Verified {member['drive_name']}:{new}")
     return registry.conn.execute(
         "SELECT COUNT(*) FROM clone_file_rename_targets WHERE rename_id=? AND status='pending'", (rename["id"],)
     ).fetchone()[0]

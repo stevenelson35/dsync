@@ -5,7 +5,7 @@ import sqlite3
 import time
 from contextlib import nullcontext
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Callable
 
 import typer
 
@@ -13,6 +13,7 @@ from . import inventory
 from . import clone_copy
 from . import clone_discovery
 from . import clone_queue
+from . import clone_rename
 from .clone_compare import compare_set
 from .clones import CloneError, CloneRegistry
 from .compare import compare
@@ -371,6 +372,162 @@ def clones_queue_import(path: Path) -> None:
         with clone_queue.job_lock(registry):
             clone_queue.import_jobs(registry, path)
         typer.echo("Imported job definitions; review and confirm before copying.")
+    except (CloneError, sqlite3.Error, OSError) as exc:
+        typer.secho(str(exc), fg="red", err=True)
+        raise typer.Exit(1) from exc
+    finally:
+        registry.close()
+
+
+def _rename_heartbeat() -> Callable[[], None]:
+    last_report = time.monotonic()
+
+    def report() -> None:
+        nonlocal last_report
+        now = time.monotonic()
+        if now - last_report >= 5:
+            typer.echo("Still verifying the file...")
+            last_report = now
+
+    return report
+
+
+@clones_app.command("rename-file")
+def clones_rename_file(
+    name: str,
+    member: int,
+    path: str,
+    new_name: str,
+    apply: Annotated[bool, typer.Option(help="Rename the selected copy and queue the other members.")] = False,
+) -> None:
+    """Preview or rename one clone file and queue the other members."""
+    registry = _registry()
+    try:
+        with clone_queue.job_lock(registry):
+            selected, root, info = clone_rename.inspect_file_rename(registry, name, member, path, new_name)
+            typer.echo(f"Clone set: {name}")
+            typer.echo(f"Source: {selected['drive_name']} [{selected['drive_id'][:8]}]: {root} / {path}")
+            typer.echo(f"New name: {new_name} ({info.st_size:,} bytes)")
+            typer.echo("The selected copy will be renamed without overwriting; other members require confirmation.")
+            if not apply:
+                typer.echo("Preview only. Add --apply to rename the selected copy.")
+                return
+            typer.echo("Verifying the source file...")
+            rename_id = clone_rename.start_file_rename(
+                registry, name, member, path, new_name, progress=_rename_heartbeat(),
+                expected_member=(selected["drive_id"], selected["relative_path"]), expected_stat=info,
+            )
+            typer.echo(f"Journaled rename {rename_id}; use `dsync clones rename-resume {rename_id}` if interrupted.")
+            clone_rename.finish_file_rename(registry, rename_id, progress=_rename_heartbeat())
+            typer.echo("Other members are pending; review with `dsync clones rename-list`.")
+    except (CloneError, sqlite3.Error, OSError) as exc:
+        typer.secho(str(exc), fg="red", err=True)
+        raise typer.Exit(1) from exc
+    finally:
+        registry.close()
+
+
+def _show_rename(registry: CloneRegistry, rename_id: str) -> sqlite3.Row:
+    rename = clone_rename.describe_rename(registry, rename_id)
+    typer.echo(f"Rename {rename['id']}  {rename['name']}: {rename['old_path']} -> {rename['new_path']}")
+    typer.echo(f"  Source: {rename['source_name'] or '(missing member)'} [{rename['source_drive'][:8]}]: "
+               f"{rename['source_root'] or '(not mapped)'} / {rename['source_member']}")
+    typer.echo(f"  {rename['size']:,} bytes; SHA-256 {rename['digest']}; {rename['status']}")
+    for target in clone_rename.targets(registry, rename["id"]):
+        typer.echo(f"  Target: {target['drive_name'] or '(missing member)'} [{target['drive_id'][:8]}]: "
+                   f"{target['root'] or '(not mapped)'} / {target['member_path']} - {target['status']}")
+    return rename
+
+
+@clones_app.command("rename-list")
+def clones_rename_list() -> None:
+    """List clone-file rename journals and their target status."""
+    registry = _registry()
+    try:
+        for rename in clone_rename.renames(registry):
+            _show_rename(registry, rename["id"])
+    except (CloneError, sqlite3.Error, OSError) as exc:
+        typer.secho(str(exc), fg="red", err=True)
+        raise typer.Exit(1) from exc
+    finally:
+        registry.close()
+
+
+@clones_app.command("rename-resume")
+def clones_rename_resume(rename_id: str) -> None:
+    """Confirm and resume an interrupted source rename."""
+    registry = _registry()
+    try:
+        with clone_queue.job_lock(registry):
+            rename = _show_rename(registry, rename_id)
+            clone_rename.validate_rename_members(registry, rename["id"])
+            if rename["status"] == "queued":
+                typer.echo("Source rename already completed; other members may still be pending.")
+                return
+            if not typer.confirm("Resume the source rename and queue the other members?", default=False):
+                typer.echo("No files renamed.")
+                return
+            clone_rename.finish_file_rename(registry, rename["id"], progress=_rename_heartbeat())
+            typer.echo("Source rename completed; other members remain pending.")
+    except (CloneError, sqlite3.Error, OSError) as exc:
+        typer.secho(str(exc), fg="red", err=True)
+        raise typer.Exit(1) from exc
+    finally:
+        registry.close()
+
+
+@clones_app.command("rename-apply")
+def clones_rename_apply(rename_id: str) -> None:
+    """Confirm and apply a queued rename to available clone members."""
+    registry = _registry()
+    try:
+        with clone_queue.job_lock(registry):
+            rename = _show_rename(registry, rename_id)
+            clone_rename.validate_rename_members(registry, rename["id"])
+            if rename["status"] != "queued":
+                raise CloneError("Finish the source rename with rename-resume before applying it to other members.")
+            if not any(row["status"] == "pending" for row in clone_rename.targets(registry, rename["id"])):
+                typer.echo("No pending targets.")
+                return
+            if not typer.confirm("Rename matching files on available targets?", default=False):
+                typer.echo("No files renamed.")
+                return
+            remaining = clone_rename.apply_file_rename(registry, rename["id"], progress=typer.echo)
+            if remaining:
+                typer.secho(f"{remaining} target(s) remain pending; reconnect or remap and retry.",
+                            fg="yellow", err=True)
+                raise typer.Exit(2)
+            typer.echo("All queued targets verified.")
+    except (CloneError, sqlite3.Error, OSError) as exc:
+        typer.secho(str(exc), fg="red", err=True)
+        raise typer.Exit(1) from exc
+    finally:
+        registry.close()
+
+
+@clones_app.command("rename-export")
+def clones_rename_export(path: Path) -> None:
+    """Export rename definitions to a new portable JSON file."""
+    registry = _registry()
+    try:
+        with clone_queue.job_lock(registry):
+            clone_rename.export_renames(registry, path)
+        typer.echo(f"Exported rename definitions to {path}; target completion status is not exported.")
+    except (CloneError, sqlite3.Error, OSError) as exc:
+        typer.secho(str(exc), fg="red", err=True)
+        raise typer.Exit(1) from exc
+    finally:
+        registry.close()
+
+
+@clones_app.command("rename-import")
+def clones_rename_import(path: Path) -> None:
+    """Import rename definitions as pending after importing their clone sets."""
+    registry = _registry()
+    try:
+        with clone_queue.job_lock(registry):
+            clone_rename.import_renames(registry, path)
+        typer.echo("Imported rename definitions; review and confirm before renaming.")
     except (CloneError, sqlite3.Error, OSError) as exc:
         typer.secho(str(exc), fg="red", err=True)
         raise typer.Exit(1) from exc

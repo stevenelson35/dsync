@@ -248,7 +248,37 @@ but the original computer is unavailable, remap the destination drive on the oth
 computer, a fully written partial can still be verified and published; an incomplete or mismatched
 partial is kept for review.
 
-Moving, renaming, and bulk operations are not implemented in the TUI yet.
+### Rename a clone file
+
+The CLI can rename one regular file and queue the same rename for other members:
+
+```sh
+uv run dsync clones rename-file Photos 1 'trip/image.jpg' 'new-name.jpg'
+uv run dsync clones rename-file Photos 1 'trip/image.jpg' 'new-name.jpg' --apply
+uv run dsync clones rename-list
+uv run dsync clones rename-apply <rename-id>
+```
+
+The first command previews; `--apply` renames only the selected copy and records pending targets.
+Applying targets asks for separate confirmation. It checks each file against the original content,
+does not overwrite either name, and leaves missing or offline targets pending. If interrupted before
+the source rename is recorded as complete, review `rename-list` and use `rename-resume <rename-id>`.
+Pending renames block conflicting copy and propagation jobs. Only file names can be changed this way;
+directory clone renames are not supported. Renaming requires Linux or WSL with atomic no-replace
+rename and directory-fsync support. Avoid changing files or remounting drives during operations.
+
+To transfer queued renames between computers, finish the source rename and export a new snapshot:
+
+```sh
+uv run dsync clones rename-export ~/renames-export.json
+uv run dsync clones rename-import ~/renames-export.json
+```
+
+Import clone-set definitions first. Imported targets start pending, and applying them still requires
+confirmation. Reimporting does not reset local completion. Snapshots do not synchronize automatically;
+keep the live database local and do not operate on the same drives from multiple computers at once.
+
+Clone-file rename, moving, and bulk operations are not implemented in the TUI yet.
 
 ## Verify
 

@@ -3,8 +3,10 @@ import os
 import sqlite3
 
 import pytest
+from typer.testing import CliRunner
 
 from dsync import clone_copy, clone_queue, clone_rename
+from dsync.cli import app
 from dsync.clones import CloneError, CloneRegistry
 from dsync.inventory import initialize
 
@@ -271,6 +273,100 @@ def test_rename_rejects_source_changes_since_journaling(rename_environment):
         clone_rename.finish_file_rename(registry, rename_id)
     assert (roots[0] / "photos" / "old.jpg").read_bytes() == b"modified"
     assert not (roots[0] / "photos" / "new.jpg").exists()
+
+
+def test_rename_rejects_changes_since_preview(rename_environment):
+    registry, roots = rename_environment
+    member, _, info = clone_rename.inspect_file_rename(registry, "Photos", 1, "old.jpg", "new.jpg")
+    (roots[0] / "photos" / "old.jpg").write_bytes(b"modified")
+    with pytest.raises(CloneError, match="changed since the rename preview"):
+        clone_rename.start_file_rename(
+            registry, "Photos", 1, "old.jpg", "new.jpg",
+            expected_member=(member["drive_id"], member["relative_path"]), expected_stat=info,
+        )
+    assert clone_rename.renames(registry) == []
+
+
+def test_rename_rejects_changed_member_since_preview(rename_environment):
+    registry, _ = rename_environment
+    with pytest.raises(CloneError, match="membership changed"):
+        clone_rename.start_file_rename(
+            registry, "Photos", 1, "old.jpg", "new.jpg", expected_member=("another-drive", "."),
+        )
+    assert clone_rename.renames(registry) == []
+
+
+def test_rename_cli_previews_and_confirms_each_phase(rename_environment, tmp_path, monkeypatch):
+    registry, roots = rename_environment
+    monkeypatch.setattr("dsync.cli._registry", lambda: CloneRegistry(tmp_path / "state.sqlite3"))
+    runner = CliRunner()
+    args = ["clones", "rename-file", "Photos", "1", "old.jpg", "new.jpg"]
+    preview = runner.invoke(app, args)
+    assert preview.exit_code == 0, preview.output
+    assert "Preview only" in preview.output
+    assert clone_rename.renames(registry) == []
+    started = runner.invoke(app, [*args, "--apply"])
+    assert started.exit_code == 0, started.output
+    rename_id = clone_rename.renames(registry)[0]["id"]
+    assert (roots[0] / "photos" / "new.jpg").exists()
+    assert all((root / "photos" / "old.jpg").exists() for root in roots[1:])
+    listing = runner.invoke(app, ["clones", "rename-list"])
+    assert rename_id in listing.output
+    assert "old.jpg -> new.jpg" in listing.output
+    declined = runner.invoke(app, ["clones", "rename-apply", rename_id], input="n\n")
+    assert declined.exit_code == 0, declined.output
+    assert all((root / "photos" / "old.jpg").exists() for root in roots[1:])
+    accepted = runner.invoke(app, ["clones", "rename-apply", rename_id], input="y\n")
+    assert accepted.exit_code == 0, accepted.output
+    assert all((root / "photos" / "new.jpg").read_bytes() == b"photo data" for root in roots)
+
+
+def test_rename_cli_resume_requires_confirmation(rename_environment, tmp_path, monkeypatch):
+    registry, roots = rename_environment
+    rename_id = clone_rename.start_file_rename(registry, "Photos", 1, "old.jpg", "new.jpg")
+    monkeypatch.setattr("dsync.cli._registry", lambda: CloneRegistry(tmp_path / "state.sqlite3"))
+    runner = CliRunner()
+    blocked = runner.invoke(app, ["clones", "rename-apply", rename_id], input="y\n")
+    assert blocked.exit_code == 1
+    assert "rename-resume" in blocked.output
+    declined = runner.invoke(app, ["clones", "rename-resume", rename_id], input="n\n")
+    assert declined.exit_code == 0, declined.output
+    assert (roots[0] / "photos" / "old.jpg").exists()
+    resumed = runner.invoke(app, ["clones", "rename-resume", rename_id], input="y\n")
+    assert resumed.exit_code == 0, resumed.output
+    assert (roots[0] / "photos" / "new.jpg").exists()
+    assert all((root / "photos" / "old.jpg").exists() for root in roots[1:])
+
+
+def test_rename_cli_keeps_offline_targets_pending(rename_environment, tmp_path, monkeypatch):
+    registry, roots = rename_environment
+    rename_id = clone_rename.start_file_rename(registry, "Photos", 1, "old.jpg", "new.jpg")
+    clone_rename.finish_file_rename(registry, rename_id)
+    roots[2].rename(tmp_path / "offline")
+    monkeypatch.setattr("dsync.cli._registry", lambda: CloneRegistry(tmp_path / "state.sqlite3"))
+    result = CliRunner().invoke(app, ["clones", "rename-apply", rename_id], input="y\n")
+    assert result.exit_code == 2, result.output
+    assert "1 target(s) remain pending" in result.output
+    assert (roots[1] / "photos" / "new.jpg").exists()
+
+
+def test_rename_cli_export_requires_finished_source_and_does_not_replace(rename_environment, tmp_path, monkeypatch):
+    registry, _ = rename_environment
+    rename_id = clone_rename.start_file_rename(registry, "Photos", 1, "old.jpg", "new.jpg")
+    monkeypatch.setattr("dsync.cli._registry", lambda: CloneRegistry(tmp_path / "state.sqlite3"))
+    runner = CliRunner()
+    export = tmp_path / "portable.json"
+    blocked = runner.invoke(app, ["clones", "rename-export", str(export)])
+    assert blocked.exit_code == 1
+    assert not export.exists()
+    clone_rename.finish_file_rename(registry, rename_id)
+    exported = runner.invoke(app, ["clones", "rename-export", str(export)])
+    assert exported.exit_code == 0, exported.output
+    imported = runner.invoke(app, ["clones", "rename-import", str(export)])
+    assert imported.exit_code == 0, imported.output
+    original = export.read_bytes()
+    assert runner.invoke(app, ["clones", "rename-export", str(export)]).exit_code == 1
+    assert export.read_bytes() == original
 
 
 def test_rename_rejects_special_files_without_blocking(rename_environment):
