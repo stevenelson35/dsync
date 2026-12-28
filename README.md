@@ -157,7 +157,13 @@ directories cannot be renamed. Safe renaming requires Linux or WSL and
 filesystem support for atomic no-replace renames and directory fsync. Avoid changing files or
 remounting drives during these operations.
 
-The browser does not yet move, delete, or copy files; use the CLI for supported operations.
+To copy a regular file into a clone, select it in one pane, open the destination directory in the
+other pane, and choose **Copy to other pane**. The destination must be inside a member of the
+selected clone set. Review and confirm the copy; the source remains in place and propagation is
+queued for separate confirmation under **Jobs**. Interrupted copies can be reviewed and resumed
+under **Copies** on the dashboard. Resuming shows the current destination mapping and members for
+review. Different destination files are not overwritten.
+The browser does not yet move or delete files, or copy files outside clone sets.
 Press Escape in the browser or comparison results to return to the dashboard.
 
 Definitions and local path mappings are stored in `~/.local/share/dsync/clones.sqlite3`. Keep this
@@ -241,7 +247,8 @@ uv run dsync clones queue-apply <job-id>
 ```
 
 The copy is journaled before destination writes. If interrupted, inspect `dsync clones copy-list`
-and use `dsync clones copy-resume <copy-id>`; it will ask before proceeding. The verified copy and
+and use `dsync clones copy-resume <copy-id>`, or select **Copies** in the TUI; either asks before
+proceeding. The verified copy and
 its propagation job are recorded together, so retrying does not duplicate the job. Pending copy
 journals contain a local source path and are not included in portable job exports. Finish the copy
 on its original computer, then export its propagation job for use elsewhere. If the file was copied
@@ -249,6 +256,8 @@ but the original computer is unavailable, remap the destination drive on the oth
 `queue-add` on the copied file. If the original file is unavailable when resuming on the original
 computer, a fully written partial can still be verified and published; an incomplete or mismatched
 partial is kept for review.
+If clone membership or mappings change during a copy, the copied file may already exist but
+propagation is not queued; review and resume the pending copy with the current members.
 
 ### Rename a clone file
 

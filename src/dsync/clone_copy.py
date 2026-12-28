@@ -49,9 +49,22 @@ def inspect_copy(registry: CloneRegistry, name: str, member_number: int,
     return member, root, source, info
 
 
+def _check_members(registry: CloneRegistry, set_id: str,
+                   expected: tuple[tuple[str, str, str | None], ...] | None) -> None:
+    if expected is None:
+        return
+    name = registry.conn.execute("SELECT name FROM clone_sets WHERE id=?", (set_id,)).fetchone()
+    if name is None or tuple(
+        (member["drive_id"], member["relative_path"], member["root"]) for member in registry.members(name["name"])
+    ) != expected:
+        raise CloneError("Clone membership or mappings changed since the copy preview; review it again.")
+
+
 def start_copy(registry: CloneRegistry, name: str, member_number: int, source: Path,
                relative_path: str, progress: Callable[[], None] | None = None,
-               expected_member: tuple[str, str] | None = None) -> str:
+               expected_member: tuple[str, str] | None = None, *,
+               expected_stat: os.stat_result | None = None,
+               expected_members: tuple[tuple[str, str, str | None], ...] | None = None) -> str:
     """Persist the copy intent before writing to the destination."""
     if not clone_queue._SAFE_DIRECTORY_OPERATIONS:
         raise CloneError("Copying requires safe directory-relative file operations (Linux or WSL).")
@@ -60,6 +73,9 @@ def start_copy(registry: CloneRegistry, name: str, member_number: int, source: P
     member, root, source, info = inspect_copy(registry, name, member_number, source, relative_path)
     if expected_member and (member["drive_id"], member["relative_path"]) != expected_member:
         raise CloneError("Clone membership changed since the copy preview; review the destination again.")
+    if expected_stat and _fingerprint(info) != _fingerprint(expected_stat):
+        raise CloneError("The source file changed since the copy preview; review it again.")
+    _check_members(registry, set_id, expected_members)
     clone_conflicts.check_pending_renames(registry, set_id, relative_path, source)
     try:
         digest = _hash_file(source, info, progress)
@@ -70,6 +86,10 @@ def start_copy(registry: CloneRegistry, name: str, member_number: int, source: P
     copy_id = uuid.uuid4().hex
     with registry.conn:
         registry.conn.execute("BEGIN IMMEDIATE")
+        _check_members(registry, set_id, expected_members)
+        current = clone_queue._member(registry, set_id, member["drive_id"], member["relative_path"])
+        if current["root"] != member["root"]:
+            raise CloneError("Destination mapping changed while preparing the copy.")
         clone_conflicts.check_pending_renames(registry, set_id, relative_path, source)
         registry.conn.execute(
             "INSERT INTO clone_copies VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending')",
@@ -111,11 +131,14 @@ def describe_copy(registry: CloneRegistry, copy_id: str) -> sqlite3.Row:
     return row
 
 
-def finish_copy(registry: CloneRegistry, copy_id: str, progress: Callable[[str], None] | None = None) -> str:
+def finish_copy(registry: CloneRegistry, copy_id: str, progress: Callable[[str], None] | None = None, *,
+                expected_members: tuple[tuple[str, str, str | None], ...] | None = None,
+                expected_directory: tuple[int, int] | None = None) -> str:
     """Finish an interrupted copy and atomically create its propagation job."""
     if not clone_queue._SAFE_DIRECTORY_OPERATIONS:
         raise CloneError("Copying requires safe directory-relative file operations (Linux or WSL).")
     copy = _copy(registry, copy_id)
+    _check_members(registry, copy["set_id"], expected_members)
     if copy["status"] == "queued":
         if registry.conn.execute("SELECT 1 FROM clone_jobs WHERE id=?", (copy["id"],)).fetchone() is None:
             raise CloneError("The copy is marked queued but its propagation job is missing.")
@@ -138,7 +161,10 @@ def finish_copy(registry: CloneRegistry, copy_id: str, progress: Callable[[str],
     if progress:
         progress(f"Copying into {member['drive_name']}:{member['relative_path']}/{relative}")
     try:
-        with clone_queue._directory(root, relative.parts[:-1]) as destination_fd:
+        with clone_queue._directory(root, relative.parts[:-1], create=expected_directory is None) as destination_fd:
+            directory_info = os.fstat(destination_fd)
+            if expected_directory is not None and (directory_info.st_dev, directory_info.st_ino) != expected_directory:
+                raise CloneError("The destination directory changed since the copy preview.")
             with clone_queue._directory(registered_root, (".dsync", "partials")) as partial_fd:
                 clone_queue._copy_verified(source, destination_fd, relative.name, partial_fd,
                                            copy["id"] + ".partial", copy["size"], copy["digest"], report_bytes)
@@ -148,6 +174,9 @@ def finish_copy(registry: CloneRegistry, copy_id: str, progress: Callable[[str],
         if (current_root.st_dev, current_root.st_ino) != (root_info.st_dev, root_info.st_ino):
             raise CloneError("Destination drive changed during copying.")
         destination = clone_queue._file_under(root, relative)
+        directory_info = destination.parent.stat(follow_symlinks=False)
+        if expected_directory is not None and (directory_info.st_dev, directory_info.st_ino) != expected_directory:
+            raise CloneError("The destination directory changed during the copy; review the journal.")
         info = destination.stat(follow_symlinks=False)
         if progress:
             progress("Verifying the destination before queueing propagation...")
@@ -172,6 +201,7 @@ def finish_copy(registry: CloneRegistry, copy_id: str, progress: Callable[[str],
         raise CloneError(f"Cannot complete copy {copy['id']}: {exc}") from exc
     with registry.conn:
         registry.conn.execute("BEGIN IMMEDIATE")
+        _check_members(registry, copy["set_id"], expected_members)
         clone_queue._insert_job(registry, copy["id"], copy["set_id"], copy["drive_id"], copy["member_path"],
                                 copy["path"], copy["size"], copy["digest"])
         registry.conn.execute("UPDATE clone_copies SET status='queued' WHERE id=?", (copy["id"],))

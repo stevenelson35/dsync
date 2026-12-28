@@ -282,17 +282,18 @@ def import_jobs(registry: CloneRegistry, path: Path) -> None:
 
 
 @contextmanager
-def _directory(root: Path, parts: tuple[str, ...]) -> Generator[int, None, None]:
+def _directory(root: Path, parts: tuple[str, ...], *, create: bool = True) -> Generator[int, None, None]:
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     fd = os.open(root, flags)
     try:
         for part in parts:
-            try:
-                os.mkdir(part, dir_fd=fd)
-            except FileExistsError:
-                pass
-            else:
-                os.fsync(fd)
+            if create:
+                try:
+                    os.mkdir(part, dir_fd=fd)
+                except FileExistsError:
+                    pass
+                else:
+                    os.fsync(fd)
             child = os.open(part, flags, dir_fd=fd)
             os.close(fd)
             fd = child

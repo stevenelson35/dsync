@@ -228,8 +228,17 @@ def clones_copy_to(
     try:
         with clone_queue.job_lock(registry):
             selected, root, source_path, info = clone_copy.inspect_copy(registry, name, member, source, path)
+            members = registry.members(name)
+            member_snapshot = tuple((m["drive_id"], m["relative_path"], m["root"]) for m in members)
             typer.echo(f"Source: {source_path} ({info.st_size:,} bytes)")
             typer.echo(f"Destination: {selected['drive_name']} [{selected['drive_id'][:8]}]: {root} / {path}")
+            typer.echo("Other members to queue:")
+            for target in members:
+                if (target["drive_id"], target["relative_path"]) != (
+                    selected["drive_id"], selected["relative_path"]
+                ):
+                    typer.echo(f"  {target['drive_name']} [{target['drive_id'][:8]}]: "
+                               f"{target['root'] or '(not mapped)'} / {target['relative_path']}")
             typer.echo("Conflicting destination files are not overwritten; propagation requires confirmation.")
             if not apply:
                 typer.echo("Preview only. Add --apply to copy and queue propagation.")
@@ -247,9 +256,10 @@ def clones_copy_to(
             copy_id = clone_copy.start_copy(
                 registry, name, member, source_path, path, progress=report,
                 expected_member=(selected["drive_id"], selected["relative_path"]),
+                expected_stat=info, expected_members=member_snapshot,
             )
             typer.echo(f"Journaled copy {copy_id}; use `dsync clones copy-resume {copy_id}` if interrupted.")
-            clone_copy.finish_copy(registry, copy_id, progress=typer.echo)
+            clone_copy.finish_copy(registry, copy_id, progress=typer.echo, expected_members=member_snapshot)
             typer.echo("Propagation is pending; review with `dsync clones queue-list`.")
     except (CloneError, sqlite3.Error, OSError) as exc:
         typer.secho(str(exc), fg="red", err=True)
@@ -280,16 +290,27 @@ def clones_copy_resume(copy_id: str) -> None:
     try:
         with clone_queue.job_lock(registry):
             copy = clone_copy.describe_copy(registry, copy_id)
+            members = registry.members(copy["name"])
+            member_snapshot = tuple((m["drive_id"], m["relative_path"], m["root"]) for m in members)
+            destination = clone_queue._member(registry, copy["set_id"], copy["drive_id"], copy["member_path"])
             typer.echo(f"Source: {copy['source_path']} ({copy['size']:,} bytes)")
-            typer.echo(f"Destination: {copy['drive_name']}:{copy['member_path']}/{copy['path']}")
+            typer.echo(f"Destination: {copy['drive_name']} [{copy['drive_id'][:8]}]: "
+                       f"{destination['root'] or '(not mapped)'} / {copy['member_path']} / {copy['path']}")
+            typer.echo("Other members to queue:")
+            for target in members:
+                if (target["drive_id"], target["relative_path"]) != (copy["drive_id"], copy["member_path"]):
+                    typer.echo(f"  {target['drive_name']} [{target['drive_id'][:8]}]: "
+                               f"{target['root'] or '(not mapped)'} / {target['relative_path']}")
             if copy["status"] == "queued":
                 clone_copy.finish_copy(registry, copy_id)
                 typer.echo(f"Copy already completed; propagation job {copy['id']} is queued.")
                 return
+            if len(members) < 2:
+                raise CloneError("A clone set needs at least two members before resuming the copy.")
             if not typer.confirm("Resume the copy and queue propagation?", default=False):
                 typer.echo("No files copied.")
                 return
-            clone_copy.finish_copy(registry, copy_id, progress=typer.echo)
+            clone_copy.finish_copy(registry, copy_id, progress=typer.echo, expected_members=member_snapshot)
             typer.echo("Propagation is pending; review with `dsync clones queue-list`.")
     except (CloneError, sqlite3.Error, OSError) as exc:
         typer.secho(str(exc), fg="red", err=True)

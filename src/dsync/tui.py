@@ -10,6 +10,7 @@ from rich.text import Text
 from textual import on, work
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical
+from textual.message import Message
 from textual.screen import ModalScreen, Screen
 from textual.widgets import Button, Footer, Header, Input, OptionList, Static
 from textual.widgets.option_list import Option
@@ -19,14 +20,22 @@ from . import clone_queue, clone_rename
 from .clone_compare import Comparison, _member_path, compare_set
 from .clones import CloneError, CloneRegistry
 from .inventory import InventoryError
+from .tui_clone_copy import CloneCopyScreen
 from .tui_clone_rename import CloneRenameScreen
-from .tui_files import CreateDirectoryScreen, RenameScreen, directory_anchor, rename_anchor
+from .tui_copy_jobs import CopyJobsScreen
+from .tui_files import CreateDirectoryScreen, RenameAnchor, RenameScreen, directory_anchor, rename_anchor
 from .tui_jobs import JobsScreen
 from .tui_rename_jobs import RenameJobsScreen
 
 
 class DirectoryPane(Vertical):
     PAGE_SIZE = 250
+
+    class CopyToOther(Message):
+        def __init__(self, pane: "DirectoryPane", source: RenameAnchor):
+            super().__init__()
+            self.pane = pane
+            self.source = source
 
     def __init__(self, title: str, initial: Path, registry_path: Path, set_name: str | None):
         super().__init__(classes="directory-pane")
@@ -51,6 +60,8 @@ class DirectoryPane(Vertical):
             yield Button("New dir", classes="new-directory", compact=True)
             yield Button("Rename", classes="rename-entry", compact=True, disabled=True)
             yield Button("Clone rename", classes="clone-rename-entry", compact=True, disabled=True)
+        with Horizontal(classes="pane-controls"):
+            yield Button("Copy to other pane", classes="copy-to-other", compact=True, disabled=True)
         yield Static("Loading...", classes="directory-status")
         yield OptionList(classes="directory-entries", markup=False)
 
@@ -97,6 +108,7 @@ class DirectoryPane(Vertical):
         self.selected_entry = None
         self.query_one(".rename-entry", Button).disabled = True
         self.query_one(".clone-rename-entry", Button).disabled = True
+        self.query_one(".copy-to-other", Button).disabled = True
         start = self.page * self.PAGE_SIZE
         visible = self.entries[start:start + self.PAGE_SIZE]
         options.add_options([
@@ -167,6 +179,7 @@ class DirectoryPane(Vertical):
         self.selected_entry = None if link else name
         self.query_one(".rename-entry", Button).disabled = link
         self.query_one(".clone-rename-entry", Button).disabled = link or directory or self.set_name is None
+        self.query_one(".copy-to-other", Button).disabled = link or directory or self.set_name is None
 
     @on(Button.Pressed, ".rename-entry")
     def rename_entry(self) -> None:
@@ -202,6 +215,16 @@ class DirectoryPane(Vertical):
 
         self.app.push_screen(CloneRenameScreen(self.registry_path, self.set_name, anchor), renamed)
 
+    @on(Button.Pressed, ".copy-to-other")
+    def copy_to_other(self) -> None:
+        if self.current is not None and self.selected_entry is not None and self.set_name is not None:
+            try:
+                source = rename_anchor(self.current, self.selected_entry)
+            except CloneError as exc:
+                self.query_one(".directory-status", Static).update(Text(str(exc)))
+                return
+            self.post_message(self.CopyToOther(self, source))
+
     @on(OptionList.OptionSelected)
     def select_entry(self, event: OptionList.OptionSelected) -> None:
         if self.current is None or event.option.id is None:
@@ -227,12 +250,34 @@ class BrowserScreen(Screen):
 
     def compose(self) -> ComposeResult:
         yield Header()
-        yield Static("File browser. Clone rename queues other members for later confirmation.",
+        yield Static("File browser. Copy to a clone or rename a clone file; propagation requires confirmation.",
                      id="browser-title")
         with Horizontal(id="browser-panes"):
             yield DirectoryPane("Left", self.left, self.registry_path, self.set_name)
             yield DirectoryPane("Right", self.right, self.registry_path, self.set_name)
         yield Footer()
+
+    @on(DirectoryPane.CopyToOther)
+    def copy_to_other(self, event: DirectoryPane.CopyToOther) -> None:
+        if self.set_name is None:
+            return
+        panes = list(self.query(DirectoryPane))
+        target = next((pane for pane in panes if pane is not event.pane), None)
+        if target is None or target.current is None:
+            event.pane.query_one(".directory-status", Static).update("Open the destination directory in the other pane.")
+            return
+        try:
+            destination = directory_anchor(target.current)
+        except CloneError as exc:
+            event.pane.query_one(".directory-status", Static).update(Text(str(exc)))
+            return
+
+        def copied(success: bool) -> None:
+            if success:
+                self.notify("Copied into clone; review pending propagation under Jobs.")
+                target.load_directory(destination.root)
+
+        self.app.push_screen(CloneCopyScreen(self.registry_path, self.set_name, event.source, destination), copied)
 
 
 class CreateSetScreen(ModalScreen[str | None]):
@@ -624,8 +669,8 @@ class DsyncApp(App):
     #sets { height: 1fr; }
     #details { height: 1fr; overflow-y: auto; }
     #scan-status { height: auto; max-height: 8; overflow-y: auto; }
-    #actions, #operation-actions { height: auto; }
-    #actions Button, #operation-actions Button { min-width: 1; margin-right: 1; }
+    #actions, #operation-actions, #recovery-actions { height: auto; }
+    #actions Button, #operation-actions Button, #recovery-actions Button { min-width: 1; margin-right: 1; }
     #browser-title, .pane-title { height: 1; text-style: bold; }
     #browser-panes { height: 1fr; }
     .directory-pane { width: 1fr; border: solid $primary; padding: 0 1; }
@@ -676,7 +721,9 @@ class DsyncApp(App):
                     yield Button("Compare", id="compare", compact=True)
                     yield Button("Browse", id="browse", compact=True)
                     yield Button("Jobs", id="jobs", compact=True)
+                with Horizontal(id="recovery-actions"):
                     yield Button("Renames", id="rename-jobs", compact=True)
+                    yield Button("Copies", id="copy-jobs", compact=True)
         yield Footer()
 
     def on_mount(self) -> None:
@@ -693,6 +740,7 @@ class DsyncApp(App):
             self.query_one("#add-member", Button).disabled = True
             self.query_one("#jobs", Button).disabled = True
             self.query_one("#rename-jobs", Button).disabled = True
+            self.query_one("#copy-jobs", Button).disabled = True
             return
         try:
             self.set_names = [row["name"] for row in registry.sets()]
@@ -712,12 +760,14 @@ class DsyncApp(App):
                 self.query_one("#add-member", Button).disabled = True
                 self.query_one("#jobs", Button).disabled = True
                 self.query_one("#rename-jobs", Button).disabled = True
+                self.query_one("#copy-jobs", Button).disabled = True
         except (CloneError, sqlite3.Error, OSError) as exc:
             self.query_one("#details", Static).update(Text(f"Cannot load clone sets: {exc}"))
             self.query_one("#compare", Button).disabled = True
             self.query_one("#add-member", Button).disabled = True
             self.query_one("#jobs", Button).disabled = True
             self.query_one("#rename-jobs", Button).disabled = True
+            self.query_one("#copy-jobs", Button).disabled = True
         finally:
             registry.close()
 
@@ -742,12 +792,17 @@ class DsyncApp(App):
         pending = [job for job in clone_queue.jobs(registry) if job["name"] == name and job["pending"]]
         renames = [job for job in clone_rename.renames(registry)
                    if job["name"] == name and (job["status"] == "local_pending" or job["pending"] or not job["targets"])]
-        details.append(f"\n{len(pending):,} propagation job(s) pending.\n{len(renames):,} rename job(s) pending.")
+        pending_copies = registry.conn.execute(
+            "SELECT COUNT(*) FROM clone_copies WHERE set_id=? AND status='pending'", (registry.get_set(name)["id"],)
+        ).fetchone()[0]
+        details.append(f"\n{len(pending):,} propagation job(s) pending.\n{len(renames):,} rename job(s) pending."
+                       f"\n{pending_copies:,} copy job(s) pending.")
         self.query_one("#details", Static).update(details)
         self.query_one("#add-member", Button).disabled = self.comparing
         self.query_one("#compare", Button).disabled = self.comparing or len(members) < 2
         self.query_one("#jobs", Button).disabled = self.comparing
         self.query_one("#rename-jobs", Button).disabled = self.comparing
+        self.query_one("#copy-jobs", Button).disabled = self.comparing
 
     @on(OptionList.OptionHighlighted, "#sets")
     def selected_set(self, event: OptionList.OptionHighlighted) -> None:
@@ -761,6 +816,7 @@ class DsyncApp(App):
             self.query_one("#add-member", Button).disabled = True
             self.query_one("#jobs", Button).disabled = True
             self.query_one("#rename-jobs", Button).disabled = True
+            self.query_one("#copy-jobs", Button).disabled = True
             return
         try:
             self._show_set(registry, self.set_names[event.option_index])
@@ -770,6 +826,7 @@ class DsyncApp(App):
             self.query_one("#add-member", Button).disabled = True
             self.query_one("#jobs", Button).disabled = True
             self.query_one("#rename-jobs", Button).disabled = True
+            self.query_one("#copy-jobs", Button).disabled = True
         finally:
             registry.close()
 
@@ -804,6 +861,12 @@ class DsyncApp(App):
             self.push_screen(RenameJobsScreen(self.registry_path, self.selected_name),
                              lambda _: self.action_refresh_dashboard())
 
+    @on(Button.Pressed, "#copy-jobs")
+    def show_copy_jobs(self) -> None:
+        if self.selected_name is not None:
+            self.push_screen(CopyJobsScreen(self.registry_path, self.selected_name),
+                             lambda _: self.action_refresh_dashboard())
+
     @on(Button.Pressed, "#compare")
     def compare(self) -> None:
         if self.selected_name is not None:
@@ -814,6 +877,7 @@ class DsyncApp(App):
             self.query_one("#add-member", Button).disabled = True
             self.query_one("#jobs", Button).disabled = True
             self.query_one("#rename-jobs", Button).disabled = True
+            self.query_one("#copy-jobs", Button).disabled = True
             self.query_one("#sets", OptionList).disabled = True
             self.query_one("#scan-status", Static).update(f"Scanning {self.selected_name}...")
             self._compare(self.selected_name)

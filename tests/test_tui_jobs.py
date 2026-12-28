@@ -3,11 +3,12 @@ import asyncio
 import pytest
 from textual.widgets import Static
 
-from dsync import clone_queue, clone_rename
+from dsync import clone_copy, clone_queue, clone_rename
 from dsync.clones import CloneRegistry
 from dsync.inventory import initialize
 from dsync.tui import DsyncApp
 from dsync.tui_jobs import ConfirmApplyScreen, JobsScreen
+from dsync.tui_copy_jobs import ConfirmCopyResumeScreen, CopyJobsScreen
 from dsync.tui_rename_jobs import ConfirmRenameJobScreen, RenameJobsScreen
 
 
@@ -314,5 +315,111 @@ def test_rename_jobs_report_missing_target_member(rename_job):
             await app.workers.wait_for_complete()
             assert "membership changed" in str(app.screen.query_one("#rename-jobs-details", Static).content)
             assert app.screen.query_one("#rename-jobs-apply").disabled
+
+    asyncio.run(exercise())
+
+
+@pytest.fixture
+def pending_copy(tmp_path):
+    registry_path = tmp_path / "state.sqlite3"
+    registry = CloneRegistry(registry_path)
+    registry.create("Photos")
+    roots = [tmp_path / "a", tmp_path / "b"]
+    for root in roots:
+        root.mkdir()
+        initialize(root, root.name)
+        registry.add_member("Photos", root, root)
+    source = tmp_path / "incoming.jpg"
+    source.write_bytes(b"photo data")
+    copy_id = clone_copy.start_copy(registry, "Photos", 1, source, "photo.jpg")
+    registry.close()
+    return registry_path, roots, source, copy_id
+
+
+async def open_copy_jobs(app, pilot):
+    await pilot.click("#copy-jobs")
+    await app.workers.wait_for_complete()
+    await pilot.pause()
+    await app.workers.wait_for_complete()
+    await pilot.pause()
+    assert isinstance(app.screen, CopyJobsScreen)
+    assert app.screen.preview is not None
+
+
+def test_copy_jobs_confirm_resume_and_queue(pending_copy):
+    registry_path, roots, source, copy_id = pending_copy
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            assert "1 copy job(s) pending" in str(app.query_one("#details", Static).content)
+            await open_copy_jobs(app, pilot)
+            await pilot.click("#copy-jobs-apply")
+            assert isinstance(app.screen, ConfirmCopyResumeScreen)
+            await pilot.press("escape")
+            assert not (roots[0] / "photo.jpg").exists()
+            await pilot.pause(0.25)
+            await pilot.click("#copy-jobs-apply")
+            await pilot.click("#copy-resume-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            assert (roots[0] / "photo.jpg").read_bytes() == b"photo data"
+            assert source.read_bytes() == b"photo data"
+            assert "Copy complete" in str(app.screen.query_one("#copy-jobs-status", Static).content)
+            await pilot.press("escape")
+            await pilot.pause()
+            details = str(app.query_one("#details", Static).content)
+            assert "0 copy job(s) pending" in details
+            assert "1 propagation job(s) pending" in details
+
+    asyncio.run(exercise())
+    registry = CloneRegistry(registry_path)
+    try:
+        assert clone_copy.describe_copy(registry, copy_id)["status"] == "queued"
+        assert clone_queue.jobs(registry)[0]["id"] == copy_id
+    finally:
+        registry.close()
+
+
+def test_copy_jobs_reject_mapping_changed_after_confirmation(pending_copy, tmp_path):
+    registry_path, roots, _, _ = pending_copy
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await open_copy_jobs(app, pilot)
+            await pilot.click("#copy-jobs-apply")
+            assert isinstance(app.screen, ConfirmCopyResumeScreen)
+            moved = tmp_path / "moved"
+            roots[1].rename(moved)
+            registry = CloneRegistry(registry_path)
+            registry.map_drive(moved)
+            registry.close()
+            await pilot.click("#copy-resume-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert "mappings changed" in str(app.screen.query_one("#copy-jobs-status", Static).content)
+            assert not (roots[0] / "photo.jpg").exists()
+
+    asyncio.run(exercise())
+
+
+def test_copy_jobs_report_missing_destination_member(pending_copy):
+    registry_path, _, _, copy_id = pending_copy
+    registry = CloneRegistry(registry_path)
+    destination = clone_copy.describe_copy(registry, copy_id)
+    with registry.conn:
+        registry.conn.execute("DELETE FROM members WHERE drive_id=?", (destination["drive_id"],))
+    registry.close()
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.click("#copy-jobs")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert "missing destination members" in str(app.screen.query_one("#copy-jobs-details", Static).content)
+            assert app.screen.query_one("#copy-jobs-apply").disabled
 
     asyncio.run(exercise())

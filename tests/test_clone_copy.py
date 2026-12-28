@@ -155,6 +155,7 @@ def test_copy_cli_defaults_to_preview_and_queues_only_after_apply(tmp_path, monk
     preview = runner.invoke(app, args)
     assert preview.exit_code == 0, preview.output
     assert "Preview only" in preview.output
+    assert "Other members to queue:" in preview.output
     assert not (roots[0] / "photos" / "trip").exists()
     applied = runner.invoke(app, [*args, "--apply"])
     assert applied.exit_code == 0, applied.output
@@ -172,6 +173,7 @@ def test_copy_resume_cli_requires_confirmation(copy_environment, tmp_path, monke
     runner = CliRunner()
     declined = runner.invoke(app, ["clones", "copy-resume", copy_id], input="n\n")
     assert declined.exit_code == 0, declined.output
+    assert "Other members to queue:" in declined.output
     assert not (roots[0] / "photos" / "photo.jpg").exists()
     accepted = runner.invoke(app, ["clones", "copy-resume", copy_id], input="y\n")
     assert accepted.exit_code == 0, accepted.output
@@ -186,6 +188,100 @@ def test_copy_rejects_membership_changed_since_preview(copy_environment):
             registry, "Photos", 1, source, "photo.jpg", expected_member=("another-drive", "."),
         )
     assert clone_copy.copies(registry) == []
+
+
+def test_copy_rejects_source_or_target_mapping_changed_since_preview(copy_environment, tmp_path):
+    registry, roots, source = copy_environment
+    member, _, _, info = clone_copy.inspect_copy(registry, "Photos", 1, source, "photo.jpg")
+    members = tuple((m["drive_id"], m["relative_path"], m["root"]) for m in registry.members("Photos"))
+    source.write_bytes(b"changed")
+    with pytest.raises(CloneError, match="source.*changed"):
+        clone_copy.start_copy(registry, "Photos", 1, source, "photo.jpg", expected_stat=info)
+    source.write_bytes(b"photo data")
+    info = source.stat()
+    moved = tmp_path / "remounted"
+    roots[1].rename(moved)
+    registry.map_drive(moved)
+    with pytest.raises(CloneError, match="membership or mappings changed"):
+        clone_copy.start_copy(
+            registry, "Photos", 1, source, "photo.jpg",
+            expected_member=(member["drive_id"], member["relative_path"]),
+            expected_stat=info, expected_members=members,
+        )
+    assert clone_copy.copies(registry) == []
+
+
+def test_copy_does_not_queue_changed_membership_after_publication(copy_environment, tmp_path, monkeypatch):
+    registry, roots, source = copy_environment
+    members = tuple((m["drive_id"], m["relative_path"], m["root"]) for m in registry.members("Photos"))
+    copy_id = clone_copy.start_copy(registry, "Photos", 1, source, "photo.jpg", expected_members=members)
+    original = clone_queue._copy_verified
+
+    def copy_then_remap(*args, **kwargs):
+        original(*args, **kwargs)
+        roots[1].rename(tmp_path / "moved")
+        other = CloneRegistry(tmp_path / "state.sqlite3")
+        try:
+            other.map_drive(tmp_path / "moved")
+        finally:
+            other.close()
+
+    monkeypatch.setattr(clone_queue, "_copy_verified", copy_then_remap)
+    with pytest.raises(CloneError, match="membership or mappings changed"):
+        clone_copy.finish_copy(registry, copy_id, expected_members=members)
+    assert (roots[0] / "photos" / "photo.jpg").read_bytes() == b"photo data"
+    assert source.exists()
+    assert clone_copy.copies(registry)[0]["status"] == "pending"
+    assert clone_queue.jobs(registry) == []
+
+
+def test_copy_rechecks_mapping_after_hashing_before_journaling(copy_environment, tmp_path):
+    registry, roots, source = copy_environment
+    members = tuple((m["drive_id"], m["relative_path"], m["root"]) for m in registry.members("Photos"))
+    changed = False
+
+    def remap():
+        nonlocal changed
+        if not changed:
+            roots[1].rename(tmp_path / "moved")
+            other = CloneRegistry(tmp_path / "state.sqlite3")
+            try:
+                other.map_drive(tmp_path / "moved")
+            finally:
+                other.close()
+            changed = True
+
+    with pytest.raises(CloneError, match="membership or mappings changed"):
+        clone_copy.start_copy(registry, "Photos", 1, source, "photo.jpg", progress=remap, expected_members=members)
+    assert clone_copy.copies(registry) == []
+
+
+def test_copy_refuses_replaced_selected_destination_directory(copy_environment):
+    registry, roots, source = copy_environment
+    destination = roots[0] / "photos" / "trip"
+    destination.mkdir()
+    info = destination.stat()
+    copy_id = clone_copy.start_copy(registry, "Photos", 1, source, "trip/photo.jpg")
+    destination.rename(roots[0] / "photos" / "old-trip")
+    destination.mkdir()
+    with pytest.raises(CloneError, match="destination directory changed"):
+        clone_copy.finish_copy(registry, copy_id, expected_directory=(info.st_dev, info.st_ino))
+    assert source.exists()
+    assert not (destination / "photo.jpg").exists()
+    assert not (roots[0] / "photos" / "old-trip" / "photo.jpg").exists()
+
+
+def test_copy_does_not_recreate_removed_selected_directory(copy_environment):
+    registry, roots, source = copy_environment
+    destination = roots[0] / "photos" / "trip"
+    destination.mkdir()
+    info = destination.stat()
+    copy_id = clone_copy.start_copy(registry, "Photos", 1, source, "trip/photo.jpg")
+    destination.rmdir()
+    with pytest.raises(CloneError):
+        clone_copy.finish_copy(registry, copy_id, expected_directory=(info.st_dev, info.st_ino))
+    assert not destination.exists()
+    assert source.exists()
 
 
 @pytest.mark.parametrize("path", ["../outside", "/absolute", ".dsync/data"])

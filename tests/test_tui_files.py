@@ -2,12 +2,15 @@ import asyncio
 
 import pytest
 from textual.widgets import Input, Static
+from typer.testing import CliRunner
 
 from dsync import clone_copy, clone_queue, clone_rename
+from dsync.cli import app as cli_app
 from dsync.clones import CloneError, CloneRegistry
 from dsync.inventory import initialize
 from dsync.tui import BrowserScreen, DirectoryPane, DsyncApp
 from dsync.tui_clone_rename import CloneRenameScreen
+from dsync.tui_clone_copy import CloneCopyScreen
 from dsync.tui_files import create_directory, directory_anchor, directory_parts, rename_anchor, rename_local
 
 
@@ -101,6 +104,201 @@ def test_browser_previews_and_creates_directories_only_after_confirmation(tmp_pa
             await pilot.pause()
             assert (tmp_path / "parent" / "changed").is_dir()
             assert not (tmp_path / "parent" / "child").exists()
+
+    asyncio.run(exercise())
+
+
+@pytest.fixture
+def browser_copy_environment(tmp_path, monkeypatch):
+    source_dir = tmp_path / "incoming"
+    source_dir.mkdir()
+    (source_dir / "photo.jpg").write_bytes(b"photo data")
+    monkeypatch.setenv("HOME", str(source_dir))
+    registry_path = tmp_path / "state.sqlite3"
+    registry = CloneRegistry(registry_path)
+    registry.create("Photos")
+    roots = [tmp_path / "a", tmp_path / "b"]
+    for root in roots:
+        root.mkdir()
+        initialize(root, root.name)
+        registry.add_member("Photos", root, root)
+    registry.close()
+    return registry_path, source_dir, roots
+
+
+async def open_browser_copy(app, pilot):
+    await pilot.click("#browse")
+    await app.workers.wait_for_complete()
+    await pilot.pause()
+    pane = list(app.screen.query(DirectoryPane))[0]
+    index = next(i for i, entry in enumerate(pane.entries) if entry[0] == "photo.jpg")
+    pane.query_one(".directory-entries").highlighted = index
+    await pilot.pause()
+    await pilot.click(pane.query_one(".copy-to-other"))
+    assert isinstance(app.screen, CloneCopyScreen)
+
+
+@pytest.mark.parametrize("size", [(80, 24), (120, 40)])
+def test_browser_copy_previews_and_queues_without_removing_source(browser_copy_environment, size):
+    registry_path, source_dir, roots = browser_copy_environment
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=size) as pilot:
+            await open_browser_copy(app, pilot)
+            assert "original remains" in str(app.screen.query_one("#clone-copy-details", Static).content)
+            assert not (roots[0] / "photo.jpg").exists()
+            await pilot.press("escape")
+            assert not (roots[0] / "photo.jpg").exists()
+            await pilot.pause(0.25)
+            pane = list(app.screen.query(DirectoryPane))[0]
+            await pilot.click(pane.query_one(".copy-to-other"))
+            await pilot.click("#clone-copy-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert (source_dir / "photo.jpg").read_bytes() == b"photo data"
+            assert (roots[0] / "photo.jpg").read_bytes() == b"photo data"
+            assert not (roots[1] / "photo.jpg").exists()
+
+    asyncio.run(exercise())
+    registry = CloneRegistry(registry_path)
+    try:
+        jobs = clone_queue.jobs(registry)
+        assert len(jobs) == 1
+        assert jobs[0]["pending"] == 1
+    finally:
+        registry.close()
+
+
+def test_browser_copy_refuses_changed_preview(browser_copy_environment):
+    registry_path, source_dir, roots = browser_copy_environment
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await open_browser_copy(app, pilot)
+            (source_dir / "photo.jpg").write_bytes(b"changed")
+            await pilot.click("#clone-copy-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert "changed" in str(app.screen.query_one("#clone-copy-status", Static).content)
+            assert not (roots[0] / "photo.jpg").exists()
+
+    asyncio.run(exercise())
+
+
+def test_browser_copy_reports_journal_and_supports_resume(browser_copy_environment, monkeypatch):
+    registry_path, source_dir, roots = browser_copy_environment
+    finish = clone_copy.finish_copy
+
+    def interrupt(*args, **kwargs):
+        raise CloneError("simulated failure")
+
+    monkeypatch.setattr(clone_copy, "finish_copy", interrupt)
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await open_browser_copy(app, pilot)
+            await pilot.click("#clone-copy-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            message = str(app.screen.query_one("#clone-copy-status", Static).content)
+            assert "simulated failure" in message and "copy-resume" in message
+            assert not (roots[0] / "photo.jpg").exists()
+
+    asyncio.run(exercise())
+    registry = CloneRegistry(registry_path)
+    try:
+        copy_id = clone_copy.copies(registry)[0]["id"]
+    finally:
+        registry.close()
+    monkeypatch.setattr(clone_copy, "finish_copy", finish)
+    monkeypatch.setattr("dsync.cli._registry", lambda: CloneRegistry(registry_path))
+    resumed = CliRunner().invoke(cli_app, ["clones", "copy-resume", copy_id], input="y\n")
+    assert resumed.exit_code == 0, resumed.output
+    assert (source_dir / "photo.jpg").exists()
+    assert (roots[0] / "photo.jpg").read_bytes() == b"photo data"
+
+
+def test_browser_copy_interruption_can_resume_in_tui(browser_copy_environment, monkeypatch):
+    registry_path, source_dir, roots = browser_copy_environment
+    finish = clone_copy.finish_copy
+
+    def interrupt(*args, **kwargs):
+        raise CloneError("simulated failure")
+
+    monkeypatch.setattr(clone_copy, "finish_copy", interrupt)
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await open_browser_copy(app, pilot)
+            await pilot.click("#clone-copy-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert "review it under Copies" in str(app.screen.query_one("#clone-copy-status", Static).content)
+            monkeypatch.setattr(clone_copy, "finish_copy", finish)
+            await pilot.click("#clone-copy-cancel")
+            await pilot.press("escape")
+            await pilot.pause()
+            await pilot.click("#copy-jobs")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await pilot.click("#copy-jobs-apply")
+            await pilot.click("#copy-resume-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert (roots[0] / "photo.jpg").read_bytes() == b"photo data"
+            assert (source_dir / "photo.jpg").read_bytes() == b"photo data"
+
+    asyncio.run(exercise())
+
+
+def test_browser_copy_rejects_destination_outside_selected_set(browser_copy_environment, tmp_path):
+    registry_path, source_dir, _ = browser_copy_environment
+    other = tmp_path / "not-a-clone"
+    other.mkdir()
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.click("#browse")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            source_pane, target_pane = list(app.screen.query(DirectoryPane))
+            target_pane.load_directory(other)
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            index = next(i for i, entry in enumerate(source_pane.entries) if entry[0] == "photo.jpg")
+            source_pane.query_one(".directory-entries").highlighted = index
+            await pilot.pause()
+            await pilot.click(source_pane.query_one(".copy-to-other"))
+            assert "selected clone set" in str(app.screen.query_one("#clone-copy-details", Static).content)
+            assert app.screen.query_one("#clone-copy-confirm").disabled
+            assert not (other / "photo.jpg").exists()
+            assert (source_dir / "photo.jpg").exists()
+
+    asyncio.run(exercise())
+
+
+def test_browser_copy_never_overwrites_conflicting_destination(browser_copy_environment):
+    registry_path, source_dir, roots = browser_copy_environment
+    (roots[0] / "photo.jpg").write_bytes(b"keep")
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await open_browser_copy(app, pilot)
+            await pilot.click("#clone-copy-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            message = str(app.screen.query_one("#clone-copy-status", Static).content)
+            assert "different contents" in message and "copy-resume" in message
+            assert (roots[0] / "photo.jpg").read_bytes() == b"keep"
+            assert (source_dir / "photo.jpg").read_bytes() == b"photo data"
 
     asyncio.run(exercise())
 
