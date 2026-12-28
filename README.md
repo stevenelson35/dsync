@@ -193,6 +193,11 @@ exact names before confirming. The entire selection is rechecked before starting
 is rechecked before its rename. Existing destinations are never overwritten. The batch stops at
 the first error without undoing earlier renames and is not journaled or resumable; inspect the
 reported paths before retrying. Clone paths and other protected paths cannot be renamed this way.
+For several regular files in one clone member, **Rename clone marks** previews a prefix and/or
+suffix for every marked file and journals each selected-source rename. Other members are not
+renamed until separately reviewed and confirmed under **Renames**. The batch stops at the first
+error without undoing earlier renames; if the current source rename was journaled but interrupted,
+review and resume it under **Renames**. Directories are not supported by this batch action.
 
 For paths outside clone sets, **Local move to other pane** previews and moves one file or directory
 to the directory open in the other pane. It never overwrites a destination and does not create clone

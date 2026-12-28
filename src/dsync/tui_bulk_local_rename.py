@@ -52,6 +52,7 @@ def _validate_batch(registry_path: Path, sources: tuple[RenameAnchor, ...],
 
 
 class BulkLocalRenameScreen(ModalScreen[bool]):
+    clone_mode = False
     BINDINGS = [("escape", "cancel", "Cancel")]
     DEFAULT_CSS = """
     BulkLocalRenameScreen { align: center middle; }
@@ -75,11 +76,15 @@ class BulkLocalRenameScreen(ModalScreen[bool]):
 
     def compose(self) -> ComposeResult:
         with Vertical(id="bulk-local-rename-dialog"):
-            yield Static(Text(f"Rename {len(self.sources):,} marked local entries"))
+            yield Static(Text(f"Rename {len(self.sources):,} marked {'clone files' if self.clone_mode else 'local entries'}"))
             yield Input(placeholder="Prefix (optional)", id="bulk-rename-prefix")
             yield Input(placeholder="Suffix, after the complete name (optional)", id="bulk-rename-suffix")
             with VerticalScroll(id="bulk-local-rename-details-scroll"):
                 yield Static(
+                    "Preview exact names before confirming. Only regular files in one clone member are supported. "
+                    "Each source rename is journaled; other members require separate confirmation under Renames. "
+                    "The batch stops at the first error and does not undo earlier renames."
+                    if self.clone_mode else
                     "Preview exact names before confirming. Files and directories outside clone sets only; "
                     "existing destinations are never overwritten. The batch stops at the first error; "
                     "earlier renames remain. It is not journaled or resumable."

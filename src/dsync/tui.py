@@ -21,6 +21,7 @@ from .clone_compare import Comparison, _member_path, compare_set
 from .clones import CloneError, CloneRegistry
 from .inventory import InventoryError, marker
 from .tui_bulk_local_delete import BulkLocalDeleteScreen
+from .tui_bulk_clone_rename import BulkCloneRenameScreen
 from .tui_bulk_local_rename import BulkLocalRenameScreen
 from .tui_bulk_local_transfer import BulkLocalCopyScreen, BulkLocalMoveScreen
 from .tui_clone_copy import CloneCopyScreen
@@ -126,6 +127,7 @@ class DirectoryPane(Vertical):
             yield Button("Quarantine clones", classes="quarantine-clones", compact=True, disabled=True)
         with Horizontal(classes="pane-controls"):
             yield Button("Rename marked", classes="rename-marked", compact=True, disabled=True)
+            yield Button("Rename clone marks", classes="rename-marked-clones", compact=True, disabled=True)
         yield Static("Loading...", classes="directory-status")
         yield OptionList(classes="directory-entries", markup=False)
 
@@ -213,6 +215,7 @@ class DirectoryPane(Vertical):
         self.query_one(".copy-marked", Button).disabled = not self.marked
         self.query_one(".delete-marked", Button).disabled = not self.marked
         self.query_one(".rename-marked", Button).disabled = not self.marked
+        self.query_one(".rename-marked-clones", Button).disabled = not self.marked or self.set_name is None
         self.query_one(".clear-marks", Button).disabled = not self.marked
 
     def _update_marks(self) -> None:
@@ -285,6 +288,22 @@ class DirectoryPane(Vertical):
                 self.marked.pop(name, None)
             if success:
                 self.notify(f"Renamed {len(screen.completed):,} entries locally; no clone job was created.")
+            if screen.started:
+                self.load_directory(screen.sources[0].directory.root)
+
+        self.app.push_screen(screen, renamed)
+
+    @on(Button.Pressed, ".rename-marked-clones")
+    def rename_marked_clones(self) -> None:
+        if not self.marked or self.set_name is None:
+            return
+        screen = BulkCloneRenameScreen(self.registry_path, self.set_name, tuple(self.marked.values()))
+
+        def renamed(success: bool | None) -> None:
+            for name in screen.completed:
+                self.marked.pop(name, None)
+            if success:
+                self.notify(f"Renamed {len(screen.completed):,} files; review queued targets under Renames.")
             if screen.started:
                 self.load_directory(screen.sources[0].directory.root)
 

@@ -16,6 +16,7 @@ from dsync.clones import CloneError, CloneRegistry
 from dsync.inventory import initialize
 from dsync.tui import BrowserScreen, DirectoryPane, DsyncApp
 from dsync.tui_bulk_local_delete import BulkLocalDeleteScreen, _validate_batch as _validate_delete_batch
+from dsync.tui_bulk_clone_rename import BulkCloneRenameScreen
 from dsync.tui_bulk_local_rename import BulkLocalRenameScreen, _validate_batch as _validate_rename_batch
 from dsync.tui_bulk_local_transfer import BulkLocalCopyScreen, BulkLocalMoveScreen, _validate_batch
 from dsync.tui_clone_rename import CloneRenameScreen
@@ -2572,6 +2573,108 @@ def test_browser_can_queue_clone_deletion_without_deleting(browser_move_environm
     registry = CloneRegistry(registry_path)
     try:
         assert len(clone_delete.deletions(registry)) == 1
+    finally:
+        registry.close()
+
+
+@pytest.mark.parametrize("size", [(80, 24), (120, 40)])
+def test_bulk_clone_rename_queues_each_file_for_separate_target_confirmation(browser_move_environment, size):
+    registry_path, roots = browser_move_environment
+    for root in roots:
+        (root / "second.jpg").write_bytes(b"second")
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=size) as pilot:
+            await pilot.click("#browse")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            pane = list(app.screen.query(DirectoryPane))[0]
+            for name in ("photo.jpg", "second.jpg"):
+                pane.query_one(".directory-entries").highlighted = next(
+                    i for i, entry in enumerate(pane.entries) if entry[0] == name
+                )
+                await pilot.pause()
+                await pilot.click(pane.query_one(".mark-entry"))
+                await pilot.pause(0.25)
+            await pilot.click(pane.query_one(".rename-marked-clones"))
+            assert isinstance(app.screen, BulkCloneRenameScreen)
+            app.screen.query_one("#bulk-rename-prefix", Input).value = "new-"
+            await pilot.click("#bulk-local-rename-preview")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            details = str(app.screen.query_one("#bulk-local-rename-details", Static).content)
+            assert "new-photo.jpg" in details and "new-second.jpg" in details
+            assert str(roots[1]) in details
+            assert (roots[0] / "photo.jpg").exists()
+            await pilot.click("#bulk-local-rename-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert (roots[0] / "new-photo.jpg").exists()
+            assert (roots[0] / "new-second.jpg").exists()
+            assert (roots[1] / "photo.jpg").exists() and (roots[1] / "second.jpg").exists()
+
+    asyncio.run(exercise())
+    registry = CloneRegistry(registry_path)
+    try:
+        jobs = clone_rename.renames(registry)
+        assert len(jobs) == 2 and all(job["pending"] == 1 for job in jobs)
+        for job in jobs:
+            assert clone_rename.apply_file_rename(registry, job["id"]) == 0
+        assert (roots[1] / "new-photo.jpg").exists() and (roots[1] / "new-second.jpg").exists()
+    finally:
+        registry.close()
+
+
+def test_bulk_clone_rename_reports_interrupted_journal(browser_move_environment, monkeypatch):
+    registry_path, roots = browser_move_environment
+    for root in roots:
+        (root / "second.jpg").write_bytes(b"second")
+    finish = clone_rename.finish_file_rename
+
+    def interrupt(registry, rename_id, *args, **kwargs):
+        if clone_rename.describe_rename(registry, rename_id)["old_path"] == "second.jpg":
+            raise CloneError("test interruption")
+        return finish(registry, rename_id, *args, **kwargs)
+
+    monkeypatch.setattr(clone_rename, "finish_file_rename", interrupt)
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.click("#browse")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            pane = list(app.screen.query(DirectoryPane))[0]
+            for name in ("photo.jpg", "second.jpg"):
+                pane.query_one(".directory-entries").highlighted = next(
+                    i for i, entry in enumerate(pane.entries) if entry[0] == name
+                )
+                await pilot.pause()
+                await pilot.click(pane.query_one(".mark-entry"))
+                await pilot.pause(0.25)
+            await pilot.click(pane.query_one(".rename-marked-clones"))
+            app.screen.query_one("#bulk-rename-prefix", Input).value = "new-"
+            await pilot.click("#bulk-local-rename-preview")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await pilot.click("#bulk-local-rename-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            status = str(app.screen.query_one("#bulk-local-rename-status", Static).content)
+            assert "Renamed 1/2" in status and "journaled" in status
+            assert app.screen.current_job in status
+            assert (roots[0] / "new-photo.jpg").exists() and (roots[0] / "second.jpg").exists()
+            assert (roots[1] / "photo.jpg").exists() and (roots[1] / "second.jpg").exists()
+            await pilot.press("escape")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert set(pane.marked) == {"second.jpg"}
+
+    asyncio.run(exercise())
+    registry = CloneRegistry(registry_path)
+    try:
+        assert sorted(row["status"] for row in clone_rename.renames(registry)) == ["local_pending", "queued"]
     finally:
         registry.close()
 
