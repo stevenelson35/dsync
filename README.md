@@ -133,6 +133,18 @@ uv run dsync clones compare Photos --paths
 uv run dsync clones export ~/photos-clones.json
 ```
 
+Adding a member records its directory; it does not scan or copy files or add the member to existing
+jobs. Use **Remove member** in the dashboard or `uv run dsync clones remove Photos 2` (using the
+number from `clones list`) to review and confirm a records-only removal, even when the drive is
+offline. The member's files are never deleted; its cached comparison entries are removed. Compare
+again after changing membership. Removal currently refuses members referenced by propagation,
+copy, or rename/move history, and refuses while an unfinished copy or local rename in the set could
+depend on the membership. It does not discard or cancel jobs.
+
+Membership changes are local to the registry: update other computers separately. Old clone-set
+exports and exports from a differently configured registry are rejected rather than updating an
+existing definition, and existing jobs on other computers are not modified.
+
 For an interactive view, run `uv run dsync tui`. The initial dashboard lists clone sets, member
 availability, and pending propagation-job counts. Create sets and add members by typing paths or
 using **Browse** to choose a previously registered root and a directory inside it. The picker omits

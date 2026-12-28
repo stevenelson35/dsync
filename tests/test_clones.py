@@ -6,7 +6,7 @@ import pytest
 from typer.testing import CliRunner
 
 from dsync.cli import app
-from dsync import clone_compare, clone_discovery
+from dsync import clone_compare, clone_copy, clone_discovery, clone_queue, clone_rename
 from dsync.clone_compare import compare_set
 from dsync.clones import CloneError, CloneRegistry
 from dsync.inventory import initialize
@@ -44,6 +44,173 @@ def test_clone_sets_export_without_mounts_and_import_on_another_machine(tmp_path
     members = other.members("Photos")
     assert next(row for row in members if row["drive_name"] == "a")["root"] == str(moved)
     other.close()
+
+
+def test_remove_offline_member_discards_only_its_cached_entries(tmp_path, registered_roots):
+    a, b = registered_roots
+    for root in (a, b):
+        (root / "photos" / "keep.txt").write_text("keep")
+    registry = CloneRegistry(tmp_path / "state.sqlite3")
+    registry.create("Photos")
+    for root in (a, b):
+        registry.add_member("Photos", root, root / "photos")
+    old_export = tmp_path / "old.json"
+    registry.export_file(old_export)
+    compare_set(registry, "Photos")
+    before = registry.members("Photos")
+    removed = before[1]
+    moved = tmp_path / "offline"
+    b.rename(moved)
+    registry.remove_member("Photos", removed["drive_id"], removed["relative_path"])
+    assert [row["drive_name"] for row in registry.members("Photos")] == ["a"]
+    assert (moved / "photos" / "keep.txt").read_text() == "keep"
+    assert (a / "photos" / "keep.txt").read_text() == "keep"
+    assert {row["drive_id"] for row in registry.conn.execute("SELECT drive_id FROM clone_entries")} == {
+        before[0]["drive_id"]
+    }
+    with pytest.raises(CloneError, match="differs from the local definition"):
+        registry.import_file(old_export)
+    registry.close()
+
+
+def test_remove_member_rolls_back_index_and_rechecks_preview(tmp_path, registered_roots):
+    a, b = registered_roots
+    registry = CloneRegistry(tmp_path / "state.sqlite3")
+    registry.create("Photos")
+    for root in (a, b):
+        (root / "photos" / "file").write_text("data")
+        registry.add_member("Photos", root, root / "photos")
+    compare_set(registry, "Photos")
+    members = registry.members("Photos")
+    target = members[1]
+    with pytest.raises(CloneError, match="changed"):
+        registry.remove_member("Photos", target["drive_id"], target["relative_path"], expected_members=())
+    registry.conn.execute("""
+        CREATE TRIGGER reject_member_removal BEFORE DELETE ON members
+        BEGIN SELECT RAISE(ABORT, 'simulated failure'); END
+    """)
+    with pytest.raises(sqlite3.IntegrityError, match="simulated failure"):
+        registry.remove_member("Photos", target["drive_id"], target["relative_path"])
+    assert len(registry.members("Photos")) == 2
+    assert registry.conn.execute("SELECT COUNT(*) FROM clone_entries").fetchone()[0] == 2
+    registry.close()
+
+
+@pytest.mark.parametrize("kind", ["propagation-pending", "propagation-completed", "propagation-cancelled",
+                                  "copy-pending", "copy-queued", "rename-pending", "rename-queued"])
+def test_remove_member_refuses_history_and_unfinished_jobs(tmp_path, registered_roots, kind):
+    a, b = registered_roots
+    registry = CloneRegistry(tmp_path / "state.sqlite3")
+    registry.create("Photos")
+    for root in (a, b):
+        (root / "photos" / "old.txt").write_text("data")
+        registry.add_member("Photos", root, root / "photos")
+    if kind.startswith("propagation"):
+        job = clone_queue.add_file(registry, "Photos", 1, "old.txt")
+        if kind == "propagation-completed":
+            clone_queue.apply_job(registry, job)
+        elif kind == "propagation-cancelled":
+            clone_queue.cancel_job(registry, job)
+    elif kind.startswith("copy"):
+        source = tmp_path / "outside.txt"
+        source.write_text("data")
+        copy_id = clone_copy.start_copy(registry, "Photos", 1 if kind == "copy-pending" else 2, source, "copy.txt")
+        if kind == "copy-queued":
+            clone_copy.finish_copy(registry, copy_id)
+    else:
+        rename = clone_rename.start_file_rename(registry, "Photos", 1, "old.txt", "new.txt")
+        if kind == "rename-queued":
+            clone_rename.finish_file_rename(registry, rename)
+    target = registry.members("Photos")[1]
+    with pytest.raises(CloneError, match="prevents removal"):
+        registry.remove_member("Photos", target["drive_id"], target["relative_path"])
+    assert len(registry.members("Photos")) == 2
+    registry.close()
+
+
+def test_remove_member_refuses_while_other_job_holds_lock(tmp_path, registered_roots):
+    a, _ = registered_roots
+    registry = CloneRegistry(tmp_path / "state.sqlite3")
+    registry.create("Photos")
+    registry.add_member("Photos", a, a / "photos")
+    member = registry.members("Photos")[0]
+    with clone_queue.job_lock(registry):
+        with pytest.raises(CloneError, match="Another clone job"):
+            registry.remove_member("Photos", member["drive_id"], member["relative_path"])
+    assert len(registry.members("Photos")) == 1
+    registry.close()
+
+
+def test_remove_new_member_does_not_discard_older_unrelated_job(tmp_path, registered_roots):
+    a, b = registered_roots
+    c = tmp_path / "c"
+    c.mkdir()
+    (c / "photos").mkdir()
+    initialize(c, "c")
+    registry = CloneRegistry(tmp_path / "state.sqlite3")
+    registry.create("Photos")
+    for root in (a, b):
+        registry.add_member("Photos", root, root / "photos")
+    (a / "photos" / "file").write_text("data")
+    job = clone_queue.add_file(registry, "Photos", 1, "file")
+    registry.add_member("Photos", c, c / "photos")
+    member = registry.members("Photos")[2]
+    registry.remove_member("Photos", member["drive_id"], member["relative_path"])
+    assert clone_queue.jobs(registry)[0]["id"] == job
+    assert clone_queue.apply_job(registry, job) == 0
+    assert (b / "photos" / "file").read_text() == "data"
+    registry.close()
+
+
+def test_cli_remove_requires_confirmation_and_preserves_files(tmp_path, registered_roots, monkeypatch):
+    a, _ = registered_roots
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    registry = CloneRegistry(tmp_path / "home" / ".local" / "share" / "dsync" / "clones.sqlite3")
+    registry.create("Photos")
+    registry.add_member("Photos", a, a / "photos")
+    registry.close()
+    runner = CliRunner()
+    declined = runner.invoke(app, ["clones", "remove", "Photos", "1"], input="n\n")
+    assert declined.exit_code != 0
+    registry = CloneRegistry(tmp_path / "home" / ".local" / "share" / "dsync" / "clones.sqlite3")
+    assert len(registry.members("Photos")) == 1
+    registry.close()
+    accepted = runner.invoke(app, ["clones", "remove", "Photos", "1"], input="y\n")
+    assert accepted.exit_code == 0, accepted.output
+    assert (a / "photos").is_dir()
+    registry = CloneRegistry(tmp_path / "home" / ".local" / "share" / "dsync" / "clones.sqlite3")
+    assert registry.members("Photos") == []
+    registry.close()
+
+
+def test_cli_remove_rechecks_jobs_created_after_preview(tmp_path, registered_roots, monkeypatch):
+    a, b = registered_roots
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    path = home / ".local" / "share" / "dsync" / "clones.sqlite3"
+    registry = CloneRegistry(path)
+    registry.create("Photos")
+    for root in (a, b):
+        registry.add_member("Photos", root, root / "photos")
+    (a / "photos" / "file").write_text("data")
+    registry.close()
+
+    def create_job(*args, **kwargs):
+        other = CloneRegistry(path)
+        try:
+            clone_queue.add_file(other, "Photos", 1, "file")
+        finally:
+            other.close()
+        return True
+
+    monkeypatch.setattr("dsync.cli.typer.confirm", create_job)
+    result = CliRunner().invoke(app, ["clones", "remove", "Photos", "2"])
+    assert result.exit_code == 1
+    assert "prevents removal" in result.output
+    registry = CloneRegistry(path)
+    assert len(registry.members("Photos")) == 2
+    assert len(clone_queue.jobs(registry)) == 1
+    registry.close()
 
 
 def test_duplicate_markers_and_overlapping_members_are_rejected(tmp_path, registered_roots):

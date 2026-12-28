@@ -83,6 +83,65 @@ def test_empty_dashboard_disables_comparison(tmp_path):
     asyncio.run(exercise())
 
 
+@pytest.mark.parametrize("size", [(80, 24), (120, 40)])
+def test_tui_removes_offline_member_only_after_confirmation(tmp_path, size):
+    root = tmp_path / "drive"
+    root.mkdir()
+    (root / "photos").mkdir()
+    (root / "photos" / "keep.txt").write_text("keep")
+    initialize(root, "Drive")
+    registry_path = tmp_path / "state.sqlite3"
+    registry = CloneRegistry(registry_path)
+    registry.create("Photos")
+    registry.add_member("Photos", root, root / "photos")
+    registry.close()
+    offline = tmp_path / "offline"
+    root.rename(offline)
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=size) as pilot:
+            await pilot.click("#remove-member")
+            await pilot.click("#review-remove-member")
+            await pilot.click("#cancel-remove-confirmation")
+            registry = CloneRegistry(registry_path)
+            assert len(registry.members("Photos")) == 1
+            registry.close()
+            await pilot.click("#review-remove-member")
+            await pilot.click("#confirm-remove-member")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert "No members configured" in str(app.query_one("#details", Static).content)
+            assert "compare again" in str(app.query_one("#scan-status", Static).content)
+
+    asyncio.run(exercise())
+    assert (offline / "photos" / "keep.txt").read_text() == "keep"
+
+
+def test_tui_explains_when_job_history_blocks_member_removal(tmp_path):
+    registry_path = tmp_path / "state.sqlite3"
+    registry = CloneRegistry(registry_path)
+    registry.create("Photos")
+    for name in ("a", "b"):
+        root = tmp_path / name
+        root.mkdir()
+        initialize(root, name)
+        registry.add_member("Photos", root, root)
+    (tmp_path / "a" / "file").write_text("data")
+    clone_queue.add_file(registry, "Photos", 1, "file")
+    registry.close()
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.click("#remove-member")
+            await pilot.click("#review-remove-member")
+            assert "prevents removal" in str(app.screen.query_one("#remove-member-status", Static).content)
+            await pilot.click("#cancel-remove-member")
+
+    asyncio.run(exercise())
+
+
 def test_tui_creates_set_and_adds_registered_member(tmp_path):
     root = tmp_path / "drive"
     root.mkdir()

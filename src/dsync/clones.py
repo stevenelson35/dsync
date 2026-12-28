@@ -121,6 +121,73 @@ class CloneRegistry:
                WHERE m.set_id=? ORDER BY m.drive_name, m.relative_path""", (row["id"],)
         ).fetchall()
 
+    def check_member_removal(self, name: str, drive_id: str, relative_path: str) -> sqlite3.Row:
+        """Check whether a member can be removed without orphaning job history."""
+        set_id = self.get_set(name)["id"]
+        member = next(
+            (row for row in self.members(name)
+             if (row["drive_id"], row["relative_path"]) == (drive_id, relative_path)),
+            None,
+        )
+        if member is None:
+            raise CloneError("The selected clone member no longer exists.")
+        tables = {row["name"] for row in self.conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        )}
+        references = []
+        if "clone_jobs" in tables and self.conn.execute(
+            """SELECT 1 FROM clone_jobs j WHERE j.set_id=? AND
+               ((j.source_drive=? AND j.source_member=?) OR EXISTS
+                (SELECT 1 FROM clone_job_targets t WHERE t.job_id=j.id AND t.drive_id=? AND t.member_path=?))
+               LIMIT 1""", (set_id, drive_id, relative_path, drive_id, relative_path)
+        ).fetchone():
+            references.append("propagation")
+        if "clone_copies" in tables and self.conn.execute(
+            """SELECT 1 FROM clone_copies WHERE set_id=? AND
+               (status='pending' OR (drive_id=? AND member_path=?)) LIMIT 1""",
+            (set_id, drive_id, relative_path),
+        ).fetchone():
+            references.append("copy")
+        if "clone_file_renames" in tables and self.conn.execute(
+            """SELECT 1 FROM clone_file_renames r WHERE r.set_id=? AND
+               (r.status='local_pending' OR (r.source_drive=? AND r.source_member=?) OR EXISTS
+                (SELECT 1 FROM clone_file_rename_targets t
+                 WHERE t.rename_id=r.id AND t.drive_id=? AND t.member_path=?)) LIMIT 1""",
+            (set_id, drive_id, relative_path, drive_id, relative_path),
+        ).fetchone():
+            references.append("rename/move")
+        if references:
+            raise CloneError(
+                f"Existing {', '.join(references)} job history or unfinished work prevents removal. "
+                "Removing members with related job history is not supported yet."
+            )
+        return member
+
+    def remove_member(self, name: str, drive_id: str, relative_path: str, *,
+                      expected_members: tuple[tuple[str, str, str, str | None], ...] | None = None) -> None:
+        """Remove one membership and its cached index entries; never change drive files."""
+        from .clone_queue import job_lock
+
+        with job_lock(self), self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            members = self.members(name)
+            current = tuple((m["drive_id"], m["drive_name"], m["relative_path"], m["root"]) for m in members)
+            if expected_members is not None and current != expected_members:
+                raise CloneError("Clone membership or mappings changed; review again.")
+            self.check_member_removal(name, drive_id, relative_path)
+            set_id = self.get_set(name)["id"]
+            if self.conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='clone_entries'"
+            ).fetchone():
+                self.conn.execute(
+                    "DELETE FROM clone_entries WHERE set_id=? AND drive_id=? AND member_path=?",
+                    (set_id, drive_id, relative_path),
+                )
+            self.conn.execute(
+                "DELETE FROM members WHERE set_id=? AND drive_id=? AND relative_path=?",
+                (set_id, drive_id, relative_path),
+            )
+
     def export_file(self, path: Path) -> None:
         data = {
             "version": 1,

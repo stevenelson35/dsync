@@ -29,6 +29,7 @@ from .tui_copy_jobs import CopyJobsScreen
 from .tui_files import DirectoryAnchor, CreateDirectoryScreen, RenameAnchor, RenameScreen, directory_anchor, rename_anchor
 from .tui_jobs import JobsScreen
 from .tui_local_move import LocalMoveScreen
+from .tui_members import RemoveMemberScreen
 from .tui_picker import DirectoryPicker
 from .tui_rename_jobs import RenameJobsScreen
 
@@ -1269,6 +1270,7 @@ class DsyncApp(App):
                 with Horizontal(id="actions"):
                     yield Button("New set", id="new-set", compact=True)
                     yield Button("Add member", id="add-member", compact=True)
+                    yield Button("Remove member", id="remove-member", compact=True)
                 with Horizontal(id="operation-actions"):
                     yield Button("Compare", id="compare", compact=True)
                     yield Button("Browse", id="browse", compact=True)
@@ -1290,6 +1292,7 @@ class DsyncApp(App):
             self.query_one("#details", Static).update(Text(f"Cannot open clone registry: {exc}"))
             self.query_one("#compare", Button).disabled = True
             self.query_one("#add-member", Button).disabled = True
+            self.query_one("#remove-member", Button).disabled = True
             self.query_one("#jobs", Button).disabled = True
             self.query_one("#rename-jobs", Button).disabled = True
             self.query_one("#copy-jobs", Button).disabled = True
@@ -1310,6 +1313,7 @@ class DsyncApp(App):
                 )
                 self.query_one("#compare", Button).disabled = True
                 self.query_one("#add-member", Button).disabled = True
+                self.query_one("#remove-member", Button).disabled = True
                 self.query_one("#jobs", Button).disabled = True
                 self.query_one("#rename-jobs", Button).disabled = True
                 self.query_one("#copy-jobs", Button).disabled = True
@@ -1317,6 +1321,7 @@ class DsyncApp(App):
             self.query_one("#details", Static).update(Text(f"Cannot load clone sets: {exc}"))
             self.query_one("#compare", Button).disabled = True
             self.query_one("#add-member", Button).disabled = True
+            self.query_one("#remove-member", Button).disabled = True
             self.query_one("#jobs", Button).disabled = True
             self.query_one("#rename-jobs", Button).disabled = True
             self.query_one("#copy-jobs", Button).disabled = True
@@ -1351,6 +1356,7 @@ class DsyncApp(App):
                        f"\n{pending_copies:,} copy job(s) pending.")
         self.query_one("#details", Static).update(details)
         self.query_one("#add-member", Button).disabled = self.comparing
+        self.query_one("#remove-member", Button).disabled = self.comparing or not members
         self.query_one("#compare", Button).disabled = self.comparing or len(members) < 2
         self.query_one("#jobs", Button).disabled = self.comparing
         self.query_one("#rename-jobs", Button).disabled = self.comparing
@@ -1366,6 +1372,7 @@ class DsyncApp(App):
             self.query_one("#details", Static).update(Text(f"Cannot open clone registry: {exc}"))
             self.query_one("#compare", Button).disabled = True
             self.query_one("#add-member", Button).disabled = True
+            self.query_one("#remove-member", Button).disabled = True
             self.query_one("#jobs", Button).disabled = True
             self.query_one("#rename-jobs", Button).disabled = True
             self.query_one("#copy-jobs", Button).disabled = True
@@ -1376,6 +1383,7 @@ class DsyncApp(App):
             self.query_one("#details", Static).update(Text(f"Cannot load clone set: {exc}"))
             self.query_one("#compare", Button).disabled = True
             self.query_one("#add-member", Button).disabled = True
+            self.query_one("#remove-member", Button).disabled = True
             self.query_one("#jobs", Button).disabled = True
             self.query_one("#rename-jobs", Button).disabled = True
             self.query_one("#copy-jobs", Button).disabled = True
@@ -1398,8 +1406,24 @@ class DsyncApp(App):
     @on(Button.Pressed, "#add-member")
     def add_member(self) -> None:
         if self.selected_name is not None:
+            def added_member(added: bool | None) -> None:
+                if added:
+                    self.query_one("#scan-status", Static).update("Membership changed; compare again.")
+                    self.action_refresh_dashboard()
+
             self.push_screen(AddMemberScreen(self.registry_path, self.selected_name),
-                             lambda added: self.action_refresh_dashboard() if added else None)
+                             added_member)
+
+    @on(Button.Pressed, "#remove-member")
+    def remove_member(self) -> None:
+        if self.selected_name is not None:
+            def removed_member(removed: bool | None) -> None:
+                if removed:
+                    self.query_one("#scan-status", Static).update("Membership changed; compare again.")
+                    self.action_refresh_dashboard()
+
+            self.push_screen(RemoveMemberScreen(self.registry_path, self.selected_name),
+                             removed_member)
 
     @on(Button.Pressed, "#jobs")
     def show_jobs(self) -> None:
@@ -1427,6 +1451,7 @@ class DsyncApp(App):
             self.query_one("#browse", Button).disabled = True
             self.query_one("#new-set", Button).disabled = True
             self.query_one("#add-member", Button).disabled = True
+            self.query_one("#remove-member", Button).disabled = True
             self.query_one("#jobs", Button).disabled = True
             self.query_one("#rename-jobs", Button).disabled = True
             self.query_one("#copy-jobs", Button).disabled = True

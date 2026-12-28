@@ -64,6 +64,30 @@ def clones_add(name: str, root: Path, directory: Path) -> None:
         registry.close()
 
 
+@clones_app.command("remove")
+def clones_remove(name: str, member_number: int) -> None:
+    """Remove a member's records without deleting its files."""
+    registry = _registry()
+    try:
+        members = registry.members(name)
+        if member_number < 1 or member_number > len(members):
+            raise CloneError(f"Member number must be between 1 and {len(members)}.")
+        member = members[member_number - 1]
+        registry.check_member_removal(name, member["drive_id"], member["relative_path"])
+        expected = tuple((m["drive_id"], m["drive_name"], m["relative_path"], m["root"]) for m in members)
+        typer.echo(f"Remove from {name!r}: {member['drive_name']} [{member['drive_id']}]\n"
+                   f"  {member['root'] or '(not mapped)'} / {member['relative_path']}")
+        typer.echo("Files will not be deleted. Other registries and their jobs will not be changed.")
+        typer.confirm("Remove this member and its cached comparison entries?", abort=True)
+        registry.remove_member(name, member["drive_id"], member["relative_path"], expected_members=expected)
+        typer.echo("Member removed. Compare again; update other registries separately.")
+    except (CloneError, sqlite3.Error, OSError) as exc:
+        typer.secho(str(exc), fg="red", err=True)
+        raise typer.Exit(1) from exc
+    finally:
+        registry.close()
+
+
 @clones_app.command("map")
 def clones_map(root: Path) -> None:
     """Map a registered root to this computer."""
