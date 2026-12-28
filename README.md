@@ -136,7 +136,7 @@ uv run dsync clones export ~/photos-clones.json
 For an interactive view, run `uv run dsync tui`. The initial dashboard lists clone sets, member
 availability, and pending propagation-job counts. Create sets and add members by entering paths to
 previously registered roots and their directories. Select a set to compare it or open a two-pane
-read-only file browser. Comparison scans and updates the local comparison index; it does not change
+file browser. Comparison scans and updates the local comparison index; it does not change
 the files being compared. For a differing regular file, select a member's version and queue it for
 propagation. Queueing asks for confirmation and rechecks the selected source; it does not copy files.
 Select **Jobs** on the dashboard to review and apply jobs, or use
@@ -144,7 +144,18 @@ Select **Jobs** on the dashboard to review and apply jobs, or use
 and pending targets. Conflicting destinations are not overwritten; offline targets remain pending.
 Interrupted jobs can be retried. Directory differences cannot be queued this way.
 
-The browser does not yet move, rename, delete, or copy files; use the CLI for supported operations.
+The browser can create a directory tree after preview and confirmation. It creates directories only
+in the selected location; they are not automatically queued for other clones. Existing final
+destinations are not replaced, and interruption or failure can leave newly created parent directories.
+The browser can also rename regular files and directories outside clone sets after preview and
+confirmation. It does not overwrite existing destinations, follow symlinks, or rename paths used by
+pending copies. Renaming clone members and their parents is blocked; directory renames are also
+blocked while clone drives are unavailable or unmapped. The active local registry and its parent
+directories cannot be renamed. Safe renaming requires Linux or WSL and
+filesystem support for atomic no-replace renames and directory fsync. Avoid changing files or
+remounting drives during these operations.
+
+The browser does not yet move, delete, or copy files; use the CLI for supported operations.
 Press Escape in the browser or comparison results to return to the dashboard.
 
 Definitions and local path mappings are stored in `~/.local/share/dsync/clones.sqlite3`. Keep this

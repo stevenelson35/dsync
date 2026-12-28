@@ -29,7 +29,7 @@ def _registry() -> CloneRegistry:
 
 @app.command("tui")
 def terminal_ui() -> None:
-    """Open the clone dashboard and read-only file browser."""
+    """Open the clone dashboard and file browser."""
     from .tui import DsyncApp
 
     DsyncApp(Path.home() / ".local" / "share" / "dsync" / "clones.sqlite3").run()

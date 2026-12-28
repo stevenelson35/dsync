@@ -1,0 +1,292 @@
+import asyncio
+
+import pytest
+from textual.widgets import Input, Static
+
+from dsync import clone_copy, clone_queue
+from dsync.clones import CloneError, CloneRegistry
+from dsync.inventory import initialize
+from dsync.tui import BrowserScreen, DirectoryPane, DsyncApp
+from dsync.tui_files import create_directory, directory_anchor, directory_parts, rename_anchor, rename_local
+
+
+@pytest.mark.parametrize("value", ["", "/absolute", "a/../b", ".", "a//b", ".dsync/data", "a/.DSYNC/b", "a/"])
+def test_directory_creation_rejects_unsafe_paths(value):
+    with pytest.raises(CloneError, match="relative path"):
+        directory_parts(value)
+
+
+def test_directory_creation_reuses_existing_parents_but_never_replaces_destination(tmp_path):
+    (tmp_path / "existing").mkdir()
+    destination = tmp_path / "existing" / "new" / "leaf"
+    anchor = directory_anchor(tmp_path)
+    parts = directory_parts("existing/new/leaf")
+    assert create_directory(anchor, parts) == destination
+    assert destination.is_dir()
+    marker = destination / "keep"
+    marker.write_text("unchanged")
+    with pytest.raises(CloneError, match="already exists"):
+        create_directory(anchor, parts)
+    assert marker.read_text() == "unchanged"
+
+
+def test_directory_creation_rejects_symlink_and_changed_anchor(tmp_path):
+    root = tmp_path / "root"
+    outside = tmp_path / "outside"
+    root.mkdir()
+    outside.mkdir()
+    (root / "link").symlink_to(outside, target_is_directory=True)
+    anchor = directory_anchor(root)
+    with pytest.raises(CloneError, match="Cannot create directory"):
+        create_directory(anchor, directory_parts("link/new"))
+    assert not (outside / "new").exists()
+    root.rename(tmp_path / "old-root")
+    root.mkdir()
+    with pytest.raises(CloneError, match="changed since the preview"):
+        create_directory(anchor, directory_parts("new"))
+    assert not (root / "new").exists()
+
+
+def test_directory_creation_reports_partially_created_parents(tmp_path, monkeypatch):
+    anchor = directory_anchor(tmp_path)
+
+    def fail_fsync(fd):
+        raise OSError("simulated failure")
+
+    monkeypatch.setattr("dsync.tui_files.os.fsync", fail_fsync)
+    with pytest.raises(CloneError, match="Already created: parent"):
+        create_directory(anchor, directory_parts("parent/child"))
+    assert (tmp_path / "parent").is_dir()
+    assert not (tmp_path / "parent" / "child").exists()
+
+
+def test_directory_creation_rejects_metadata_as_anchor(tmp_path):
+    metadata = tmp_path / ".dsync"
+    metadata.mkdir()
+    with pytest.raises(CloneError, match="metadata"):
+        directory_anchor(metadata)
+
+
+def test_browser_previews_and_creates_directories_only_after_confirmation(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    async def exercise():
+        app = DsyncApp(tmp_path / "state.sqlite3")
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.click("#browse")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert isinstance(app.screen, BrowserScreen)
+            pane = list(app.screen.query(DirectoryPane))[0]
+            await pilot.click(pane.query_one(".new-directory"))
+            app.screen.query_one("#new-directory-path", Input).value = "parent/child"
+            await pilot.click("#preview-directory")
+            assert "not queued for clones" in str(app.screen.query_one("#directory-preview", Static).content)
+            assert not (tmp_path / "parent").exists()
+            await pilot.press("escape")
+            assert not (tmp_path / "parent").exists()
+            await pilot.pause(0.25)
+            await pilot.click(pane.query_one(".new-directory"))
+            field = app.screen.query_one("#new-directory-path", Input)
+            field.value = "parent/child"
+            await pilot.click("#preview-directory")
+            field.value = "parent/changed"
+            await pilot.pause()
+            assert app.screen.query_one("#confirm-directory").disabled
+            await pilot.pause(0.25)
+            await pilot.click("#preview-directory")
+            await pilot.click("#confirm-directory")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert (tmp_path / "parent" / "changed").is_dir()
+            assert not (tmp_path / "parent" / "child").exists()
+
+    asyncio.run(exercise())
+
+
+def test_local_rename_file_and_directory_never_replaces_existing(tmp_path):
+    registry_path = tmp_path / "state.sqlite3"
+    source = tmp_path / "old"
+    source.write_text("original")
+    destination = tmp_path / "new"
+    destination.write_text("keep")
+    anchor = rename_anchor(tmp_path, "old")
+    with pytest.raises(CloneError, match="already exists"):
+        rename_local(registry_path, anchor, "new")
+    assert source.read_text() == "original"
+    assert destination.read_text() == "keep"
+    destination.unlink()
+    assert rename_local(registry_path, anchor, "new") == destination
+    assert destination.read_text() == "original"
+
+    folder = tmp_path / "folder"
+    folder.mkdir()
+    (folder / "child").write_text("contents")
+    assert rename_local(registry_path, rename_anchor(tmp_path, "folder"), "renamed") == tmp_path / "renamed"
+    assert (tmp_path / "renamed" / "child").read_text() == "contents"
+
+
+def test_local_rename_rejects_symlink_changed_source_and_changed_parent(tmp_path):
+    registry_path = tmp_path / "state.sqlite3"
+    parent = tmp_path / "parent"
+    parent.mkdir()
+    (parent / "original").write_text("original")
+    (parent / "link").symlink_to(parent / "original")
+    with pytest.raises(CloneError, match="symlinks are not supported"):
+        rename_anchor(parent, "link")
+    anchor = rename_anchor(parent, "original")
+    (parent / "original").write_text("changed")
+    with pytest.raises(CloneError, match="changed since the preview"):
+        rename_local(registry_path, anchor, "new")
+    assert (parent / "original").read_text() == "changed"
+    anchor = rename_anchor(parent, "original")
+    parent.rename(tmp_path / "old-parent")
+    parent.mkdir()
+    with pytest.raises(CloneError, match="directory changed"):
+        rename_local(registry_path, anchor, "new")
+    assert (tmp_path / "old-parent" / "original").exists()
+    assert not (parent / "new").exists()
+
+
+@pytest.mark.parametrize("mapped", [True, False])
+def test_local_rename_blocks_clone_members_even_when_unmapped(tmp_path, mapped):
+    root = tmp_path / "drive"
+    root.mkdir()
+    (root / "photos").mkdir()
+    (root / "photos" / "file").write_text("data")
+    initialize(root, "Drive")
+    registry_path = tmp_path / "state.sqlite3"
+    registry = CloneRegistry(registry_path)
+    registry.create("Photos")
+    registry.add_member("Photos", root, root / "photos")
+    if not mapped:
+        with registry.conn:
+            registry.conn.execute("DELETE FROM mounts")
+    registry.close()
+    anchor = rename_anchor(root / "photos", "file")
+    with pytest.raises(CloneError, match="clone members"):
+        rename_local(registry_path, anchor, "renamed")
+    assert (root / "photos" / "file").read_text() == "data"
+
+
+def test_local_rename_blocks_pending_copy_source(tmp_path):
+    roots = [tmp_path / "a", tmp_path / "b"]
+    registry_path = tmp_path / "state.sqlite3"
+    registry = CloneRegistry(registry_path)
+    registry.create("Photos")
+    for root in roots:
+        root.mkdir()
+        initialize(root, root.name)
+        registry.add_member("Photos", root, root)
+    source = tmp_path / "external"
+    source.write_text("pending data")
+    clone_copy.start_copy(registry, "Photos", 1, source, "file")
+    registry.close()
+    with pytest.raises(CloneError, match="pending copy references"):
+        rename_local(registry_path, rename_anchor(tmp_path, "external"), "renamed")
+    assert source.read_text() == "pending data"
+
+
+def test_local_rename_waits_for_other_clone_jobs(tmp_path):
+    source = tmp_path / "external"
+    source.write_text("data")
+    registry_path = tmp_path / "state.sqlite3"
+    registry = CloneRegistry(registry_path)
+    with clone_queue.job_lock(registry):
+        with pytest.raises(CloneError, match="Another clone job is running"):
+            rename_local(registry_path, rename_anchor(tmp_path, "external"), "renamed")
+    registry.close()
+    assert source.read_text() == "data"
+    assert not (tmp_path / "renamed").exists()
+
+
+def test_local_rename_blocks_active_registry_and_parent(tmp_path):
+    directory = tmp_path / "state"
+    registry_path = directory / "state.sqlite3"
+    registry = CloneRegistry(registry_path)
+    registry.close()
+    with pytest.raises(CloneError, match="active dsync registry"):
+        rename_local(registry_path, rename_anchor(directory, "state.sqlite3"), "renamed")
+    with pytest.raises(CloneError, match="active dsync registry"):
+        rename_local(registry_path, rename_anchor(tmp_path, "state"), "renamed")
+    assert registry_path.is_file()
+
+
+def test_local_rename_directory_blocks_offline_clone_drive(tmp_path):
+    root = tmp_path / "drive"
+    root.mkdir()
+    initialize(root, "Drive")
+    registry_path = tmp_path / "state.sqlite3"
+    registry = CloneRegistry(registry_path)
+    registry.create("Photos")
+    registry.add_member("Photos", root, root)
+    registry.close()
+    root.rename(tmp_path / "offline")
+    unrelated = tmp_path / "unrelated"
+    unrelated.mkdir()
+    with pytest.raises(CloneError, match="clone drives are unavailable"):
+        rename_local(registry_path, rename_anchor(tmp_path, "unrelated"), "renamed")
+    assert unrelated.is_dir()
+
+
+def test_local_rename_blocks_parent_of_clone_member(tmp_path):
+    parent = tmp_path / "parent"
+    root = parent / "drive"
+    root.mkdir(parents=True)
+    initialize(root, "Drive")
+    registry_path = tmp_path / "state.sqlite3"
+    registry = CloneRegistry(registry_path)
+    registry.create("Photos")
+    registry.add_member("Photos", root, root)
+    registry.close()
+    with pytest.raises(CloneError, match="clone members"):
+        rename_local(registry_path, rename_anchor(tmp_path, "parent"), "renamed")
+    assert root.is_dir()
+
+
+def test_local_rename_reports_failure_after_atomic_rename(tmp_path, monkeypatch):
+    (tmp_path / "old").write_text("data")
+    anchor = rename_anchor(tmp_path, "old")
+
+    def fail_fsync(fd):
+        raise OSError("simulated failure")
+
+    monkeypatch.setattr("dsync.tui_files.os.fsync", fail_fsync)
+    with pytest.raises(CloneError, match="rename may have completed"):
+        rename_local(tmp_path / "state.sqlite3", anchor, "new")
+    assert (tmp_path / "new").read_text() == "data"
+    assert not (tmp_path / "old").exists()
+
+
+def test_browser_previews_and_confirms_local_rename(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / "original").write_text("keep")
+
+    async def exercise():
+        app = DsyncApp(tmp_path / "state.sqlite3")
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.click("#browse")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            pane = list(app.screen.query(DirectoryPane))[0]
+            options = pane.query_one(".directory-entries")
+            options.highlighted = next(i for i, entry in enumerate(pane.entries) if entry[0] == "original")
+            await pilot.pause()
+            await pilot.click(pane.query_one(".rename-entry"))
+            app.screen.query_one("#rename-name", Input).value = "renamed"
+            await pilot.click("#preview-rename")
+            assert "local rename only" in str(app.screen.query_one("#rename-preview", Static).content)
+            assert (tmp_path / "original").exists()
+            await pilot.press("escape")
+            assert (tmp_path / "original").exists()
+            await pilot.pause(0.25)
+            await pilot.click(pane.query_one(".rename-entry"))
+            app.screen.query_one("#rename-name", Input).value = "renamed"
+            await pilot.click("#preview-rename")
+            await pilot.click("#confirm-rename")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert (tmp_path / "renamed").read_text() == "keep"
+            assert not (tmp_path / "original").exists()
+
+    asyncio.run(exercise())
