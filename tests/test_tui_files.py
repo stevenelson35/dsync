@@ -12,6 +12,7 @@ from dsync.inventory import initialize
 from dsync.tui import BrowserScreen, DirectoryPane, DsyncApp
 from dsync.tui_clone_rename import CloneRenameScreen
 from dsync.tui_clone_copy import CloneCopyScreen
+from dsync.tui_clone_delete import CloneDeleteScreen, _delete_local
 from dsync.tui_clone_move import CloneMoveScreen
 from dsync.tui_clone_quarantine import (
     CloneQuarantineScreen, _rename_local_clone, original_name, quarantine_name,
@@ -697,6 +698,225 @@ def test_quarantine_cannot_rename_active_registry(tmp_path):
         with clone_queue.job_lock(registry), pytest.raises(CloneError, match="active dsync registry"):
             _rename_local_clone(registry, "Photos", anchor, preview, lambda: None)
         assert (roots[0] / "state.sqlite3").exists()
+    finally:
+        registry.close()
+
+
+def quarantine_for_delete(registry, root):
+    anchor = rename_anchor(root, "photo.jpg")
+    name = quarantine_name(anchor)
+    preview = _preview(registry, "Photos", anchor, name)
+    with clone_queue.job_lock(registry):
+        _rename_local_clone(registry, "Photos", anchor, preview, lambda: None)
+    return name
+
+
+@pytest.mark.parametrize("size", [(80, 24), (120, 40)])
+def test_browser_permanent_delete_requires_confirmation_and_is_local(browser_move_environment, size):
+    registry_path, roots = browser_move_environment
+    registry = CloneRegistry(registry_path)
+    try:
+        name = quarantine_for_delete(registry, roots[0])
+    finally:
+        registry.close()
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=size) as pilot:
+            await pilot.click("#browse")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            pane = list(app.screen.query(DirectoryPane))[0]
+            pane.query_one(".directory-entries").highlighted = next(
+                i for i, entry in enumerate(pane.entries) if entry[0] == name
+            )
+            await pilot.pause()
+            await pilot.click(pane.query_one(".delete-entry"))
+            assert isinstance(app.screen, CloneDeleteScreen)
+            assert "IRREVERSIBLE" in str(app.screen.query_one("#delete-warning", Static).content)
+            assert str(roots[0] / name) in str(app.screen.query_one("#delete-details", Static).content)
+            assert app.screen.query_one("#delete-confirm").disabled
+            app.screen.query_one("#delete-confirmation", Input).value = "delete"
+            await pilot.pause()
+            assert app.screen.query_one("#delete-confirm").disabled
+            await pilot.press("escape")
+            assert (roots[0] / name).read_bytes() == b"photo data"
+            await pilot.click(pane.query_one(".delete-entry"))
+            app.screen.query_one("#delete-confirmation", Input).value = "DELETE"
+            await pilot.pause()
+            await pilot.click("#delete-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert not (roots[0] / name).exists()
+            assert not any(original_name(path.name) == "photo.jpg" for path in roots[0].iterdir())
+            assert (roots[1] / "photo.jpg").read_bytes() == b"photo data"
+
+    asyncio.run(exercise())
+    registry = CloneRegistry(registry_path)
+    try:
+        assert clone_queue.jobs(registry) == []
+        assert clone_rename.renames(registry) == []
+    finally:
+        registry.close()
+
+
+@pytest.mark.parametrize("change", ["source", "pending", "pending-original", "destination"])
+def test_permanent_delete_rejects_changes_before_staging(browser_move_environment, change):
+    registry_path, roots = browser_move_environment
+    registry = CloneRegistry(registry_path)
+    try:
+        name = quarantine_for_delete(registry, roots[0])
+        anchor = rename_anchor(roots[0], name)
+        stage = ".dsync-quarantine-" + "0" * 32 + "--photo.jpg"
+        preview = _preview(registry, "Photos", anchor, stage)
+        if change == "source":
+            (roots[0] / name).write_bytes(b"changed")
+        elif change == "pending":
+            clone_queue.add_file(registry, "Photos", 1, name)
+        elif change == "pending-original":
+            clone_queue.add_file(registry, "Photos", 2, "photo.jpg")
+        else:
+            (roots[0] / stage).write_bytes(b"keep")
+        with clone_queue.job_lock(registry), pytest.raises(CloneError, match="No deletion was attempted"):
+            _delete_local(registry, "Photos", anchor, preview, lambda: None)
+        assert (roots[0] / name).exists()
+        if change == "destination":
+            assert (roots[0] / stage).read_bytes() == b"keep"
+    finally:
+        registry.close()
+
+
+@pytest.mark.parametrize("change", ["contents", "symlink"])
+def test_permanent_delete_rejects_changed_staging_file(browser_move_environment, monkeypatch, change):
+    registry_path, roots = browser_move_environment
+    registry = CloneRegistry(registry_path)
+    try:
+        name = quarantine_for_delete(registry, roots[0])
+        anchor = rename_anchor(roots[0], name)
+        stage = ".dsync-quarantine-" + "0" * 32 + "--photo.jpg"
+        preview = _preview(registry, "Photos", anchor, stage)
+
+        def change_after_staging(*args):
+            path = _rename_local_clone(*args)
+            if change == "contents":
+                path.write_bytes(b"changed")
+            else:
+                path.unlink()
+                path.symlink_to(roots[1] / "photo.jpg")
+            return path
+
+        monkeypatch.setattr("dsync.tui_clone_delete._rename_local_clone", change_after_staging)
+        with clone_queue.job_lock(registry), pytest.raises(CloneError, match="No deletion was attempted"):
+            _delete_local(registry, "Photos", anchor, preview, lambda: None)
+        if change == "contents":
+            assert (roots[0] / stage).read_bytes() == b"changed"
+        else:
+            assert (roots[0] / stage).is_symlink()
+            assert (roots[1] / "photo.jpg").read_bytes() == b"photo data"
+    finally:
+        registry.close()
+
+
+def test_permanent_delete_staging_failure_leaves_restorable_copy(browser_move_environment, monkeypatch):
+    registry_path, roots = browser_move_environment
+    registry = CloneRegistry(registry_path)
+    try:
+        name = quarantine_for_delete(registry, roots[0])
+        anchor = rename_anchor(roots[0], name)
+        stage = ".dsync-quarantine-" + "0" * 32 + "--photo.jpg"
+        preview = _preview(registry, "Photos", anchor, stage)
+
+        def interrupt_after_staging(*args):
+            _rename_local_clone(*args)
+            raise CloneError("simulated interruption")
+
+        monkeypatch.setattr("dsync.tui_clone_delete._rename_local_clone", interrupt_after_staging)
+        with clone_queue.job_lock(registry), pytest.raises(CloneError, match="No deletion was attempted"):
+            _delete_local(registry, "Photos", anchor, preview, lambda: None)
+        assert not (roots[0] / name).exists()
+        assert (roots[0] / stage).read_bytes() == b"photo data"
+        anchor = rename_anchor(roots[0], stage)
+        restore = _preview(registry, "Photos", anchor, "photo.jpg")
+        with clone_queue.job_lock(registry):
+            _rename_local_clone(registry, "Photos", anchor, restore, lambda: None)
+        assert (roots[0] / "photo.jpg").read_bytes() == b"photo data"
+    finally:
+        registry.close()
+
+
+def test_browser_refreshes_after_interrupted_permanent_delete(browser_move_environment, monkeypatch):
+    registry_path, roots = browser_move_environment
+    registry = CloneRegistry(registry_path)
+    try:
+        name = quarantine_for_delete(registry, roots[0])
+    finally:
+        registry.close()
+
+    def interrupt_after_staging(*args):
+        _rename_local_clone(*args)
+        raise CloneError("simulated interruption")
+
+    monkeypatch.setattr("dsync.tui_clone_delete._rename_local_clone", interrupt_after_staging)
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.click("#browse")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            pane = list(app.screen.query(DirectoryPane))[0]
+            pane.query_one(".directory-entries").highlighted = next(
+                i for i, entry in enumerate(pane.entries) if entry[0] == name
+            )
+            await pilot.pause()
+            await pilot.click(pane.query_one(".delete-entry"))
+            stage = app.screen.staging_name
+            app.screen.query_one("#delete-confirmation", Input).value = "DELETE"
+            await pilot.pause()
+            await pilot.click("#delete-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert "No deletion was attempted" in str(app.screen.query_one("#delete-status", Static).content)
+            await pilot.click("#delete-cancel")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert any(entry[0] == stage for entry in pane.entries)
+            assert all(entry[0] != name for entry in pane.entries)
+            assert (roots[0] / stage).read_bytes() == b"photo data"
+
+    asyncio.run(exercise())
+
+
+def test_permanent_delete_rejects_files_not_in_quarantine(browser_move_environment):
+    registry_path, roots = browser_move_environment
+    with pytest.raises(CloneError, match="Only a quarantined"):
+        CloneDeleteScreen(registry_path, "Photos", rename_anchor(roots[0], "photo.jpg"))
+
+
+def test_permanent_delete_reports_uncertainty_after_unlink(browser_move_environment, monkeypatch):
+    registry_path, roots = browser_move_environment
+    registry = CloneRegistry(registry_path)
+    try:
+        name = quarantine_for_delete(registry, roots[0])
+        anchor = rename_anchor(roots[0], name)
+        stage = ".dsync-quarantine-" + "0" * 32 + "--photo.jpg"
+        preview = _preview(registry, "Photos", anchor, stage)
+        fsync = os.fsync
+        calls = 0
+
+        def fail_second_sync(fd):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise OSError("simulated failure")
+            fsync(fd)
+
+        monkeypatch.setattr("dsync.tui_clone_delete.os.fsync", fail_second_sync)
+        with clone_queue.job_lock(registry), pytest.raises(CloneError, match="Deletion may have completed"):
+            _delete_local(registry, "Photos", anchor, preview, lambda: None)
+        assert not (roots[0] / name).exists()
+        assert not (roots[0] / stage).exists()
+        assert (roots[1] / "photo.jpg").read_bytes() == b"photo data"
     finally:
         registry.close()
 

@@ -21,6 +21,7 @@ from .clone_compare import Comparison, _member_path, compare_set
 from .clones import CloneError, CloneRegistry
 from .inventory import InventoryError, marker
 from .tui_clone_copy import CloneCopyScreen
+from .tui_clone_delete import CloneDeleteScreen
 from .tui_clone_move import CloneMoveScreen
 from .tui_clone_quarantine import CloneQuarantineScreen, original_name
 from .tui_clone_rename import CloneRenameScreen
@@ -71,6 +72,7 @@ class DirectoryPane(Vertical):
             yield Button("Clone rename", classes="clone-rename-entry", compact=True, disabled=True)
         with Horizontal(classes="pane-controls"):
             yield Button("Copy to other pane", classes="copy-to-other", compact=True, disabled=True)
+            yield Button("Delete...", classes="delete-entry", compact=True, disabled=True)
         with Horizontal(classes="pane-controls"):
             yield Button("Move to other pane", classes="move-to-other", compact=True, disabled=True)
             yield Button("Quarantine", classes="quarantine-entry", compact=True, disabled=True)
@@ -123,6 +125,7 @@ class DirectoryPane(Vertical):
         self.query_one(".copy-to-other", Button).disabled = True
         self.query_one(".move-to-other", Button).disabled = True
         self.query_one(".quarantine-entry", Button).disabled = True
+        self.query_one(".delete-entry", Button).disabled = True
         start = self.page * self.PAGE_SIZE
         visible = self.entries[start:start + self.PAGE_SIZE]
         options.add_options([
@@ -198,6 +201,9 @@ class DirectoryPane(Vertical):
         quarantine = self.query_one(".quarantine-entry", Button)
         quarantine.label = "Restore" if original_name(name) is not None else "Quarantine"
         quarantine.disabled = link or directory or self.set_name is None
+        self.query_one(".delete-entry", Button).disabled = (
+            link or directory or self.set_name is None or original_name(name) is None
+        )
 
     @on(Button.Pressed, ".rename-entry")
     def rename_entry(self) -> None:
@@ -250,6 +256,25 @@ class DirectoryPane(Vertical):
                 self.load_directory(anchor.directory.root)
 
         self.app.push_screen(screen, renamed)
+
+    @on(Button.Pressed, ".delete-entry")
+    def delete_entry(self) -> None:
+        if self.current is None or self.selected_entry is None or self.set_name is None:
+            return
+        try:
+            anchor = rename_anchor(self.current, self.selected_entry)
+            screen = CloneDeleteScreen(self.registry_path, self.set_name, anchor)
+        except CloneError as exc:
+            self.query_one(".directory-status", Static).update(Text(str(exc)))
+            return
+
+        def deleted(confirmed: bool | None) -> None:
+            if confirmed:
+                self.notify("Deleted the selected copy; other members were not changed.")
+            if screen.started:
+                self.load_directory(anchor.directory.root)
+
+        self.app.push_screen(screen, deleted)
 
     @on(Button.Pressed, ".copy-to-other")
     def copy_to_other(self) -> None:

@@ -182,6 +182,14 @@ Pending conflicting jobs block both actions. A filename that is too long to pres
 If the operation is interrupted, check both displayed names before retrying; the quarantine name
 itself retains the original name. This is not deletion or deletion propagation.
 
+To permanently delete a quarantined regular file, select it and choose **Delete...**. Review the
+exact path and type `DELETE` to confirm. This removes only the selected copy, with no recycle bin
+or undo; it does not queue or propagate deletion to other members. The file is first renamed to
+another quarantine name and verified; if interrupted, check both displayed quarantine names before
+retrying. A failure during or after unlink can leave the outcome uncertain. Pending conflicting jobs
+block deletion. This requires Linux or WSL with atomic no-replace rename and directory-fsync support.
+Avoid changing files or remounting drives while deletion is running.
+
 To copy a regular file into a clone, select it in one pane, open the destination directory in the
 other pane, and choose **Copy to other pane**. The destination must be inside a member of the
 selected clone set. Review and confirm the copy; the source remains in place and propagation is
@@ -191,7 +199,7 @@ review. Different destination files are not overwritten.
 To move a regular file, select it in one pane, open a directory in the same clone member in the other,
 and choose **Move to other pane**. Review and confirm the move; the selected file is moved, not copied,
 and the other members are queued for separate confirmation under **Renames**. Interrupted moves can
-be reviewed and resumed there. The browser does not yet delete files or copy files outside clone sets.
+be reviewed and resumed there. The browser does not yet propagate deletions or copy files outside clone sets.
 Press Escape in the browser or comparison results to return to the dashboard.
 
 Definitions and local path mappings are stored in `~/.local/share/dsync/clones.sqlite3`. Keep this
