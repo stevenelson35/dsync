@@ -17,6 +17,7 @@ from dsync.inventory import initialize
 from dsync.tui import BrowserScreen, DirectoryPane, DsyncApp
 from dsync.tui_bulk_local_delete import BulkLocalDeleteScreen, _validate_batch as _validate_delete_batch
 from dsync.tui_bulk_clone_rename import BulkCloneRenameScreen
+from dsync.tui_bulk_clone_move import BulkCloneMoveScreen
 from dsync.tui_bulk_local_rename import BulkLocalRenameScreen, _validate_batch as _validate_rename_batch
 from dsync.tui_bulk_local_transfer import BulkLocalCopyScreen, BulkLocalMoveScreen, _validate_batch
 from dsync.tui_clone_rename import CloneRenameScreen
@@ -2670,6 +2671,109 @@ def test_bulk_clone_rename_reports_interrupted_journal(browser_move_environment,
             await app.workers.wait_for_complete()
             await pilot.pause()
             assert set(pane.marked) == {"second.jpg"}
+
+    asyncio.run(exercise())
+    registry = CloneRegistry(registry_path)
+    try:
+        assert sorted(row["status"] for row in clone_rename.renames(registry)) == ["local_pending", "queued"]
+    finally:
+        registry.close()
+
+
+@pytest.mark.parametrize("size", [(80, 24), (120, 40)])
+def test_bulk_clone_move_queues_each_file_for_separate_target_confirmation(browser_move_environment, size):
+    registry_path, roots = browser_move_environment
+    for root in roots:
+        (root / "second.jpg").write_bytes(b"second")
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=size) as pilot:
+            await pilot.click("#browse")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            left, right = list(app.screen.query(DirectoryPane))
+            right.query_one(".directory-path", Input).value = str(roots[0] / "destination")
+            await pilot.click(right.query_one(".open"))
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            for name in ("photo.jpg", "second.jpg"):
+                left.query_one(".directory-entries").highlighted = next(
+                    i for i, entry in enumerate(left.entries) if entry[0] == name
+                )
+                await pilot.pause()
+                await pilot.click(left.query_one(".mark-entry"))
+                await pilot.pause(0.25)
+            await pilot.click(left.query_one(".move-marked-clones"))
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert isinstance(app.screen, BulkCloneMoveScreen)
+            details = str(app.screen.query_one("#bulk-local-move-details", Static).content)
+            assert "photo.jpg" in details and "second.jpg" in details and str(roots[1]) in details
+            assert (roots[0] / "photo.jpg").exists()
+            await pilot.click("#bulk-local-move-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert (roots[0] / "destination" / "photo.jpg").exists()
+            assert (roots[0] / "destination" / "second.jpg").exists()
+            assert (roots[1] / "photo.jpg").exists() and (roots[1] / "second.jpg").exists()
+
+    asyncio.run(exercise())
+    registry = CloneRegistry(registry_path)
+    try:
+        jobs = clone_rename.renames(registry)
+        assert len(jobs) == 2 and all(job["pending"] == 1 for job in jobs)
+        for job in jobs:
+            assert clone_rename.apply_file_rename(registry, job["id"]) == 0
+        assert (roots[1] / "destination" / "photo.jpg").exists()
+        assert (roots[1] / "destination" / "second.jpg").exists()
+    finally:
+        registry.close()
+
+
+def test_bulk_clone_move_reports_interrupted_journal(browser_move_environment, monkeypatch):
+    registry_path, roots = browser_move_environment
+    for root in roots:
+        (root / "second.jpg").write_bytes(b"second")
+    finish = clone_rename.finish_file_rename
+
+    def interrupt(registry, rename_id, *args, **kwargs):
+        if clone_rename.describe_rename(registry, rename_id)["old_path"] == "second.jpg":
+            raise CloneError("test interruption")
+        return finish(registry, rename_id, *args, **kwargs)
+
+    monkeypatch.setattr(clone_rename, "finish_file_rename", interrupt)
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.click("#browse")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            left, right = list(app.screen.query(DirectoryPane))
+            right.query_one(".directory-path", Input).value = str(roots[0] / "destination")
+            await pilot.click(right.query_one(".open"))
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            for name in ("photo.jpg", "second.jpg"):
+                left.query_one(".directory-entries").highlighted = next(
+                    i for i, entry in enumerate(left.entries) if entry[0] == name
+                )
+                await pilot.pause()
+                await pilot.click(left.query_one(".mark-entry"))
+                await pilot.pause(0.25)
+            await pilot.click(left.query_one(".move-marked-clones"))
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await pilot.click("#bulk-local-move-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            status = str(app.screen.query_one("#bulk-local-move-status", Static).content)
+            assert "Moved 1/2" in status and "journaled" in status
+            assert app.screen.current_job in status
+            assert (roots[0] / "destination" / "photo.jpg").exists()
+            assert (roots[0] / "second.jpg").exists()
+            assert (roots[1] / "photo.jpg").exists() and (roots[1] / "second.jpg").exists()
 
     asyncio.run(exercise())
     registry = CloneRegistry(registry_path)

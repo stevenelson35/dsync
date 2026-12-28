@@ -40,6 +40,7 @@ def _validate_batch(registry_path: Path, sources: tuple[RenameAnchor, ...], dest
 
 class BulkLocalTransferScreen(ModalScreen[bool]):
     operation = "move"
+    clone_mode = False
     BINDINGS = [("escape", "cancel", "Cancel")]
     DEFAULT_CSS = """
     BulkLocalMoveScreen, BulkLocalCopyScreen { align: center middle; }
@@ -72,16 +73,22 @@ class BulkLocalTransferScreen(ModalScreen[bool]):
     def compose(self) -> ComposeResult:
         copying = self.operation == "copy"
         with Vertical(id=f"{self.prefix}-dialog", classes="bulk-local-dialog"):
-            yield Static(Text(f"Review {len(self.sources):,} marked local {self.operation}(s)"))
+            yield Static(Text(f"Review {len(self.sources):,} marked "
+                              f"{'clone' if self.clone_mode else 'local'} {self.operation}(s)"))
             with VerticalScroll(id=f"{self.prefix}-details-scroll", classes="bulk-local-details-scroll"):
                 yield Static((
+                    "Only the displayed regular files will be moved within one clone member on the same filesystem. "
+                    "Each source move is journaled; other members require separate confirmation under Renames. "
+                    if self.clone_mode else
                     "Only the displayed regular files will be copied, outside clone sets. Sources remain in place. "
                     "A failed copy may leave a partial or completed destination. "
                     if copying else
                     "Only the displayed entries will be moved, outside clone sets and on the same filesystem. "
                 ) + (
                     "Existing destinations are never overwritten. The batch stops at the first error; "
-                    "earlier completed operations remain. The batch is not resumable and creates no clone job."
+                    + ("earlier completed operations remain; interrupted source jobs can be resumed under Renames."
+                       if self.clone_mode else
+                       "earlier completed operations remain. The batch is not resumable and creates no clone job.")
                 ))
                 details = Text()
                 for source in self.sources:

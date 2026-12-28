@@ -199,7 +199,7 @@ renamed until separately reviewed and confirmed under **Renames**. The batch sto
 error without undoing earlier renames; if the current source rename was journaled but interrupted,
 review and resume it under **Renames**. Directories are not supported by this batch action.
 
-For paths outside clone sets, **Local move to other pane** previews and moves one file or directory
+For paths outside clone sets, **Local move >** previews and moves one file or directory
 to the directory open in the other pane. It never overwrites a destination and does not create clone
 jobs. Same-filesystem moves use an atomic rename. Across filesystems, one regular file at a time
 is copied and verified before its source is removed; cross-filesystem directory moves are not
@@ -229,6 +229,11 @@ the first error without undoing earlier moves. Successfully moved entries are un
 failure, inspect both paths for the failed entry before retrying. **Clear marks** removes the
 remaining selection. The same local-move restrictions apply, and no clone job is created.
 The batch is not journaled or resumable; after interruption, inspect both locations before retrying.
+For several regular files within one clone member, **Move clone marks** previews the selected
+files and the other pane's destination, then journals each source move. Other members require
+separate confirmation under **Renames**. The batch stops at the first error; an interrupted
+journaled source move can be reviewed and resumed under **Renames**. The source and destination
+must be on the same filesystem.
 
 For a regular file outside clone sets, **Local copy to other pane** previews and copies it to the
 other pane, including across filesystems. It retains the source, verifies the copied bytes, never
