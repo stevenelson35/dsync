@@ -91,8 +91,11 @@ def _check_other_sets(registry: CloneRegistry, set_id: str, members: list[sqlite
 
 
 def _check_pending(registry: CloneRegistry, set_id: str, members: list[sqlite3.Row],
-                   old: PurePosixPath, new: PurePosixPath, *, exclude: str | None = None) -> None:
+                   old: PurePosixPath, new: PurePosixPath, *, exclude: str | None = None,
+                   exclude_deletion: str | None = None) -> None:
     affected = (old, new)
+    for path in affected:
+        clone_conflicts.check_pending_deletions(registry, set_id, path.as_posix(), exclude=exclude_deletion)
     copy_jobs = registry.conn.execute(
         """SELECT j.path FROM clone_jobs j WHERE j.set_id=? AND NOT EXISTS
            (SELECT 1 FROM clone_job_cancellations c WHERE c.job_id=j.id) AND EXISTS

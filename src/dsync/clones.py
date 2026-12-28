@@ -112,6 +112,17 @@ class CloneRegistry:
                 raise CloneError("Clone members must not overlap.")
         self.map_drive(root)
         with self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            if self.conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='clone_deletions'"
+            ).fetchone() and self.conn.execute(
+                """SELECT 1 FROM clone_deletions d WHERE d.set_id=? AND EXISTS
+                   (SELECT 1 FROM clone_deletion_targets t WHERE t.deletion_id=d.id AND t.status!='completed')
+                   AND NOT EXISTS
+                   (SELECT 1 FROM clone_deletion_cancellations c WHERE c.deletion_id=d.id) LIMIT 1""",
+                (row["id"],),
+            ).fetchone():
+                raise CloneError("A pending deletion prevents adding a member; resolve or cancel it first.")
             self.conn.execute(
                 "INSERT INTO members VALUES (?, ?, ?, ?)",
                 (row["id"], info["id"], info["name"], relative.as_posix()),
@@ -163,6 +174,12 @@ class CloneRegistry:
             (set_id, drive_id, relative_path, drive_id, relative_path),
         ).fetchone():
             references.append("rename/move")
+        if "clone_deletions" in tables and self.conn.execute(
+            """SELECT 1 FROM clone_deletions d JOIN clone_deletion_targets t ON t.deletion_id=d.id
+               WHERE d.set_id=? AND t.drive_id=? AND t.member_path=? LIMIT 1""",
+            (set_id, drive_id, relative_path),
+        ).fetchone():
+            references.append("deletion")
         if references:
             raise CloneError(
                 f"Existing {', '.join(references)} job history or unfinished work prevents removal. "

@@ -37,8 +37,52 @@ def source_matches(members: list[sqlite3.Row], paths: tuple[PurePosixPath, ...],
     return False
 
 
+def check_pending_deletions(registry: CloneRegistry, set_id: str, relative: str, source: Path | None = None,
+                            *, exclude: str | None = None) -> None:
+    """Block work that intersects any member of an unfinished deletion."""
+    if registry.conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='clone_deletions'"
+    ).fetchone() is None:
+        return
+    deletions = registry.conn.execute(
+        """SELECT d.* FROM clone_deletions d WHERE EXISTS
+           (SELECT 1 FROM clone_deletion_targets t WHERE t.deletion_id=d.id AND t.status!='completed')
+           AND NOT EXISTS
+           (SELECT 1 FROM clone_deletion_cancellations c WHERE c.deletion_id=d.id)"""
+    ).fetchall()
+    if not deletions:
+        return
+    candidates = registry.conn.execute(
+        """SELECT m.drive_id, m.relative_path, p.root FROM members m
+           LEFT JOIN mounts p ON p.drive_id=m.drive_id WHERE m.set_id=?""", (set_id,)
+    ).fetchall()
+    for deletion in deletions:
+        if deletion["id"] == exclude:
+            continue
+        members = registry.conn.execute(
+            """SELECT t.drive_id, t.member_path AS relative_path, p.root FROM clone_deletion_targets t
+               LEFT JOIN mounts p ON p.drive_id=t.drive_id WHERE t.deletion_id=?""", (deletion["id"],)
+        ).fetchall()
+        paths = tuple(PurePosixPath(deletion[key]) for key in ("path", "original_path", "staging_path"))
+        for candidate in candidates:
+            candidate_path = PurePosixPath(candidate["relative_path"]) / relative
+            for member in members:
+                for path in paths:
+                    affected = PurePosixPath(member["relative_path"]) / path
+                    if candidate["drive_id"] == member["drive_id"] and _intersects(candidate_path, affected):
+                        raise CloneError("A pending deletion references this path; resolve it before continuing.")
+                    if candidate["root"] and member["root"]:
+                        left = (Path(candidate["root"]) / candidate_path).resolve()
+                        right = (Path(member["root"]) / affected).resolve()
+                        if _intersects(left, right):
+                            raise CloneError("A pending deletion references this path; resolve it before continuing.")
+        if source is not None and source_matches(members, paths, source):
+            raise CloneError("A pending deletion references the copy source; resolve it before continuing.")
+
+
 def check_pending_renames(registry: CloneRegistry, set_id: str, relative: str, source: Path | None = None) -> None:
     """Reject jobs that would affect a pending rename; recheck inside the write transaction."""
+    check_pending_deletions(registry, set_id, relative, source)
     if registry.conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='clone_file_renames'"
     ).fetchone() is None:

@@ -265,6 +265,32 @@ retrying. A failure during or after unlink can leave the outcome uncertain. Pend
 block deletion. This requires Linux or WSL with atomic no-replace rename and directory-fsync support.
 Avoid changing files or remounting drives while deletion is running.
 
+For a journaled deletion across clone members, first use **Quarantine clones** and apply that
+rename to the desired members. Then use the CLI to preview and queue the exact quarantined name:
+
+```sh
+uv run dsync clones delete-queue SET MEMBER_NUMBER RELATIVE_QUARANTINE_PATH
+uv run dsync clones delete-queue SET MEMBER_NUMBER RELATIVE_QUARANTINE_PATH --queue
+uv run dsync clones delete-list
+uv run dsync clones delete-apply DELETION_ID
+```
+
+Queueing changes no files. Applying is irreversible and requires typing `DELETE`; it includes
+the selected member and deletes only exact-name, content-matching quarantined regular files.
+Different contents, recreated original names, and conflicting jobs stop the operation.
+Unavailable or missing copies remain pending. A target is journaled as staged before unlink;
+after interruption, review the target states and all displayed names before retrying. If a staged
+file is missing, its outcome is uncertain: inspect it and use `delete-reconcile DELETION_ID
+TARGET_ID` only after deciding to record that target as resolved. This does not prove or perform
+deletion. `delete-cancel DELETION_ID` cancels remaining targets without restoring earlier deletions;
+all remaining members must be online and have no staging file. While a job is pending, related
+operations and adding members to the set are blocked.
+
+Deletion jobs currently live only in this computer's local registry; they are not included in
+clone-set or rename exports. Do not copy the live registry between machines. Use Linux or WSL
+with atomic no-replace rename and directory-fsync support, and avoid changing files or remounting
+drives while the job runs.
+
 To copy a regular file into a clone, select it in one pane, open the destination directory in the
 other pane, and choose **Copy to other pane**. The destination must be inside a member of the
 selected clone set. Review and confirm the copy; the source remains in place and propagation is

@@ -1,7 +1,6 @@
 """Reversibly quarantine a clone file by renaming it locally."""
 
 import os
-import re
 import sqlite3
 import time
 import uuid
@@ -18,24 +17,11 @@ from textual.worker import get_current_worker
 
 from . import clone_queue, clone_rename
 from .clone_compare import _fingerprint, _member_path
+from .clone_quarantine import original_name
 from .clones import CloneError, CloneRegistry
 from .safe_fs import rename_noreplace
 from .tui_clone_rename import CloneRenamePreview, _preview
-from .tui_files import RenameAnchor, _check_registry_path, directory_parts
-
-
-_NAME = re.compile(r"\.dsync-quarantine-[0-9a-f]{32}--(.+)", re.DOTALL)
-
-
-def original_name(name: str) -> str | None:
-    match = _NAME.fullmatch(name)
-    if match is None:
-        return None
-    try:
-        parts = directory_parts(match.group(1))
-    except CloneError:
-        return None
-    return parts[0] if len(parts) == 1 else None
+from .tui_files import RenameAnchor, _check_registry_path
 
 
 def quarantine_name(anchor: RenameAnchor) -> str:

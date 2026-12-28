@@ -11,6 +11,7 @@ import typer
 
 from . import inventory
 from . import clone_copy
+from . import clone_delete
 from . import clone_discovery
 from . import clone_queue
 from . import clone_rename
@@ -640,6 +641,144 @@ def clones_rename_apply(rename_id: str) -> None:
                             fg="yellow", err=True)
                 raise typer.Exit(2)
             typer.echo("All queued targets verified.")
+    except (CloneError, sqlite3.Error, OSError) as exc:
+        typer.secho(str(exc), fg="red", err=True)
+        raise typer.Exit(1) from exc
+    finally:
+        registry.close()
+
+
+def _show_deletion(registry: CloneRegistry, deletion_id: str) -> sqlite3.Row:
+    deletion = clone_delete.describe_deletion(registry, deletion_id)
+    typer.echo(f"Deletion {deletion['id']}  {deletion['name']}: {deletion['path']}")
+    typer.echo(f"  Original: {deletion['original_path']}; staged: {deletion['staging_path']}")
+    typer.echo(f"  {deletion['size']:,} bytes; SHA-256 {deletion['digest']}"
+               f"{' (cancelled)' if deletion['cancelled'] else ''}")
+    for target in clone_delete.targets(registry, deletion["id"]):
+        typer.echo(f"  Target {target['id']}: {target['drive_name'] or '(missing member)'} "
+                   f"[{target['drive_id'][:8]}]: {target['root'] or '(not mapped)'} / "
+                   f"{target['member_path']} - {target['status']}")
+    return deletion
+
+
+@clones_app.command("delete-queue")
+def clones_delete_queue(
+    name: str,
+    member: int,
+    path: str,
+    queue: Annotated[bool, typer.Option(help="Record the deletion for later review; do not delete files.")] = False,
+) -> None:
+    """Preview or queue permanent deletion of matching quarantined clone files."""
+    registry = _registry()
+    try:
+        with clone_queue.job_lock(registry):
+            selected, root, info = clone_delete.inspect_deletion(registry, name, member, path)
+            members = registry.members(name)
+            snapshot = tuple((m["drive_id"], m["relative_path"], m["root"]) for m in members)
+            typer.echo(f"Clone set: {name}")
+            typer.echo(f"Selected: {selected['drive_name']} [{selected['drive_id'][:8]}]: {root} / {path}")
+            typer.echo(f"Size: {info.st_size:,} bytes. All members will be queued:")
+            for target in members:
+                typer.echo(f"  {target['drive_name']} [{target['drive_id'][:8]}]: "
+                           f"{target['root'] or '(not mapped)'} / {target['relative_path']}")
+            typer.echo("Queueing does not modify files. Applying permanently deletes matching quarantined "
+                       "copies and requires separate confirmation.")
+            if not queue:
+                typer.echo("Preview only. Add --queue to record the job.")
+                return
+            deletion_id = clone_delete.queue_deletion(
+                registry, name, member, path, progress=_rename_heartbeat(),
+                expected_member=(selected["drive_id"], selected["relative_path"]), expected_stat=info,
+                expected_members=snapshot,
+            )
+            typer.echo(f"Queued deletion {deletion_id}; review it with `dsync clones delete-list`.")
+    except (CloneError, sqlite3.Error, OSError) as exc:
+        typer.secho(str(exc), fg="red", err=True)
+        raise typer.Exit(1) from exc
+    finally:
+        registry.close()
+
+
+@clones_app.command("delete-list")
+def clones_delete_list() -> None:
+    """List clone deletion jobs and target states."""
+    registry = _registry()
+    try:
+        for deletion in clone_delete.deletions(registry):
+            _show_deletion(registry, deletion["id"])
+    except (CloneError, sqlite3.Error, OSError) as exc:
+        typer.secho(str(exc), fg="red", err=True)
+        raise typer.Exit(1) from exc
+    finally:
+        registry.close()
+
+
+@clones_app.command("delete-apply")
+def clones_delete_apply(deletion_id: str) -> None:
+    """Confirm and permanently delete available matching quarantined copies."""
+    registry = _registry()
+    try:
+        with clone_queue.job_lock(registry):
+            deletion = _show_deletion(registry, deletion_id)
+            if deletion["cancelled"]:
+                raise CloneError("This deletion was cancelled.")
+            if not any(row["status"] != "completed" for row in clone_delete.targets(registry, deletion["id"])):
+                typer.echo("No pending targets.")
+                return
+            typer.echo("IRREVERSIBLE: matching quarantined files on ALL available targets, including the "
+                       "selected member, will be permanently deleted without a recycle bin.")
+            if typer.prompt("Type DELETE to continue", default="", show_default=False) != "DELETE":
+                typer.echo("No files deleted.")
+                return
+            remaining = clone_delete.apply_deletion(registry, deletion["id"], progress=typer.echo)
+            if remaining:
+                typer.secho(f"{remaining} target(s) remain pending; inspect, reconnect or remap and retry.",
+                            fg="yellow", err=True)
+                raise typer.Exit(2)
+            typer.echo("All targets resolved.")
+    except (CloneError, sqlite3.Error, OSError) as exc:
+        typer.secho(str(exc), fg="red", err=True)
+        raise typer.Exit(1) from exc
+    finally:
+        registry.close()
+
+
+@clones_app.command("delete-cancel")
+def clones_delete_cancel(deletion_id: str) -> None:
+    """Cancel remaining targets without restoring or deleting files."""
+    registry = _registry()
+    try:
+        with clone_queue.job_lock(registry):
+            deletion = _show_deletion(registry, deletion_id)
+            typer.echo("Previously deleted files will not be restored. All remaining targets must be "
+                       "online and free of staged files.")
+            if not typer.confirm("Cancel remaining targets?", default=False):
+                typer.echo("Deletion job unchanged.")
+                return
+            clone_delete.cancel_deletion(registry, deletion["id"])
+            typer.echo("Remaining targets cancelled; no files were changed.")
+    except (CloneError, sqlite3.Error, OSError) as exc:
+        typer.secho(str(exc), fg="red", err=True)
+        raise typer.Exit(1) from exc
+    finally:
+        registry.close()
+
+
+@clones_app.command("delete-reconcile")
+def clones_delete_reconcile(deletion_id: str, target_id: str) -> None:
+    """Record an inspected missing staged file as resolved, without deleting anything."""
+    registry = _registry()
+    try:
+        with clone_queue.job_lock(registry):
+            deletion = _show_deletion(registry, deletion_id)
+            typer.echo("A missing staged file may have been deleted or moved elsewhere. Inspect the "
+                       "target and all three names above; this records your resolution, not proof of deletion.")
+            if typer.prompt("Type RECONCILE to record this target as resolved", default="",
+                            show_default=False) != "RECONCILE":
+                typer.echo("Deletion job unchanged.")
+                return
+            clone_delete.reconcile_missing(registry, deletion["id"], target_id)
+            typer.echo("Target recorded as resolved; no files were changed.")
     except (CloneError, sqlite3.Error, OSError) as exc:
         typer.secho(str(exc), fg="red", err=True)
         raise typer.Exit(1) from exc
