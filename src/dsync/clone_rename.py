@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 from typing import Callable, Generator
 
-from . import clone_copy, clone_queue
+from . import clone_conflicts, clone_copy, clone_queue
 from .clone_compare import _fingerprint, _member_path
 from .clones import CloneError, CloneRegistry
 from .safe_fs import rename_noreplace
@@ -97,16 +97,15 @@ def _check_pending(registry: CloneRegistry, set_id: str, members: list[sqlite3.R
     for row in pending_copies:
         if row["set_id"] == set_id and any(_intersects(_relative(row["path"]), path) for path in affected):
             raise CloneError("A pending copy references this path; resolve it before renaming.")
-        for member in members:
-            if not member["root"]:
-                raise CloneError("Cannot check pending copy sources while a clone member is unmapped.")
-            root = Path(member["root"]) / member["relative_path"]
-            if any(Path(row["source_path"]) == root / path for path in affected):
-                raise CloneError("A pending copy references this path; resolve it before renaming.")
+        if any(not member["root"] for member in members):
+            raise CloneError("Cannot check pending copy sources while a clone member is unmapped.")
+        if clone_conflicts.source_matches(members, affected, Path(row["source_path"])):
+            raise CloneError("A pending copy references this path; resolve it before renaming.")
     renames = registry.conn.execute(
         """SELECT r.id, r.old_path, r.new_path FROM clone_file_renames r WHERE r.set_id=?
            AND (r.status='local_pending' OR EXISTS
-                (SELECT 1 FROM clone_file_rename_targets t WHERE t.rename_id=r.id AND t.status='pending'))""",
+                (SELECT 1 FROM clone_file_rename_targets t WHERE t.rename_id=r.id AND t.status='pending')
+                OR NOT EXISTS (SELECT 1 FROM clone_file_rename_targets t WHERE t.rename_id=r.id))""",
         (set_id,),
     )
     if any(row["id"] != exclude and _intersects(_relative(row[key]), path)
@@ -425,6 +424,13 @@ def import_renames(registry: CloneRegistry, path: Path) -> None:
                     if tuple(existing) != (*values, "queued") or {tuple(row) for row in old_targets} != set(entries):
                         raise CloneError(f"Conflicting local rename {rename_id}.")
                     continue
+                name = registry.conn.execute(
+                    "SELECT name FROM clone_sets WHERE id=?", (set_id,)
+                ).fetchone()["name"]
+                members = registry.members(name)
+                old, new = _relative(values[4]), _relative(values[5])
+                _check_other_sets(registry, set_id, members, old, new)
+                _check_pending(registry, set_id, members, old, new)
                 registry.conn.execute(
                     "INSERT INTO clone_file_renames VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued')", values
                 )

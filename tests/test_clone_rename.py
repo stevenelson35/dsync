@@ -57,6 +57,149 @@ def test_rename_refuses_pending_copy_and_propagation_jobs(rename_environment, tm
     assert clone_rename.renames(registry) == []
 
 
+def test_pending_rename_blocks_new_copy_and_propagation(rename_environment, tmp_path):
+    registry, roots = rename_environment
+    rename_id = clone_rename.start_file_rename(registry, "Photos", 1, "old.jpg", "new.jpg")
+    external = tmp_path / "external"
+    external.write_bytes(b"other")
+    with pytest.raises(CloneError, match="pending rename"):
+        clone_queue.add_file(registry, "Photos", 1, "old.jpg")
+    with pytest.raises(CloneError, match="pending rename"):
+        clone_copy.start_copy(registry, "Photos", 2, external, "new.jpg")
+    assert clone_queue.jobs(registry) == []
+    assert clone_copy.copies(registry) == []
+    clone_rename.finish_file_rename(registry, rename_id)
+    assert clone_rename.apply_file_rename(registry, rename_id) == 0
+    job = clone_queue.add_file(registry, "Photos", 1, "new.jpg")
+    assert job
+    assert all((root / "photos" / "new.jpg").exists() for root in roots)
+
+
+def test_job_creation_rechecks_for_rename_after_hashing_starts(rename_environment):
+    registry, _ = rename_environment
+    rename_ids = []
+
+    def create_rename():
+        if not rename_ids:
+            rename_ids.append(clone_rename.start_file_rename(registry, "Photos", 1, "old.jpg", "new.jpg"))
+
+    with pytest.raises(CloneError, match="pending rename"):
+        clone_queue.add_file(registry, "Photos", 1, "old.jpg", progress=create_rename)
+    assert len(rename_ids) == 1
+    assert clone_queue.jobs(registry) == []
+
+
+def test_unrelated_jobs_remain_available_during_pending_rename(rename_environment, tmp_path):
+    registry, roots = rename_environment
+    for root in roots:
+        (root / "photos" / "unrelated.jpg").write_bytes(b"other")
+    rename_id = clone_rename.start_file_rename(registry, "Photos", 1, "old.jpg", "new.jpg")
+    clone_queue.add_file(registry, "Photos", 1, "unrelated.jpg")
+    external = tmp_path / "external"
+    external.write_bytes(b"new")
+    clone_copy.start_copy(registry, "Photos", 1, external, "another.jpg")
+    clone_rename.finish_file_rename(registry, rename_id)
+    assert clone_rename.apply_file_rename(registry, rename_id) == 0
+
+
+def test_pending_rename_blocks_copy_source_on_remounted_drive(rename_environment, tmp_path):
+    registry, roots = rename_environment
+    for root in roots[:2]:
+        (root / "other").mkdir()
+    registry.create("Other")
+    registry.add_member("Other", roots[0], roots[0] / "other")
+    registry.add_member("Other", roots[1], roots[1] / "other")
+    clone_rename.start_file_rename(registry, "Photos", 1, "old.jpg", "new.jpg")
+    moved = tmp_path / "remounted"
+    roots[1].rename(moved)
+    with pytest.raises(CloneError, match="pending rename"):
+        clone_copy.start_copy(registry, "Other", 1, moved / "photos" / "old.jpg", "copy.jpg")
+    assert clone_copy.copies(registry) == []
+
+
+def test_rename_blocks_pending_copy_source_on_remounted_drive(rename_environment, tmp_path):
+    registry, roots = rename_environment
+    for root in roots[:2]:
+        (root / "other").mkdir()
+    registry.create("Other")
+    registry.add_member("Other", roots[0], roots[0] / "other")
+    registry.add_member("Other", roots[1], roots[1] / "other")
+    moved = tmp_path / "remounted"
+    roots[1].rename(moved)
+    clone_copy.start_copy(registry, "Other", 1, moved / "photos" / "old.jpg", "copy.jpg")
+    with pytest.raises(CloneError, match="pending copy"):
+        clone_rename.start_file_rename(registry, "Photos", 1, "old.jpg", "new.jpg")
+
+
+def test_pending_rename_blocks_overlapping_new_clone_set_job(rename_environment):
+    registry, roots = rename_environment
+    clone_rename.start_file_rename(registry, "Photos", 1, "old.jpg", "new.jpg")
+    registry.create("Other")
+    registry.add_member("Other", roots[0], roots[0] / "photos")
+    registry.add_member("Other", roots[1], roots[1] / "photos")
+    with pytest.raises(CloneError, match="pending rename"):
+        clone_queue.add_file(registry, "Other", 1, "old.jpg")
+    assert clone_queue.jobs(registry) == []
+
+
+def test_imported_propagation_cannot_conflict_with_pending_rename(rename_environment, tmp_path):
+    registry, roots = rename_environment
+    sets_export = tmp_path / "sets.json"
+    registry.export_file(sets_export)
+    other = CloneRegistry(tmp_path / "other.sqlite3")
+    try:
+        other.import_file(sets_export)
+        for root in roots:
+            other.map_drive(root)
+        (roots[0] / "photos" / "safe.jpg").write_bytes(b"safe")
+        clone_queue.add_file(other, "Photos", 1, "safe.jpg")
+        clone_queue.add_file(other, "Photos", 1, "old.jpg")
+        export = tmp_path / "jobs.json"
+        clone_queue.export_jobs(other, export)
+        data = json.loads(export.read_text())
+        data["jobs"].sort(key=lambda job: job["path"] == "old.jpg")
+        export.write_text(json.dumps(data))
+        clone_rename.start_file_rename(registry, "Photos", 1, "old.jpg", "new.jpg")
+        with pytest.raises(CloneError, match="pending rename"):
+            clone_queue.import_jobs(registry, export)
+        assert clone_queue.jobs(registry) == []
+    finally:
+        other.close()
+
+
+def test_missing_rename_targets_still_block_conflicting_jobs(rename_environment):
+    registry, _ = rename_environment
+    rename_id = clone_rename.start_file_rename(registry, "Photos", 1, "old.jpg", "new.jpg")
+    clone_rename.finish_file_rename(registry, rename_id)
+    with registry.conn:
+        registry.conn.execute("DELETE FROM clone_file_rename_targets WHERE rename_id=?", (rename_id,))
+    with pytest.raises(CloneError, match="pending rename"):
+        clone_queue.add_file(registry, "Photos", 1, "new.jpg")
+    with pytest.raises(CloneError, match="pending rename"):
+        clone_rename.start_file_rename(registry, "Photos", 1, "new.jpg", "another.jpg")
+
+
+def test_imported_rename_cannot_conflict_with_pending_propagation(rename_environment, tmp_path):
+    registry, roots = rename_environment
+    sets_export = tmp_path / "sets.json"
+    registry.export_file(sets_export)
+    rename_id = clone_rename.start_file_rename(registry, "Photos", 1, "old.jpg", "new.jpg")
+    clone_rename.finish_file_rename(registry, rename_id)
+    export = tmp_path / "renames.json"
+    clone_rename.export_renames(registry, export)
+    other = CloneRegistry(tmp_path / "other.sqlite3")
+    try:
+        other.import_file(sets_export)
+        for root in roots:
+            other.map_drive(root)
+        clone_queue.add_file(other, "Photos", 2, "old.jpg")
+        with pytest.raises(CloneError, match="pending propagation"):
+            clone_rename.import_renames(other, export)
+        assert clone_rename.renames(other) == []
+    finally:
+        other.close()
+
+
 def test_rename_refuses_conflicts_and_different_target_contents(rename_environment):
     registry, roots = rename_environment
     (roots[0] / "photos" / "new.jpg").write_bytes(b"keep")

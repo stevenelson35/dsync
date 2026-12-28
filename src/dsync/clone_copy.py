@@ -9,7 +9,7 @@ import uuid
 from pathlib import Path
 from typing import Callable
 
-from . import clone_queue
+from . import clone_conflicts, clone_queue
 from .clone_compare import _fingerprint, _hash_file, _member_path
 from .clones import CloneError, CloneRegistry
 
@@ -60,6 +60,7 @@ def start_copy(registry: CloneRegistry, name: str, member_number: int, source: P
     member, root, source, info = inspect_copy(registry, name, member_number, source, relative_path)
     if expected_member and (member["drive_id"], member["relative_path"]) != expected_member:
         raise CloneError("Clone membership changed since the copy preview; review the destination again.")
+    clone_conflicts.check_pending_renames(registry, set_id, relative_path, source)
     try:
         digest = _hash_file(source, info, progress)
     except OSError as exc:
@@ -68,6 +69,8 @@ def start_copy(registry: CloneRegistry, name: str, member_number: int, source: P
         raise CloneError("Destination drive changed while reading the source.")
     copy_id = uuid.uuid4().hex
     with registry.conn:
+        registry.conn.execute("BEGIN IMMEDIATE")
+        clone_conflicts.check_pending_renames(registry, set_id, relative_path, source)
         registry.conn.execute(
             "INSERT INTO clone_copies VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending')",
             (copy_id, set_id, member["drive_id"], member["relative_path"],

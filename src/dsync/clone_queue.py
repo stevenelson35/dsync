@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 from typing import Callable, Generator
 
+from . import clone_conflicts
 from .clone_compare import _fingerprint, _hash_file, _member_path
 from .clones import CloneError, CloneRegistry
 
@@ -98,6 +99,7 @@ def _insert_job(registry: CloneRegistry, job_id: str, set_id: str, source_drive:
     keys = {(item["drive_id"], item["relative_path"]) for item in members}
     if len(keys) < 2 or (source_drive, source_member) not in keys:
         raise CloneError("Clone set must contain the source and at least one other member.")
+    clone_conflicts.check_pending_renames(registry, set_id, relative)
     registry.conn.execute(
         "INSERT INTO clone_jobs VALUES (?, ?, ?, ?, ?, ?, ?)",
         (job_id, set_id, source_drive, source_member, relative, size, digest),
@@ -126,6 +128,7 @@ def add_file(registry: CloneRegistry, name: str, member_number: int, relative_pa
     root = _member_path(member)
     relative = _relative(relative_path)
     path = _file_under(root, relative)
+    clone_conflicts.check_pending_renames(registry, set_id, relative.as_posix())
     info = path.stat(follow_symlinks=False)
     try:
         digest = _hash_file(path, info, progress)
@@ -258,6 +261,7 @@ def import_jobs(registry: CloneRegistry, path: Path) -> None:
         validated.append((tuple(values), entries))
     try:
         with registry.conn:
+            registry.conn.execute("BEGIN IMMEDIATE")
             for values, entries in validated:
                 existing = registry.conn.execute("SELECT * FROM clone_jobs WHERE id=?", (values[0],)).fetchone()
                 if existing:
@@ -268,6 +272,7 @@ def import_jobs(registry: CloneRegistry, path: Path) -> None:
                     if tuple(existing) != values or {tuple(row) for row in old_targets} != set(entries):
                         raise CloneError(f"Conflicting local job {values[0]}.")
                     continue
+                clone_conflicts.check_pending_renames(registry, values[1], values[4])
                 registry.conn.execute("INSERT INTO clone_jobs VALUES (?, ?, ?, ?, ?, ?, ?)", values)
                 registry.conn.executemany(
                     "INSERT INTO clone_job_targets VALUES (?, ?, ?, ?, 'pending')", entries
