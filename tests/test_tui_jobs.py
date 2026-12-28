@@ -7,7 +7,7 @@ from dsync import clone_copy, clone_queue, clone_rename
 from dsync.clones import CloneRegistry
 from dsync.inventory import initialize
 from dsync.tui import DsyncApp
-from dsync.tui_jobs import ConfirmApplyScreen, ConfirmBulkApplyScreen, JobsScreen
+from dsync.tui_jobs import ConfirmApplyScreen, ConfirmBulkApplyScreen, ConfirmCancelJobScreen, JobsScreen
 from dsync.tui_copy_jobs import ConfirmCopyResumeScreen, CopyJobsScreen
 from dsync.tui_rename_jobs import ConfirmRenameJobScreen, RenameJobsScreen
 
@@ -61,6 +61,61 @@ async def confirm_bulk_apply(app, pilot):
     await pilot.pause()
     await app.workers.wait_for_complete()
     await pilot.pause()
+
+
+@pytest.mark.parametrize("size", [(80, 24), (120, 40)])
+def test_cancel_job_previews_and_requires_confirmation(queued_job, size):
+    registry_path, roots, job_id = queued_job
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=size) as pilot:
+            await open_jobs(app, pilot)
+            await pilot.click("#job-cancel")
+            assert isinstance(app.screen, ConfirmCancelJobScreen)
+            assert app.screen.preview.job_id == job_id
+            await pilot.press("escape")
+            assert not app.screen.preview.cancelled
+            await pilot.click("#job-cancel")
+            await pilot.click("#confirm-cancel-job")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert app.screen.preview.cancelled
+            assert app.screen.query_one("#job-apply").disabled
+            assert app.screen.query_one("#job-cancel").disabled
+            assert "cancelled" in str(app.screen.query_one("#job-details", Static).content)
+            assert (roots[0] / "file.jpg").read_bytes() == b"photo data"
+            assert not (roots[1] / "file.jpg").exists()
+
+    asyncio.run(exercise())
+
+
+def test_cancel_job_rechecks_preview(queued_job):
+    registry_path, roots, job_id = queued_job
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await open_jobs(app, pilot)
+            await pilot.click("#job-cancel")
+            registry = CloneRegistry(registry_path)
+            with registry.conn:
+                registry.conn.execute("UPDATE clone_jobs SET digest=? WHERE id=?", ("0" * 64, job_id))
+            registry.close()
+            await pilot.click("#confirm-cancel-job")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert "changed since preview" in str(app.screen.query_one("#job-status", Static).content)
+            assert (roots[0] / "file.jpg").read_bytes() == b"photo data"
+
+    asyncio.run(exercise())
+    registry = CloneRegistry(registry_path)
+    try:
+        assert not clone_queue.jobs(registry)[0]["cancelled"]
+    finally:
+        registry.close()
 
 
 @pytest.mark.parametrize("size", [(80, 24), (120, 40)])
@@ -567,6 +622,25 @@ async def open_copy_jobs(app, pilot):
     await pilot.pause()
     assert isinstance(app.screen, CopyJobsScreen)
     assert app.screen.preview is not None
+
+
+def test_copy_jobs_show_cancelled_propagation(pending_copy):
+    registry_path, roots, source, copy_id = pending_copy
+    registry = CloneRegistry(registry_path)
+    with registry.conn:
+        registry.conn.execute("INSERT INTO clone_job_cancellations VALUES (?)", (copy_id,))
+    registry.close()
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await open_copy_jobs(app, pilot)
+            assert app.screen.query_one("#copy-jobs-apply").disabled
+            assert "propagation job was cancelled" in str(app.screen.query_one("#copy-jobs-details", Static).content)
+            assert not (roots[0] / "photo.jpg").exists()
+            assert source.read_bytes() == b"photo data"
+
+    asyncio.run(exercise())
 
 
 def test_copy_jobs_confirm_resume_and_queue(pending_copy):

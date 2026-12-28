@@ -39,6 +39,9 @@ def _schema(registry: CloneRegistry) -> None:
             status TEXT NOT NULL CHECK (status IN ('pending', 'completed')),
             UNIQUE(job_id, drive_id, member_path)
         );
+        CREATE TABLE IF NOT EXISTS clone_job_cancellations (
+            job_id TEXT PRIMARY KEY
+        );
     """)
 
 
@@ -99,6 +102,8 @@ def _insert_job(registry: CloneRegistry, job_id: str, set_id: str, source_drive:
     keys = {(item["drive_id"], item["relative_path"]) for item in members}
     if len(keys) < 2 or (source_drive, source_member) not in keys:
         raise CloneError("Clone set must contain the source and at least one other member.")
+    if registry.conn.execute("SELECT 1 FROM clone_job_cancellations WHERE job_id=?", (job_id,)).fetchone():
+        raise CloneError(f"Job {job_id} was cancelled; it cannot be re-created.")
     clone_conflicts.check_pending_renames(registry, set_id, relative)
     registry.conn.execute(
         "INSERT INTO clone_jobs VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -158,11 +163,14 @@ def jobs(registry: CloneRegistry) -> list[sqlite3.Row]:
     return registry.conn.execute(
         """SELECT j.id, s.name, j.path, j.size, m.drive_name AS source_name,
                   j.source_member, j.digest,
-                  SUM(t.status='pending') AS pending, COUNT(t.id) AS targets
+                  SUM(t.status='pending' AND c.job_id IS NULL) AS pending, COUNT(t.id) AS targets,
+                  c.job_id IS NOT NULL AS cancelled
            FROM clone_jobs j JOIN clone_sets s ON s.id=j.set_id
            JOIN members m ON m.set_id=j.set_id AND m.drive_id=j.source_drive
              AND m.relative_path=j.source_member
-           JOIN clone_job_targets t ON t.job_id=j.id GROUP BY j.id ORDER BY j.rowid"""
+           JOIN clone_job_targets t ON t.job_id=j.id
+           LEFT JOIN clone_job_cancellations c ON c.job_id=j.id
+           GROUP BY j.id ORDER BY j.rowid"""
     ).fetchall()
 
 
@@ -179,7 +187,8 @@ def _job(registry: CloneRegistry, job_id: str) -> sqlite3.Row:
 def describe_job(registry: CloneRegistry, job_id: str) -> sqlite3.Row:
     job = _job(registry, job_id)
     row = registry.conn.execute(
-        """SELECT j.*, s.name, m.drive_name AS source_name
+        """SELECT j.*, s.name, m.drive_name AS source_name,
+                  EXISTS(SELECT 1 FROM clone_job_cancellations c WHERE c.job_id=j.id) AS cancelled
            FROM clone_jobs j JOIN clone_sets s ON s.id=j.set_id
            JOIN members m ON m.set_id=j.set_id AND m.drive_id=j.source_drive
              AND m.relative_path=j.source_member WHERE j.id=?""",
@@ -193,19 +202,39 @@ def describe_job(registry: CloneRegistry, job_id: str) -> sqlite3.Row:
 def targets(registry: CloneRegistry, job_id: str) -> list[sqlite3.Row]:
     job = _job(registry, job_id)
     return registry.conn.execute(
-        """SELECT t.*, m.drive_name, p.root FROM clone_job_targets t
+        """SELECT t.id, t.job_id, t.drive_id, t.member_path,
+                  CASE WHEN t.status='pending' AND c.job_id IS NOT NULL THEN 'cancelled'
+                       ELSE t.status END AS status, m.drive_name, p.root FROM clone_job_targets t
            JOIN members m ON m.set_id=? AND m.drive_id=t.drive_id AND m.relative_path=t.member_path
            LEFT JOIN mounts p ON p.drive_id=t.drive_id
+           LEFT JOIN clone_job_cancellations c ON c.job_id=t.job_id
            WHERE t.job_id=? ORDER BY m.drive_name, m.relative_path""",
         (job["set_id"], job["id"]),
     ).fetchall()
 
 
+def cancel_job(registry: CloneRegistry, job_id: str) -> None:
+    """Cancel remaining targets without removing files or completed-target history."""
+    job = _job(registry, job_id)
+    with registry.conn:
+        registry.conn.execute("BEGIN IMMEDIATE")
+        if registry.conn.execute("SELECT 1 FROM clone_job_cancellations WHERE job_id=?", (job["id"],)).fetchone():
+            raise CloneError("This propagation job is already cancelled.")
+        if not registry.conn.execute(
+            "SELECT 1 FROM clone_job_targets WHERE job_id=? AND status='pending'", (job["id"],)
+        ).fetchone():
+            raise CloneError("This propagation job has no pending targets.")
+        registry.conn.execute("INSERT INTO clone_job_cancellations VALUES (?)", (job["id"],))
+
+
 def export_jobs(registry: CloneRegistry, path: Path) -> None:
-    """Export immutable job definitions, not machine-specific mappings or completion status."""
+    """Export job definitions and cancellations, not machine-specific completion status."""
     _schema(registry)
     exported = []
-    for row in registry.conn.execute("SELECT * FROM clone_jobs ORDER BY id"):
+    for row in registry.conn.execute(
+        """SELECT j.* FROM clone_jobs j WHERE NOT EXISTS
+           (SELECT 1 FROM clone_job_cancellations c WHERE c.job_id=j.id) ORDER BY j.id"""
+    ):
         job = dict(row)
         job["targets"] = [
             dict(target) for target in registry.conn.execute(
@@ -214,22 +243,33 @@ def export_jobs(registry: CloneRegistry, path: Path) -> None:
             )
         ]
         exported.append(job)
+    cancelled = [row["job_id"] for row in registry.conn.execute(
+        "SELECT job_id FROM clone_job_cancellations ORDER BY job_id"
+    )]
     with path.expanduser().open("x", encoding="utf-8") as stream:
-        json.dump({"version": 1, "jobs": exported}, stream, indent=2)
+        json.dump({"version": 2, "jobs": exported, "cancelled_jobs": cancelled}, stream, indent=2)
         stream.write("\n")
         stream.flush()
         os.fsync(stream.fileno())
 
 
-def import_jobs(registry: CloneRegistry, path: Path) -> None:
+def import_jobs(registry: CloneRegistry, path: Path, *, accept_cancellations: bool = False) -> None:
     """Import jobs as pending; never trust a different computer's completion state."""
     _schema(registry)
     try:
         data = json.loads(path.expanduser().read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise CloneError(f"Cannot read job export {path}: {exc}") from exc
-    if not isinstance(data, dict) or data.get("version") != 1 or not isinstance(data.get("jobs"), list):
+    if (not isinstance(data, dict) or data.get("version") not in (1, 2)
+            or not isinstance(data.get("jobs"), list)):
         raise CloneError("Invalid or unsupported job export.")
+    cancelled = data.get("cancelled_jobs") if data["version"] == 2 else []
+    if (not isinstance(cancelled, list)
+            or any(not isinstance(item, str) or not re.fullmatch(r"[0-9a-f]{32}", item) for item in cancelled)
+            or len(set(cancelled)) != len(cancelled)):
+        raise CloneError("Invalid cancellation records in job export.")
+    if cancelled and not accept_cancellations:
+        raise CloneError("This export contains cancellations; review it and use --accept-cancellations to import.")
     validated = []
     for item in data["jobs"]:
         if not isinstance(item, dict):
@@ -266,10 +306,19 @@ def import_jobs(registry: CloneRegistry, path: Path) -> None:
         if expected != actual or len(actual) != len(entries):
             raise CloneError(f"Target members do not match the clone set for job {job_id}.")
         validated.append((tuple(values), entries))
+    if any(values[0] in cancelled for values, _ in validated):
+        raise CloneError("A job export cannot contain both a job and its cancellation.")
     try:
         with registry.conn:
             registry.conn.execute("BEGIN IMMEDIATE")
+            registry.conn.executemany(
+                "INSERT OR IGNORE INTO clone_job_cancellations VALUES (?)", [(item,) for item in cancelled]
+            )
             for values, entries in validated:
+                if registry.conn.execute(
+                    "SELECT 1 FROM clone_job_cancellations WHERE job_id=?", (values[0],)
+                ).fetchone():
+                    raise CloneError(f"Job {values[0]} was cancelled locally; refusing stale job export.")
                 existing = registry.conn.execute("SELECT * FROM clone_jobs WHERE id=?", (values[0],)).fetchone()
                 if existing:
                     old_targets = registry.conn.execute(
@@ -430,6 +479,8 @@ def apply_job(registry: CloneRegistry, job_id: str,
     if not _SAFE_DIRECTORY_OPERATIONS:
         raise CloneError("Queued copying requires safe directory-relative file operations (Linux or WSL).")
     job = _job(registry, job_id)
+    if registry.conn.execute("SELECT 1 FROM clone_job_cancellations WHERE job_id=?", (job["id"],)).fetchone():
+        raise CloneError("This propagation job has been cancelled.")
     source_member = _member(registry, job["set_id"], job["source_drive"], job["source_member"])
     source_root = _member_path(source_member)
     source_info = source_root.stat()
@@ -454,7 +505,7 @@ def apply_job(registry: CloneRegistry, job_id: str,
     except OSError as exc:
         raise CloneError(f"Cannot verify queued source file {source}: {exc}") from exc
     for target in targets(registry, job["id"]):
-        if target["status"] == "completed":
+        if target["status"] != "pending":
             continue
         member = _member(registry, job["set_id"], target["drive_id"], target["member_path"])
         try:

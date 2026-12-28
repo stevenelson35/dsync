@@ -24,6 +24,7 @@ class JobSummary:
     path: str
     pending: int
     targets: int
+    cancelled: bool
 
 
 @dataclass(frozen=True)
@@ -49,6 +50,7 @@ class JobPreview:
     source_member: str
     source_root: str | None
     targets: tuple[JobTarget, ...]
+    cancelled: bool
 
 
 def _preview(registry: CloneRegistry, job_id: str) -> JobPreview:
@@ -65,12 +67,14 @@ def _preview(registry: CloneRegistry, job_id: str) -> JobPreview:
     if len(targets) != expected:
         raise CloneError("A queued target is no longer in the clone set; review the job before applying.")
     return JobPreview(job["id"], job["set_id"], job["name"], job["path"], job["size"], job["digest"],
-                      job["source_drive"], job["source_name"], job["source_member"], source["root"], targets)
+                      job["source_drive"], job["source_name"], job["source_member"], source["root"], targets,
+                      bool(job["cancelled"]))
 
 
 def _describe(preview: JobPreview, *, pending_only: bool = False) -> Text:
     result = Text(
         f"Job {preview.job_id}\n"
+        f"Status: {'cancelled' if preview.cancelled else 'active'}\n"
         f"File: {preview.set_name} / {preview.path} ({preview.size:,} bytes)\n"
         f"SHA-256: {preview.digest}\n"
         f"Source: {preview.source_name} [{preview.source_drive[:8]}]\n"
@@ -167,6 +171,45 @@ class ConfirmBulkApplyScreen(ModalScreen[bool]):
         self.dismiss(False)
 
 
+class ConfirmCancelJobScreen(ModalScreen[bool]):
+    BINDINGS = [("escape", "cancel", "Cancel")]
+    DEFAULT_CSS = """
+    ConfirmCancelJobScreen { align: center middle; }
+    ConfirmCancelJobScreen #cancel-job-dialog {
+        width: 90%; max-width: 100; height: 80%; max-height: 28;
+        background: $surface; border: solid $primary; padding: 1 2;
+    }
+    ConfirmCancelJobScreen #cancel-job-preview { height: 1fr; }
+    ConfirmCancelJobScreen #cancel-job-actions { height: auto; }
+    ConfirmCancelJobScreen #cancel-job-actions Button { margin-right: 1; }
+    """
+
+    def __init__(self, preview: JobPreview):
+        super().__init__()
+        self.preview = preview
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="cancel-job-dialog"):
+            yield Static("Review propagation job cancellation")
+            with VerticalScroll(id="cancel-job-preview"):
+                yield Static(
+                    "Cancel all remaining targets? Completed copies and partial files remain. "
+                    "Other computers are unchanged until they import a new cancellation snapshot."
+                )
+                yield Static(_describe(self.preview))
+            with Horizontal(id="cancel-job-actions"):
+                yield Button("Cancel job", id="confirm-cancel-job", variant="warning")
+                yield Button("Keep job", id="keep-job")
+
+    @on(Button.Pressed, "#confirm-cancel-job")
+    def confirm(self) -> None:
+        self.dismiss(True)
+
+    @on(Button.Pressed, "#keep-job")
+    def action_cancel(self) -> None:
+        self.dismiss(False)
+
+
 class JobCancelled(Exception):
     pass
 
@@ -212,6 +255,7 @@ class JobsScreen(Screen):
                     yield Button("Back", id="job-back", compact=True)
                 with Horizontal(id="job-bulk-actions"):
                     yield Button("Apply pending jobs", id="job-apply-pending", compact=True, disabled=True)
+                    yield Button("Cancel job", id="job-cancel", compact=True, disabled=True)
         yield Footer()
 
     def on_mount(self) -> None:
@@ -222,6 +266,7 @@ class JobsScreen(Screen):
         self.jobs = []
         self.query_one("#job-apply", Button).disabled = True
         self.query_one("#job-apply-pending", Button).disabled = True
+        self.query_one("#job-cancel", Button).disabled = True
         self.query_one("#jobs-list", OptionList).clear_options()
         self.query_one("#job-details", Static).update("Loading jobs...")
         self._read_jobs()
@@ -233,7 +278,7 @@ class JobsScreen(Screen):
             registry = CloneRegistry(self.registry_path)
             try:
                 clone_set = registry.get_set(self.set_name)
-                jobs = [JobSummary(row["id"], row["path"], row["pending"], row["targets"])
+                jobs = [JobSummary(row["id"], row["path"], row["pending"], row["targets"], bool(row["cancelled"]))
                         for row in clone_queue.jobs(registry) if row["name"] == self.set_name]
                 count = registry.conn.execute(
                     "SELECT COUNT(*) FROM clone_jobs WHERE set_id=?", (clone_set["id"],)
@@ -254,7 +299,8 @@ class JobsScreen(Screen):
         self.query_one("#job-apply-pending", Button).disabled = not any(item.pending for item in jobs)
         options = self.query_one("#jobs-list", OptionList)
         options.add_options([
-            Option(Text(f"{item.path}  ({item.pending}/{item.targets} pending) [{item.job_id[:8]}]"))
+            Option(Text(f"{item.path}  ({'cancelled' if item.cancelled else f'{item.pending}/{item.targets} pending'}) "
+                        f"[{item.job_id[:8]}]"))
             for item in jobs
         ])
         if jobs:
@@ -277,6 +323,7 @@ class JobsScreen(Screen):
         self.selected_id = job_id
         self.preview = None
         self.query_one("#job-apply", Button).disabled = True
+        self.query_one("#job-cancel", Button).disabled = True
         self.query_one("#job-details", Static).update("Loading job details...")
         self._read_preview(job_id)
 
@@ -304,6 +351,9 @@ class JobsScreen(Screen):
         self.query_one("#job-apply", Button).disabled = not any(
             target.status == "pending" for target in preview.targets
         )
+        self.query_one("#job-cancel", Button).disabled = not any(
+            target.status == "pending" for target in preview.targets
+        )
 
     @on(Button.Pressed, "#job-apply")
     def apply(self) -> None:
@@ -314,7 +364,8 @@ class JobsScreen(Screen):
         def confirmed(accept: bool) -> None:
             if accept:
                 self.applying = True
-                for selector in ("#jobs-list", "#job-apply", "#job-apply-pending", "#job-refresh", "#job-back"):
+                for selector in ("#jobs-list", "#job-apply", "#job-cancel", "#job-apply-pending",
+                                 "#job-refresh", "#job-back"):
                     self.query_one(selector).disabled = True
                 self._status("Preparing to copy...")
                 self._apply(preview)
@@ -326,10 +377,46 @@ class JobsScreen(Screen):
         if self.applying or not any(job.pending for job in self.jobs):
             return
         self.applying = True
-        for selector in ("#jobs-list", "#job-apply", "#job-apply-pending", "#job-refresh", "#job-back"):
+        for selector in ("#jobs-list", "#job-apply", "#job-cancel", "#job-apply-pending",
+                         "#job-refresh", "#job-back"):
             self.query_one(selector).disabled = True
         self._status("Preparing pending jobs for review...")
         self._prepare_bulk()
+
+    @on(Button.Pressed, "#job-cancel")
+    def cancel_job(self) -> None:
+        preview = self.preview
+        if self.applying or preview is None or not any(t.status == "pending" for t in preview.targets):
+            return
+
+        def confirmed(accept: bool) -> None:
+            if accept:
+                self.applying = True
+                for selector in ("#jobs-list", "#job-apply", "#job-cancel", "#job-apply-pending",
+                                 "#job-refresh", "#job-back"):
+                    self.query_one(selector).disabled = True
+                self._status("Cancelling remaining targets...")
+                self._cancel(preview)
+
+        self.app.push_screen(ConfirmCancelJobScreen(preview), confirmed)
+
+    @work(thread=True, exclusive=True, group="apply-job", exit_on_error=False)
+    def _cancel(self, preview: JobPreview) -> None:
+        worker = get_current_worker()
+        try:
+            registry = CloneRegistry(self.registry_path)
+            try:
+                with clone_queue.job_lock(registry):
+                    if _preview(registry, preview.job_id) != preview:
+                        raise CloneError("Job or mappings changed since preview; refresh and review again.")
+                    clone_queue.cancel_job(registry, preview.job_id)
+            finally:
+                registry.close()
+            result = "Remaining targets cancelled. Completed copies and partial files remain."
+        except (CloneError, sqlite3.Error, OSError) as exc:
+            result = f"Could not cancel job: {exc}"
+        if not worker.is_cancelled:
+            self.app.call_from_thread(self._finished, result)
 
     @work(thread=True, exclusive=True, group="apply-job", exit_on_error=False)
     def _prepare_bulk(self) -> None:
@@ -462,6 +549,7 @@ class JobsScreen(Screen):
     def _error(self, message: str) -> None:
         self.preview = None
         self.query_one("#job-apply", Button).disabled = True
+        self.query_one("#job-cancel", Button).disabled = True
         self.query_one("#job-apply-pending", Button).disabled = True
         self.query_one("#job-details", Static).update(Text(f"Cannot load job: {message}"))
 

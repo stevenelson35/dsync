@@ -94,7 +94,8 @@ def _check_pending(registry: CloneRegistry, set_id: str, members: list[sqlite3.R
                    old: PurePosixPath, new: PurePosixPath, *, exclude: str | None = None) -> None:
     affected = (old, new)
     copy_jobs = registry.conn.execute(
-        """SELECT j.path FROM clone_jobs j WHERE j.set_id=? AND EXISTS
+        """SELECT j.path FROM clone_jobs j WHERE j.set_id=? AND NOT EXISTS
+           (SELECT 1 FROM clone_job_cancellations c WHERE c.job_id=j.id) AND EXISTS
            (SELECT 1 FROM clone_job_targets t WHERE t.job_id=j.id AND t.status='pending')""", (set_id,)
     )
     if any(_intersects(_relative(row["path"]), path) for row in copy_jobs for path in affected):

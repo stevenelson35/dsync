@@ -946,6 +946,7 @@ class DifferenceScreen(Screen):
         try:
             registry = CloneRegistry(self.registry_path)
             try:
+                clone_queue._schema(registry)
                 with registry.conn:
                     registry.conn.execute("BEGIN")
                     comparison = self._comparison(registry)
@@ -956,7 +957,8 @@ class DifferenceScreen(Screen):
                         placeholders = ",".join("?" for _ in paths)
                         pending = {row["path"] for row in registry.conn.execute(
                             f"""SELECT DISTINCT j.path FROM clone_jobs j WHERE j.set_id=?
-                                AND j.path IN ({placeholders}) AND EXISTS
+                                AND j.path IN ({placeholders}) AND NOT EXISTS
+                                (SELECT 1 FROM clone_job_cancellations c WHERE c.job_id=j.id) AND EXISTS
                                 (SELECT 1 FROM clone_job_targets t WHERE t.job_id=j.id AND t.status='pending')""",
                             (comparison.set_id, *paths),
                         )}

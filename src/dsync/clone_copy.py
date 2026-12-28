@@ -139,6 +139,10 @@ def finish_copy(registry: CloneRegistry, copy_id: str, progress: Callable[[str],
         raise CloneError("Copying requires safe directory-relative file operations (Linux or WSL).")
     copy = _copy(registry, copy_id)
     _check_members(registry, copy["set_id"], expected_members)
+    if registry.conn.execute(
+        "SELECT 1 FROM clone_job_cancellations WHERE job_id=?", (copy["id"],)
+    ).fetchone():
+        raise CloneError("This copy's propagation job was cancelled; review the copy and Jobs before continuing.")
     if copy["status"] == "queued":
         if registry.conn.execute("SELECT 1 FROM clone_jobs WHERE id=?", (copy["id"],)).fetchone() is None:
             raise CloneError("The copy is marked queued but its propagation job is missing.")

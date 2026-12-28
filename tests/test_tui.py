@@ -537,8 +537,11 @@ def test_missing_suggestions_exclude_pending_jobs(bulk_difference_environment):
     registry_path, roots = bulk_difference_environment
     (roots[0] / "pending.txt").write_text("pending")
     (roots[0] / "available.txt").write_text("available")
+    (roots[0] / "cancelled.txt").write_text("cancelled")
     registry = CloneRegistry(registry_path)
     clone_queue.add_file(registry, "Photos", 1, "pending.txt")
+    cancelled = clone_queue.add_file(registry, "Photos", 1, "cancelled.txt")
+    clone_queue.cancel_job(registry, cancelled)
     registry.close()
 
     async def exercise():
@@ -549,10 +552,10 @@ def test_missing_suggestions_exclude_pending_jobs(bulk_difference_environment):
             await app.workers.wait_for_complete()
             await pilot.pause()
             assert isinstance(app.screen, ConfirmMissingSuggestionsScreen)
-            assert [item.path for item in app.screen.suggestions] == ["available.txt"]
+            assert [item.path for item in app.screen.suggestions] == ["available.txt", "cancelled.txt"]
             await pilot.click("#confirm-missing-suggestions")
             await pilot.pause()
-            assert set(app.screen.marked) == {"available.txt"}
+            assert set(app.screen.marked) == {"available.txt", "cancelled.txt"}
 
     asyncio.run(exercise())
 

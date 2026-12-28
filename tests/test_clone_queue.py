@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from dsync import clone_queue
+from dsync import clone_queue, clone_rename
 from dsync.cli import app
 from dsync.clones import CloneError, CloneRegistry
 from dsync.inventory import initialize
@@ -284,3 +284,116 @@ def test_queue_import_rejects_bad_paths_and_conflicts_atomically(clone_set, tmp_
     with pytest.raises(CloneError, match="Unsafe file path"):
         clone_queue.import_jobs(registry, portable)
     assert clone_queue.jobs(registry)[0]["id"] == job
+
+
+def test_cancel_queue_preserves_completed_copies_and_partials(clone_set, tmp_path):
+    registry, roots = clone_set
+    job = clone_queue.add_file(registry, "Photos", 1, "new.bin")
+    remaining = clone_queue.targets(registry, job)[-1]
+    partial_dir = roots[2] / ".dsync" / "partials"
+    partial_dir.mkdir()
+    (partial_dir / (remaining["id"] + ".partial")).write_bytes(b"partial")
+    roots[2].rename(tmp_path / "offline")
+    assert clone_queue.apply_job(registry, job) == 1
+    partial = tmp_path / "offline" / ".dsync" / "partials" / (remaining["id"] + ".partial")
+    clone_queue.cancel_job(registry, job)
+    assert (roots[1] / "photos" / "new.bin").read_bytes() == b"example contents"
+    assert partial.read_bytes() == b"partial"
+    assert {row["status"] for row in clone_queue.targets(registry, job)} == {"completed", "cancelled"}
+    assert clone_queue.jobs(registry)[0]["pending"] == 0
+    assert clone_queue.jobs(registry)[0]["cancelled"]
+    with pytest.raises(CloneError, match="cancelled"):
+        clone_queue.apply_job(registry, job)
+    with pytest.raises(CloneError, match="already cancelled"):
+        clone_queue.cancel_job(registry, job)
+    roots[2] = tmp_path / "offline"
+    registry.map_drive(roots[2])
+    assert not (roots[2] / "photos" / "new.bin").exists()
+    clone_rename.inspect_file_rename(registry, "Photos", 1, "new.bin", "renamed.bin")
+
+
+def test_cancellation_snapshot_requires_acceptance_and_blocks_stale_jobs(clone_set, tmp_path):
+    registry, roots = clone_set
+    job = clone_queue.add_file(registry, "Photos", 1, "new.bin")
+    definitions = tmp_path / "sets.json"
+    active_export = tmp_path / "active.json"
+    cancelled_export = tmp_path / "cancelled.json"
+    registry.export_file(definitions)
+    clone_queue.export_jobs(registry, active_export)
+    clone_queue.cancel_job(registry, job)
+    clone_queue.export_jobs(registry, cancelled_export)
+    data = json.loads(cancelled_export.read_text())
+    assert data["version"] == 2 and data["cancelled_jobs"] == [job] and data["jobs"] == []
+
+    other = CloneRegistry(tmp_path / "other" / "state.sqlite3")
+    try:
+        other.import_file(definitions)
+        clone_queue.import_jobs(other, active_export)
+        with pytest.raises(CloneError, match="accept-cancellations"):
+            clone_queue.import_jobs(other, cancelled_export)
+        assert all(row["status"] == "pending" for row in clone_queue.targets(other, job))
+        clone_queue.import_jobs(other, cancelled_export, accept_cancellations=True)
+        assert all(row["status"] == "cancelled" for row in clone_queue.targets(other, job))
+        with pytest.raises(CloneError, match="refusing stale"):
+            clone_queue.import_jobs(other, active_export)
+        for root in roots:
+            other.map_drive(root)
+        with pytest.raises(CloneError, match="cancelled"):
+            clone_queue.apply_job(other, job)
+    finally:
+        other.close()
+    empty = CloneRegistry(tmp_path / "empty" / "state.sqlite3")
+    try:
+        empty.import_file(definitions)
+        clone_queue.import_jobs(empty, cancelled_export, accept_cancellations=True)
+        with pytest.raises(CloneError, match="refusing stale"):
+            clone_queue.import_jobs(empty, active_export)
+        assert clone_queue.jobs(empty) == []
+    finally:
+        empty.close()
+
+
+def test_cancellation_import_is_atomic_and_legacy_snapshots_are_supported(clone_set, tmp_path):
+    registry, _ = clone_set
+    job = clone_queue.add_file(registry, "Photos", 1, "new.bin")
+    portable = tmp_path / "jobs.json"
+    clone_queue.export_jobs(registry, portable)
+    data = json.loads(portable.read_text())
+    legacy = dict(data, version=1)
+    legacy.pop("cancelled_jobs")
+    portable.write_text(json.dumps(legacy))
+    clone_queue.import_jobs(registry, portable)
+    data["cancelled_jobs"] = [job]
+    portable.write_text(json.dumps(data))
+    with pytest.raises(CloneError, match="both a job and its cancellation"):
+        clone_queue.import_jobs(registry, portable, accept_cancellations=True)
+    assert clone_queue.jobs(registry)[0]["pending"] == 2
+    clone_queue.cancel_job(registry, job)
+    other_id = "0" * 32
+    data["cancelled_jobs"] = [other_id]
+    portable.write_text(json.dumps(data))
+    with pytest.raises(CloneError, match="refusing stale"):
+        clone_queue.import_jobs(registry, portable, accept_cancellations=True)
+    assert registry.conn.execute(
+        "SELECT 1 FROM clone_job_cancellations WHERE job_id=?", (other_id,)
+    ).fetchone() is None
+
+
+def test_queue_cancel_cli_requires_confirmation(clone_set, tmp_path, monkeypatch):
+    registry, roots = clone_set
+    job = clone_queue.add_file(registry, "Photos", 1, "new.bin")
+    monkeypatch.setattr("dsync.cli._registry", lambda: CloneRegistry(tmp_path / "state.sqlite3"))
+    runner = CliRunner()
+    declined = runner.invoke(app, ["clones", "queue-cancel", job], input="n\n")
+    assert declined.exit_code == 0 and not clone_queue.jobs(registry)[0]["cancelled"]
+    accepted = runner.invoke(app, ["clones", "queue-cancel", job], input="y\n")
+    assert accepted.exit_code == 0, accepted.output
+    assert "No files were removed" in accepted.output
+    assert clone_queue.jobs(registry)[0]["cancelled"]
+    assert (roots[0] / "photos" / "new.bin").read_bytes() == b"example contents"
+    portable = tmp_path / "cancelled.json"
+    clone_queue.export_jobs(registry, portable)
+    declined_import = runner.invoke(app, ["clones", "queue-import", str(portable)])
+    assert declined_import.exit_code == 1 and "--accept-cancellations" in declined_import.output
+    accepted_import = runner.invoke(app, ["clones", "queue-import", str(portable), "--accept-cancellations"])
+    assert accepted_import.exit_code == 0, accepted_import.output

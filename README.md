@@ -158,6 +158,9 @@ Interrupted jobs can be retried. Directory differences cannot be queued this way
 In **Jobs**, **Apply pending jobs** previews every currently pending propagation job and its targets
 for one confirmation. Only the jobs shown are applied. The batch stops on the first error; earlier
 copies and any partial progress remain, while offline targets stay pending for a later retry.
+To abandon a propagation job, select it under **Jobs** and choose **Cancel job**, or use
+`dsync clones queue-cancel <job-id>`. Review the targets and confirm. Remaining targets are
+cancelled; completed copies and partial files are left untouched. Cancellation does not undo copies.
 
 The browser can create a directory tree after preview and confirmation. It creates directories only
 in the selected location; they are not automatically queued for other clones. Existing final
@@ -268,6 +271,11 @@ members have been added or removed.
 Keep the live SQLite database on local storage and do not run jobs against the same drives from
 multiple computers at once. Exports are explicit snapshots, not automatic two-way synchronization.
 Adding a file to a clone by other means does not automatically queue it; use `queue-add`.
+Job exports also include cancellation records. Review them before importing with
+`dsync clones queue-import <file> --accept-cancellations`; this cancels matching local jobs without
+removing files. Other computers retain their previous jobs until they import that newer snapshot.
+An older snapshot cannot reactivate a job cancelled in the local registry. Use a dsync version
+supporting version 2 job snapshots on both computers; older versions reject the new exports.
 
 ### Copy a file into a clone
 

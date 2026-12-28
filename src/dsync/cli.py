@@ -326,7 +326,8 @@ def clones_queue_list() -> None:
     try:
         for job in clone_queue.jobs(registry):
             typer.echo(f"{job['id']}  {job['name']}: {job['path']} ({job['size']:,} bytes; "
-                       f"{job['pending']}/{job['targets']} pending)")
+                       f"{job['pending']}/{job['targets']} pending"
+                       f"{'; cancelled' if job['cancelled'] else ''})")
             typer.echo(f"  Source: {job['source_name']}:{job['source_member']}; SHA-256 {job['digest']}")
             for target in clone_queue.targets(registry, job["id"]):
                 typer.echo(f"  {target['drive_name']} [{target['drive_id'][:8]}]:"
@@ -345,6 +346,9 @@ def clones_queue_apply(job_id: str) -> None:
     try:
         with clone_queue.job_lock(registry):
             job = clone_queue.describe_job(registry, job_id)
+            if job["cancelled"]:
+                typer.echo("This propagation job was cancelled; no files copied.")
+                return
             pending = [row for row in clone_queue.targets(registry, job_id) if row["status"] == "pending"]
             if not pending:
                 typer.echo("No pending targets.")
@@ -377,7 +381,35 @@ def clones_queue_export(path: Path) -> None:
     try:
         with clone_queue.job_lock(registry):
             clone_queue.export_jobs(registry, path)
-        typer.echo(f"Exported job definitions to {path}; completion status is not exported.")
+        typer.echo(f"Exported jobs and cancellations to {path}; completion status is not exported.")
+    except (CloneError, sqlite3.Error, OSError) as exc:
+        typer.secho(str(exc), fg="red", err=True)
+        raise typer.Exit(1) from exc
+    finally:
+        registry.close()
+
+
+@clones_app.command("queue-cancel")
+def clones_queue_cancel(job_id: str) -> None:
+    """Confirm cancellation of the remaining targets of a propagation job."""
+    registry = _registry()
+    try:
+        with clone_queue.job_lock(registry):
+            job = clone_queue.describe_job(registry, job_id)
+            targets = clone_queue.targets(registry, job["id"])
+            if job["cancelled"] or not any(target["status"] == "pending" for target in targets):
+                raise CloneError("This job is cancelled or has no pending targets.")
+            typer.echo(f"Job {job['id']}: {job['name']} / {job['path']}")
+            for target in targets:
+                typer.echo(f"  {target['drive_name']} [{target['drive_id'][:8]}]: "
+                           f"{target['member_path']} - {target['status']}")
+            typer.echo("Completed copies and partial files remain. Other computers are unchanged until "
+                       "they import a new cancellation snapshot.")
+            if not typer.confirm("Cancel the remaining targets?", default=False):
+                typer.echo("Job not cancelled.")
+                return
+            clone_queue.cancel_job(registry, job["id"])
+            typer.echo("Remaining targets cancelled. No files were removed.")
     except (CloneError, sqlite3.Error, OSError) as exc:
         typer.secho(str(exc), fg="red", err=True)
         raise typer.Exit(1) from exc
@@ -386,13 +418,18 @@ def clones_queue_export(path: Path) -> None:
 
 
 @clones_app.command("queue-import")
-def clones_queue_import(path: Path) -> None:
+def clones_queue_import(
+    path: Path,
+    accept_cancellations: Annotated[
+        bool, typer.Option(help="Accept reviewed cancellation records in this snapshot.")
+    ] = False,
+) -> None:
     """Import job definitions as pending after importing their clone sets."""
     registry = _registry()
     try:
         with clone_queue.job_lock(registry):
-            clone_queue.import_jobs(registry, path)
-        typer.echo("Imported job definitions; review and confirm before copying.")
+            clone_queue.import_jobs(registry, path, accept_cancellations=accept_cancellations)
+        typer.echo("Imported snapshot; review jobs and any accepted cancellations before copying.")
     except (CloneError, sqlite3.Error, OSError) as exc:
         typer.secho(str(exc), fg="red", err=True)
         raise typer.Exit(1) from exc

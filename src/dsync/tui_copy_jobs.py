@@ -32,6 +32,7 @@ class CopyPreview:
     status: str
     members: tuple[tuple[str, str, str | None], ...]
     description: str
+    cancelled: bool
 
 
 def _preview(registry: CloneRegistry, copy_id: str) -> CopyPreview:
@@ -45,18 +46,25 @@ def _preview(registry: CloneRegistry, copy_id: str) -> CopyPreview:
         f"  {m['drive_name']} [{m['drive_id'][:8]}]: {m['root'] or '(not mapped)'} / {m['relative_path']}"
         for m in members if (m["drive_id"], m["relative_path"]) != (copy["drive_id"], copy["member_path"])
     ]
+    cancelled = bool(registry.conn.execute(
+        "SELECT 1 FROM clone_job_cancellations WHERE job_id=?", (copy["id"],)
+    ).fetchone())
     description = (
         f"Copy {copy['id']}  ({copy['status']})\nSource: {copy['source_path']}\n"
         f"Destination: {copy['drive_name']} [{copy['drive_id'][:8]}]: "
         f"{member['root'] or '(not mapped)'} / {copy['member_path']} / {copy['path']}\n"
-        f"{copy['size']:,} bytes; SHA-256 {copy['digest']}\n\n"
-        "Queue these members for later confirmation:\n" + "\n".join(targets) +
+        f"{copy['size']:,} bytes; SHA-256 {copy['digest']}\n\n" +
+        ("Propagation was cancelled for these members:\n" if cancelled else
+         "Queue these members for later confirmation:\n") + "\n".join(targets) +
         "\n\nThe original remains in place. Different destination files are not overwritten."
     )
+    if cancelled:
+        description += ("\nThe associated propagation job was cancelled." if copy["status"] == "queued" else
+                        "\nThe associated propagation job was cancelled; this copy cannot be resumed.")
     return CopyPreview(
         copy["id"], copy["name"], copy["source_path"], copy["path"], copy["size"], copy["digest"],
         copy["drive_id"], copy["drive_name"], copy["member_path"], member["root"], copy["status"],
-        tuple((m["drive_id"], m["relative_path"], m["root"]) for m in members), description,
+        tuple((m["drive_id"], m["relative_path"], m["root"]) for m in members), description, cancelled,
     )
 
 
@@ -216,12 +224,12 @@ class CopyJobsScreen(Screen):
             return
         self.preview = preview
         self.query_one("#copy-jobs-details", Static).update(Text(preview.description))
-        self.query_one("#copy-jobs-apply", Button).disabled = preview.status != "pending"
+        self.query_one("#copy-jobs-apply", Button).disabled = preview.status != "pending" or preview.cancelled
 
     @on(Button.Pressed, "#copy-jobs-apply")
     def apply(self) -> None:
         preview = self.preview
-        if self.running or preview is None or preview.status != "pending":
+        if self.running or preview is None or preview.status != "pending" or preview.cancelled:
             return
 
         def confirmed(accept: bool) -> None:

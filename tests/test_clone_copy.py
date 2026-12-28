@@ -45,6 +45,22 @@ def test_copy_into_clone_automatically_queues_offline_members(copy_environment, 
     assert (roots[2] / "photos" / "trip" / "photo.jpg").read_bytes() == b"photo data"
 
 
+@pytest.mark.parametrize("completed", [False, True])
+def test_cancelled_propagation_does_not_resume_or_requeue_copy(copy_environment, completed):
+    registry, roots, source = copy_environment
+    copy_id = clone_copy.start_copy(registry, "Photos", 1, source, "photo.jpg")
+    if completed:
+        clone_copy.finish_copy(registry, copy_id)
+        clone_queue.cancel_job(registry, copy_id)
+    else:
+        with registry.conn:
+            registry.conn.execute("INSERT INTO clone_job_cancellations VALUES (?)", (copy_id,))
+    with pytest.raises(CloneError, match="propagation job was cancelled"):
+        clone_copy.finish_copy(registry, copy_id)
+    assert source.read_bytes() == b"photo data"
+    assert (roots[0] / "photos" / "photo.jpg").exists() == completed
+
+
 def test_copy_resume_after_publish_does_not_duplicate_job(copy_environment, tmp_path, monkeypatch):
     registry, roots, source = copy_environment
     copy_id = clone_copy.start_copy(registry, "Photos", 1, source, "photo.jpg")
