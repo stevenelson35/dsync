@@ -1297,6 +1297,67 @@ async def confirm_bulk_copies(app, pilot):
     await pilot.pause()
 
 
+@pytest.mark.parametrize("bulk", [False, True])
+@pytest.mark.parametrize("after_queue", [False, True])
+def test_copy_recovery_can_pause_and_resume(pending_copies, monkeypatch, bulk, after_queue):
+    registry_path, roots, _, first, second, _, _ = pending_copies
+    finish = clone_copy.finish_copy
+    entered, release = threading.Event(), threading.Event()
+
+    def gated_finish(registry, copy_id, *args, **kwargs):
+        progress = kwargs["progress"]
+
+        def gated_progress(message):
+            if not entered.is_set() and (not after_queue or message.startswith("Verified the copy")):
+                entered.set()
+                if not release.wait(10):
+                    raise TimeoutError("Pause test timed out")
+            progress(message)
+
+        kwargs["progress"] = gated_progress
+        return finish(registry, copy_id, *args, **kwargs)
+
+    monkeypatch.setattr(clone_copy, "finish_copy", gated_finish)
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await open_copy_jobs(app, pilot)
+            if bulk:
+                await open_bulk_copies(app, pilot)
+                await pilot.click("#confirm-bulk-copy")
+            else:
+                await pilot.click("#copy-jobs-apply")
+                await pilot.click("#copy-resume-confirm")
+            try:
+                assert await asyncio.to_thread(entered.wait, 5)
+                await pilot.click("#copy-jobs-pause")
+            finally:
+                release.set()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            status = str(app.screen.query_one("#copy-jobs-status", Static).content)
+            assert "Paused" in status and "Copies and Jobs" in status
+            if bulk:
+                assert ("Paused after 1/2" if after_queue else "Paused after 0/2") in status
+            registry = CloneRegistry(registry_path)
+            try:
+                assert clone_copy.describe_copy(registry, first)["status"] == (
+                    "queued" if after_queue else "pending"
+                )
+                assert clone_copy.describe_copy(registry, second)["status"] == "pending"
+            finally:
+                registry.close()
+            monkeypatch.setattr(clone_copy, "finish_copy", finish)
+            await open_bulk_copies(app, pilot)
+            await confirm_bulk_copies(app, pilot)
+            assert (roots[0] / "photo.jpg").read_bytes() == b"photo data"
+            assert (roots[1] / "second.jpg").read_bytes() == b"second"
+
+    asyncio.run(exercise())
+
+
 @pytest.mark.parametrize("size", [(80, 24), (120, 40)])
 def test_bulk_copy_recovery_reviews_exact_jobs_and_excludes_cancelled(pending_copies, tmp_path, size):
     registry_path, roots, source, first, second, cancelled, queued = pending_copies

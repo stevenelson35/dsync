@@ -1,6 +1,7 @@
 """Review and resume interrupted copies into clone members."""
 
 import sqlite3
+import threading
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
@@ -169,6 +170,10 @@ class CopyCancelled(Exception):
     pass
 
 
+class CopyPaused(Exception):
+    pass
+
+
 class CopyJobsScreen(Screen):
     BINDINGS = [("escape", "back", "Dashboard")]
     DEFAULT_CSS = """
@@ -191,6 +196,7 @@ class CopyJobsScreen(Screen):
         self.preview: CopyPreview | None = None
         self.selected_id: str | None = None
         self.running = False
+        self.pause_requested = threading.Event()
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -209,6 +215,7 @@ class CopyJobsScreen(Screen):
                     yield Button("Back", id="copy-jobs-back", compact=True)
                 with Horizontal(id="copy-jobs-bulk-actions"):
                     yield Button("Resume pending copies", id="copy-jobs-resume-pending", compact=True, disabled=True)
+                    yield Button("Pause", id="copy-jobs-pause", compact=True, disabled=True)
         yield Footer()
 
     def on_mount(self) -> None:
@@ -299,9 +306,11 @@ class CopyJobsScreen(Screen):
         def confirmed(accept: bool) -> None:
             if accept:
                 self.running = True
+                self.pause_requested.clear()
                 for selector in ("#copy-jobs-list", "#copy-jobs-apply", "#copy-jobs-resume-pending",
                                  "#copy-jobs-refresh", "#copy-jobs-back"):
                     self.query_one(selector).disabled = True
+                self.query_one("#copy-jobs-pause", Button).disabled = False
                 self._status("Preparing copy...")
                 self._apply(preview)
 
@@ -349,6 +358,8 @@ class CopyJobsScreen(Screen):
     def _confirm_bulk(self, previews: tuple[CopyPreview, ...]) -> None:
         def confirmed(accept: bool) -> None:
             if accept:
+                self.pause_requested.clear()
+                self.query_one("#copy-jobs-pause", Button).disabled = False
                 self._status("Preparing reviewed copies...")
                 self._apply_bulk(previews)
             else:
@@ -366,6 +377,8 @@ class CopyJobsScreen(Screen):
         def progress(message: str) -> None:
             if worker.is_cancelled:
                 raise CopyCancelled()
+            if self.pause_requested.is_set():
+                raise CopyPaused()
             messages.append(message)
             self.app.call_from_thread(self._status, "\n".join(messages))
 
@@ -376,19 +389,31 @@ class CopyJobsScreen(Screen):
                     for current in previews:
                         if worker.is_cancelled:
                             raise CopyCancelled()
+                        if self.pause_requested.is_set():
+                            raise CopyPaused()
                         if _preview(registry, current.id) != current:
                             raise CloneError("Copy or mappings changed since preview; refresh and review again.")
                     for current in previews:
                         if _preview(registry, current.id) != current:
                             raise CloneError("Copy or mappings changed since preview; refresh and review again.")
                         progress(f"Copy {finished + 1}/{len(previews)}: {current.path}")
-                        clone_copy.finish_copy(registry, current.id, progress=progress, expected_members=current.members)
+                        try:
+                            clone_copy.finish_copy(
+                                registry, current.id, progress=progress, expected_members=current.members
+                            )
+                        except CopyPaused:
+                            if clone_copy.describe_copy(registry, current.id)["status"] == "queued":
+                                finished += 1
+                            raise
                         finished += 1
             finally:
                 registry.close()
             result = f"Resumed {finished}/{len(previews)} copy job(s); review propagation under Jobs."
         except CopyCancelled:
             return
+        except CopyPaused:
+            result = (f"Paused after {finished}/{len(previews)} job(s). The current copy may be partial, "
+                      "complete, or already queued; review Copies and Jobs before resuming.")
         except (CloneError, sqlite3.Error, OSError) as exc:
             job = f" at {current.path} [{current.id}]" if current is not None else ""
             result = (f"Stopped after {finished}/{len(previews)} job(s){job}: {exc}. "
@@ -403,6 +428,8 @@ class CopyJobsScreen(Screen):
         def progress(message: str) -> None:
             if worker.is_cancelled:
                 raise CopyCancelled()
+            if self.pause_requested.is_set():
+                raise CopyPaused()
             self.app.call_from_thread(self._status, message)
 
         try:
@@ -417,6 +444,8 @@ class CopyJobsScreen(Screen):
                 registry.close()
         except CopyCancelled:
             return
+        except CopyPaused:
+            result = "Paused; the copy may be partial, complete, or already queued. Review Copies and Jobs."
         except (CloneError, sqlite3.Error, OSError) as exc:
             result = f"Could not complete copy: {exc}"
         if not worker.is_cancelled:
@@ -427,6 +456,7 @@ class CopyJobsScreen(Screen):
 
     def _finished(self, message: str) -> None:
         self.running = False
+        self.query_one("#copy-jobs-pause", Button).disabled = True
         for selector in ("#copy-jobs-list", "#copy-jobs-refresh", "#copy-jobs-back"):
             self.query_one(selector).disabled = False
         self._status(message)
@@ -441,6 +471,13 @@ class CopyJobsScreen(Screen):
     def refresh_jobs(self) -> None:
         if not self.running:
             self.load_jobs()
+
+    @on(Button.Pressed, "#copy-jobs-pause")
+    def pause(self) -> None:
+        if self.running and not self.query_one("#copy-jobs-pause", Button).disabled:
+            self.pause_requested.set()
+            self.query_one("#copy-jobs-pause", Button).disabled = True
+            self._status("Pause requested; stopping at a safe checkpoint...")
 
     @on(Button.Pressed, "#copy-jobs-back")
     def action_back(self) -> None:
