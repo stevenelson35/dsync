@@ -192,6 +192,14 @@ jobs. The source and destination must be on the same filesystem; cross-filesyste
 supported. Clone members, active registry files, symlinks, and conflicting pending copy sources
 remain protected. A failure after the move may require checking both paths.
 
+For a regular file outside clone sets, **Local copy to other pane** previews and copies it to the
+other pane, including across filesystems. It retains the source, verifies the copied bytes, never
+overwrites a destination, and creates no clone job. Directories and symlinks are not supported.
+It creates the destination with the source's ordinary permission bits filtered by the process umask;
+timestamps and other metadata are not preserved. An interrupted or failed copy may leave a hidden
+`.dsync-local-copy-*.partial` file or a completed destination. Check the reported paths before
+retrying; partial copies are not automatically resumed or deleted.
+
 For a regular file in the selected clone set, **Quarantine** previews and renames only that
 copy to a hidden sibling whose name preserves its original filename. It does not delete the file,
 free space, change other members, or create a propagation job. Select the quarantined file in
@@ -219,7 +227,7 @@ review. Different destination files are not overwritten.
 To move a regular file, select it in one pane, open a directory in the same clone member in the other,
 and choose **Move to other pane**. Review and confirm the move; the selected file is moved, not copied,
 and the other members are queued for separate confirmation under **Renames**. Interrupted moves can
-be reviewed and resumed there. The browser does not yet propagate deletions or copy files outside clone sets.
+be reviewed and resumed there. The browser does not yet propagate deletions.
 Press Escape in the browser or comparison results to return to the dashboard.
 
 Definitions and local path mappings are stored in `~/.local/share/dsync/clones.sqlite3`. Keep this

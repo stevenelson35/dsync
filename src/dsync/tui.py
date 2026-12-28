@@ -28,6 +28,7 @@ from .tui_clone_rename import CloneRenameScreen
 from .tui_copy_jobs import CopyJobsScreen
 from .tui_files import DirectoryAnchor, CreateDirectoryScreen, RenameAnchor, RenameScreen, directory_anchor, rename_anchor
 from .tui_jobs import JobsScreen
+from .tui_local_copy import LocalCopyScreen
 from .tui_local_move import LocalMoveScreen
 from .tui_members import RemoveMemberScreen
 from .tui_picker import DirectoryPicker
@@ -50,6 +51,12 @@ class DirectoryPane(Vertical):
             self.source = source
 
     class MoveLocal(Message):
+        def __init__(self, pane: "DirectoryPane", source: RenameAnchor):
+            super().__init__()
+            self.pane = pane
+            self.source = source
+
+    class CopyLocal(Message):
         def __init__(self, pane: "DirectoryPane", source: RenameAnchor):
             super().__init__()
             self.pane = pane
@@ -86,6 +93,8 @@ class DirectoryPane(Vertical):
             yield Button("Quarantine", classes="quarantine-entry", compact=True, disabled=True)
         with Horizontal(classes="pane-controls"):
             yield Button("Local move to other pane", classes="move-local", compact=True, disabled=True)
+        with Horizontal(classes="pane-controls"):
+            yield Button("Local copy to other pane", classes="copy-local", compact=True, disabled=True)
         yield Static("Loading...", classes="directory-status")
         yield OptionList(classes="directory-entries", markup=False)
 
@@ -137,6 +146,7 @@ class DirectoryPane(Vertical):
         self.query_one(".quarantine-entry", Button).disabled = True
         self.query_one(".delete-entry", Button).disabled = True
         self.query_one(".move-local", Button).disabled = True
+        self.query_one(".copy-local", Button).disabled = True
         start = self.page * self.PAGE_SIZE
         visible = self.entries[start:start + self.PAGE_SIZE]
         options.add_options([
@@ -210,6 +220,7 @@ class DirectoryPane(Vertical):
         self.query_one(".copy-to-other", Button).disabled = link or directory or self.set_name is None
         self.query_one(".move-to-other", Button).disabled = link or directory or self.set_name is None
         self.query_one(".move-local", Button).disabled = link
+        self.query_one(".copy-local", Button).disabled = link or directory
         quarantine = self.query_one(".quarantine-entry", Button)
         quarantine.label = "Restore" if original_name(name) is not None else "Quarantine"
         quarantine.disabled = link or directory or self.set_name is None
@@ -318,6 +329,16 @@ class DirectoryPane(Vertical):
                 return
             self.post_message(self.MoveLocal(self, source))
 
+    @on(Button.Pressed, ".copy-local")
+    def copy_local(self) -> None:
+        if self.current is not None and self.selected_entry is not None:
+            try:
+                source = rename_anchor(self.current, self.selected_entry)
+            except CloneError as exc:
+                self.query_one(".directory-status", Static).update(Text(str(exc)))
+                return
+            self.post_message(self.CopyLocal(self, source))
+
     @on(OptionList.OptionSelected)
     def select_entry(self, event: OptionList.OptionSelected) -> None:
         if self.current is None or event.option.id is None:
@@ -417,6 +438,28 @@ class BrowserScreen(Screen):
                 target.load_directory(destination.root)
 
         self.app.push_screen(screen, moved)
+
+    @on(DirectoryPane.CopyLocal)
+    def copy_local(self, event: DirectoryPane.CopyLocal) -> None:
+        panes = list(self.query(DirectoryPane))
+        target = next((pane for pane in panes if pane is not event.pane), None)
+        if target is None or target.current is None:
+            event.pane.query_one(".directory-status", Static).update("Open the destination directory in the other pane.")
+            return
+        try:
+            destination = directory_anchor(target.current)
+        except CloneError as exc:
+            event.pane.query_one(".directory-status", Static).update(Text(str(exc)))
+            return
+        screen = LocalCopyScreen(self.registry_path, event.source, destination)
+
+        def copied(success: bool | None) -> None:
+            if success:
+                self.notify("Copied locally; no clone job was created.")
+            if screen.started:
+                target.load_directory(destination.root)
+
+        self.app.push_screen(screen, copied)
 
 
 class CreateSetScreen(ModalScreen[str | None]):

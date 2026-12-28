@@ -1,6 +1,8 @@
 import asyncio
 import errno
 import os
+import tempfile
+from pathlib import Path
 
 import pytest
 from textual.widgets import Input, Static
@@ -20,6 +22,7 @@ from dsync.tui_clone_quarantine import (
 )
 from dsync.tui_clone_rename import _preview
 from dsync.tui_files import create_directory, directory_anchor, directory_parts, rename_anchor, rename_local
+from dsync.tui_local_copy import LocalCopyScreen, copy_local
 from dsync.tui_local_move import LocalMoveScreen, move_local
 
 
@@ -361,6 +364,157 @@ def test_local_move_file_or_directory_never_overwrites(tmp_path, kind):
     result = target / "entry" if kind == "file" else target / "entry" / "child"
     assert result.read_text() == "contents"
     assert not (source / "entry").exists()
+
+
+def test_local_copy_verifies_data_and_never_overwrites(tmp_path):
+    source, target = tmp_path / "source", tmp_path / "target"
+    source.mkdir()
+    target.mkdir()
+    (source / "entry").write_bytes(b"contents")
+    (target / "entry").write_bytes(b"keep")
+    anchor, destination = rename_anchor(source, "entry"), directory_anchor(target)
+    with pytest.raises(CloneError, match="already exists"):
+        copy_local(tmp_path / "state.sqlite3", anchor, destination)
+    assert (target / "entry").read_bytes() == b"keep"
+    (target / "entry").unlink()
+    assert copy_local(tmp_path / "state.sqlite3", anchor, destination) == target / "entry"
+    assert (target / "entry").read_bytes() == (source / "entry").read_bytes() == b"contents"
+    assert sorted(p.name for p in target.iterdir()) == ["entry"]
+
+
+def test_local_copy_across_filesystems(tmp_path):
+    shared = Path("/dev/shm")
+    if not shared.is_dir() or not os.access(shared, os.W_OK) or shared.stat().st_dev == tmp_path.stat().st_dev:
+        pytest.skip("No writable second filesystem available")
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "entry").write_bytes(b"cross-device")
+    with tempfile.TemporaryDirectory(prefix="dsync-test-", dir=shared) as directory:
+        target = Path(directory)
+        copy_local(tmp_path / "state.sqlite3", rename_anchor(source, "entry"), directory_anchor(target))
+        assert (target / "entry").read_bytes() == (source / "entry").read_bytes() == b"cross-device"
+
+
+def test_local_copy_rechecks_selection_and_preserves_partial_on_source_change(tmp_path):
+    source, target = tmp_path / "source", tmp_path / "target"
+    source.mkdir()
+    target.mkdir()
+    path = source / "entry"
+    path.write_bytes(b"contents")
+    anchor, destination = rename_anchor(source, "entry"), directory_anchor(target)
+    path.write_bytes(b"changed")
+    with pytest.raises(CloneError, match="changed since preview"):
+        copy_local(tmp_path / "state.sqlite3", anchor, destination)
+    anchor = rename_anchor(source, "entry")
+
+    def change_source(done, total):
+        path.write_bytes(b"changed again")
+
+    with pytest.raises(CloneError, match="source changed during copying.*partial"):
+        copy_local(tmp_path / "state.sqlite3", anchor, destination, change_source)
+    assert path.read_bytes() == b"changed again"
+    assert not (target / "entry").exists()
+    assert len(list(target.glob(".dsync-local-copy-*.partial"))) == 1
+
+
+def test_local_copy_never_overwrites_destination_created_during_copy(tmp_path, monkeypatch):
+    source, target = tmp_path / "source", tmp_path / "target"
+    source.mkdir()
+    target.mkdir()
+    (source / "entry").write_text("contents")
+    publish = clone_queue._publish_partial
+
+    def create_destination(*args, **kwargs):
+        (target / "entry").write_text("keep")
+        return publish(*args, **kwargs)
+
+    monkeypatch.setattr("dsync.tui_local_copy.clone_queue._publish_partial", create_destination)
+    with pytest.raises(CloneError, match="nothing was overwritten"):
+        copy_local(tmp_path / "state.sqlite3", rename_anchor(source, "entry"), directory_anchor(target))
+    assert (source / "entry").read_text() == "contents"
+    assert (target / "entry").read_text() == "keep"
+    assert len(list(target.glob(".dsync-local-copy-*.partial"))) == 1
+
+
+def test_local_copy_detects_source_change_during_verification(tmp_path, monkeypatch):
+    source, target = tmp_path / "source", tmp_path / "target"
+    source.mkdir()
+    target.mkdir()
+    path = source / "entry"
+    path.write_text("contents")
+    publish = clone_queue._publish_partial
+
+    def change_source(*args, **kwargs):
+        path.write_text("changed")
+        return publish(*args, **kwargs)
+
+    monkeypatch.setattr("dsync.tui_local_copy.clone_queue._publish_partial", change_source)
+    with pytest.raises(CloneError, match="source changed during copying"):
+        copy_local(tmp_path / "state.sqlite3", rename_anchor(source, "entry"), directory_anchor(target))
+    assert path.read_text() == "changed"
+    assert not (target / "entry").exists()
+    assert len(list(target.glob(".dsync-local-copy-*.partial"))) == 1
+
+
+def test_local_copy_rejects_clone_paths(browser_copy_environment):
+    registry_path, source, roots = browser_copy_environment
+    (roots[0] / "entry").write_text("clone")
+    with pytest.raises(CloneError, match="clone members"):
+        copy_local(registry_path, rename_anchor(roots[0], "entry"), directory_anchor(source))
+    with pytest.raises(CloneError, match="clone members"):
+        copy_local(registry_path, rename_anchor(source, "photo.jpg"), directory_anchor(roots[0]))
+
+
+def test_local_copy_rejects_symlink_aliases_to_clone_members(browser_copy_environment, tmp_path):
+    registry_path, source, roots = browser_copy_environment
+    nested = roots[0] / "nested"
+    nested.mkdir()
+    (nested / "entry").write_text("clone")
+    alias = tmp_path / "alias"
+    alias.symlink_to(roots[0], target_is_directory=True)
+    with pytest.raises(CloneError, match="canonical paths"):
+        copy_local(registry_path, rename_anchor(alias / "nested", "entry"), directory_anchor(source))
+    with pytest.raises(CloneError, match="canonical paths"):
+        copy_local(registry_path, rename_anchor(source, "photo.jpg"), directory_anchor(alias / "nested"))
+
+
+@pytest.mark.parametrize("size", [(80, 24), (120, 40)])
+def test_browser_local_copy_without_clone_set_requires_confirmation(tmp_path, monkeypatch, size):
+    source, target = tmp_path / "source", tmp_path / "target"
+    source.mkdir()
+    target.mkdir()
+    (source / "entry").write_text("contents")
+    monkeypatch.setenv("HOME", str(source))
+
+    async def exercise():
+        app = DsyncApp(tmp_path / "state.sqlite3")
+        async with app.run_test(size=size) as pilot:
+            await pilot.click("#browse")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            left, right = list(app.screen.query(DirectoryPane))
+            assert left.query_one(".directory-entries").region.height > 0
+            right.query_one(".directory-path", Input).value = str(target)
+            await pilot.click(right.query_one(".open"))
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            left.query_one(".directory-entries").highlighted = next(
+                i for i, entry in enumerate(left.entries) if entry[0] == "entry"
+            )
+            await pilot.pause()
+            await pilot.click(left.query_one(".copy-local"))
+            assert isinstance(app.screen, LocalCopyScreen)
+            assert str(target / "entry") in str(app.screen.query_one("#local-copy-details", Static).content)
+            await pilot.press("escape")
+            assert not (target / "entry").exists()
+            await pilot.click(left.query_one(".copy-local"))
+            await pilot.click("#local-copy-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert (source / "entry").read_text() == (target / "entry").read_text() == "contents"
+            assert any(entry[0] == "entry" for entry in right.entries)
+
+    asyncio.run(exercise())
 
 
 def test_local_move_rechecks_source_and_destination_and_rejects_self_move(tmp_path):
