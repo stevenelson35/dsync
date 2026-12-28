@@ -34,6 +34,7 @@ from .tui_bulk_local_transfer import BulkLocalCopyScreen, BulkLocalMoveScreen
 from .tui_clone_copy import CloneCopyScreen
 from .tui_clone_directory import CloneDirectoryMoveScreen, CloneDirectoryQueueScreen, DirectoryMoveJobsScreen
 from .tui_clone_delete import CloneDeleteScreen
+from .tui_clone_directory_delete import CloneDirectoryDeleteScreen
 from .tui_clone_move import CloneMoveScreen
 from .tui_clone_quarantine import CloneQuarantineScreen, original_name, quarantine_name
 from .tui_clone_rename import CloneRenameScreen
@@ -192,6 +193,7 @@ class DirectoryPane(Vertical):
         with Horizontal(classes="pane-controls"):
             yield Button("Copy clone marks", classes="copy-marked-clones", compact=True, disabled=True)
             yield Button("Queue tree", classes="queue-clone-tree", compact=True, disabled=True)
+            yield Button("Delete clone tree...", classes="delete-clone-tree", compact=True, disabled=True)
         yield Static("Loading...", classes="directory-status")
         yield OptionList(classes="directory-entries", markup=False)
 
@@ -251,6 +253,7 @@ class DirectoryPane(Vertical):
         self.query_one(".delete-local", Button).disabled = True
         self.query_one(".quarantine-clones", Button).disabled = True
         self.query_one(".queue-clone-tree", Button).disabled = True
+        self.query_one(".delete-clone-tree", Button).disabled = True
         start = self.page * self.PAGE_SIZE
         visible = self.entries[start:start + self.PAGE_SIZE]
         options.add_options([
@@ -477,6 +480,9 @@ class DirectoryPane(Vertical):
             link or directory or self.set_name is None or original_name(name) is None
         )
         self.query_one(".queue-clone-tree", Button).disabled = link or not directory or self.set_name is None
+        self.query_one(".delete-clone-tree", Button).disabled = (
+            link or not directory or self.set_name is None or original_name(name) is None
+        )
 
     @on(Button.Pressed, ".queue-clone-tree")
     def queue_clone_tree(self) -> None:
@@ -493,6 +499,23 @@ class DirectoryPane(Vertical):
                 self.notify(f"Queued {count:,} files; review targets under Jobs.")
 
         self.app.push_screen(CloneDirectoryQueueScreen(self.registry_path, self.set_name, anchor), queued)
+
+    @on(Button.Pressed, ".delete-clone-tree")
+    def delete_clone_tree(self) -> None:
+        if self.current is None or self.selected_entry is None or self.set_name is None:
+            return
+        try:
+            anchor = rename_anchor(self.current, self.selected_entry)
+            screen = CloneDirectoryDeleteScreen(self.registry_path, self.set_name, anchor)
+        except CloneError as exc:
+            self.query_one(".directory-status", Static).update(Text(str(exc)))
+            return
+
+        def queued(deletion_id: str | None) -> None:
+            if deletion_id:
+                self.notify(f"Queued directory deletion {deletion_id[:8]}; review it under Deletions.")
+
+        self.app.push_screen(screen, queued)
 
     @on(Button.Pressed, ".rename-entry")
     def rename_entry(self) -> None:

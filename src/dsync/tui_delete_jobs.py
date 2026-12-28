@@ -1,11 +1,12 @@
 """Review and confirm journaled clone deletions."""
 
+import json
 import sqlite3
 import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Callable, Literal
 
 from rich.text import Text
 from textual import on, work
@@ -16,7 +17,7 @@ from textual.widgets import Button, Footer, Header, Input, OptionList, Static
 from textual.widgets.option_list import Option
 from textual.worker import get_current_worker
 
-from . import clone_delete, clone_queue
+from . import clone_delete, clone_directory_delete, clone_queue
 from .clones import CloneError, CloneRegistry
 
 
@@ -41,31 +42,65 @@ class DeletionPreview:
     digest: str
     cancelled: bool
     targets: tuple[DeletionTarget, ...]
+    is_directory: bool = False
 
 
-def _preview(registry: CloneRegistry, deletion_id: str) -> DeletionPreview:
-    job = clone_delete.describe_deletion(registry, deletion_id)
+def _preview(registry: CloneRegistry, deletion_id: str, is_directory: bool = False) -> DeletionPreview:
+    if is_directory:
+        job = clone_directory_delete.describe_directory_deletion(registry, deletion_id)
+        target_rows = clone_directory_delete.directory_deletion_targets(registry, job["id"])
+        size = sum(record[2] for record in
+                   (json.loads(line) for line in job["manifest"].splitlines() if line)
+                   if record[0] == "file")
+    else:
+        job = clone_delete.describe_deletion(registry, deletion_id)
+        target_rows = clone_delete.targets(registry, job["id"])
+        size = job["size"]
     targets = tuple(
         DeletionTarget(t["id"], t["drive_id"], t["drive_name"], t["member_path"], t["root"], t["status"])
-        for t in clone_delete.targets(registry, job["id"])
+        for t in target_rows
     )
     return DeletionPreview(
         job["id"], job["name"], job["path"], job["original_path"], job["staging_path"],
-        job["size"], job["digest"], bool(job["cancelled"]), targets,
+        size, job["digest"], bool(job["cancelled"]), targets, is_directory,
     )
 
 
 def _describe(preview: DeletionPreview) -> Text:
+    kind = "Directory deletion" if preview.is_directory else "Deletion"
     result = Text(
-        f"Deletion {preview.id}{' (cancelled)' if preview.cancelled else ''}\n"
+        f"{kind} {preview.id}{' (cancelled)' if preview.cancelled else ''}\n"
         f"{preview.set_name}: {preview.path}\nOriginal: {preview.original}\nStaged: {preview.staged}\n"
-        f"{preview.size:,} bytes; SHA-256 {preview.digest}\n\nTargets:\n"
+        f"{preview.size:,} file bytes; SHA-256 {preview.digest}\n\nTargets:\n"
     )
     for target in preview.targets:
         result.append(f"  {target.name or '(missing member)'} [{target.drive_id[:8]}]: {target.status}\n"
                       f"    {target.root or '(not mapped)'} / {target.member_path}\n"
                       f"    Target ID: {target.id}\n")
     return result
+
+
+def _apply_deletion(registry: CloneRegistry, preview: DeletionPreview,
+                    progress: Callable[[str], None], checkpoint: Callable[[], None]) -> int:
+    if preview.is_directory:
+        return clone_directory_delete.apply_directory_deletion(
+            registry, preview.id, progress=progress, checkpoint=checkpoint
+        )
+    return clone_delete.apply_deletion(registry, preview.id, progress=progress, checkpoint=checkpoint)
+
+
+def _cancel_deletion(registry: CloneRegistry, preview: DeletionPreview) -> None:
+    if preview.is_directory:
+        clone_directory_delete.cancel_directory_deletion(registry, preview.id)
+    else:
+        clone_delete.cancel_deletion(registry, preview.id)
+
+
+def _reconcile_deletion(registry: CloneRegistry, preview: DeletionPreview, target_id: str) -> None:
+    if preview.is_directory:
+        clone_directory_delete.reconcile_missing_directory_deletion(registry, preview.id, target_id)
+    else:
+        clone_delete.reconcile_missing(registry, preview.id, target_id)
 
 
 Action = Literal["apply", "cancel", "reconcile"]
@@ -103,18 +138,19 @@ class ConfirmDeletionScreen(ModalScreen[str | None]):
             with VerticalScroll(id="deletion-confirm-details"):
                 yield Static(_describe(self.preview))
                 if self.operation == "apply":
+                    targets = "directory trees" if self.preview.is_directory else "files"
                     yield Static(
-                        "IRREVERSIBLE: matching quarantined files on ALL available targets, including the "
+                        f"IRREVERSIBLE: matching quarantined {targets} on ALL available targets, including the "
                         "selected member, will be permanently deleted without a recycle bin."
                     )
                 elif self.operation == "cancel":
                     yield Static(
                         "Cancel remaining targets without restoring earlier deletions. Remaining members "
-                        "must be online and have no staging file."
+                        "must be online and have no staging entry."
                     )
                 else:
                     yield Static(
-                        "A missing file may have been deleted or moved. Inspect the target and all "
+                        "A missing entry may have been deleted or moved. Inspect the target and all "
                         "three names before recording your resolution; this does not prove deletion."
                     )
             if self.operation == "reconcile":
@@ -169,6 +205,7 @@ class ConfirmBulkDeletionScreen(ModalScreen[bool]):
             with VerticalScroll(id="bulk-deletion-confirm-details"):
                 yield Static(
                     "IRREVERSIBLE: applying these exact jobs permanently deletes matching quarantined files "
+                    "or directory trees "
                     "on their available targets, without a recycle bin. The batch stops at the first error; "
                     "earlier deletions remain. Jobs created after this preview are not included."
                 )
@@ -215,15 +252,16 @@ class DeletionJobsScreen(Screen):
     def __init__(self, registry_path: Path, set_name: str):
         super().__init__()
         self.registry_path, self.set_name = registry_path, set_name
-        self.jobs: list[tuple[str, str, int, bool]] = []
+        self.jobs: list[tuple[str, str, int, bool, bool]] = []
         self.preview: DeletionPreview | None = None
         self.selected_id: str | None = None
+        self.selected_is_directory = False
         self.running = False
         self.pause_requested = threading.Event()
 
     def compose(self) -> ComposeResult:
         yield Header()
-        yield Static(Text(f"Clone deletions: {self.set_name}"))
+        yield Static(Text(f"Clone deletion jobs: {self.set_name}"))
         with Horizontal(id="deletion-jobs-columns"):
             with Vertical(id="deletion-list-column"):
                 yield Static("Select a deletion")
@@ -262,8 +300,15 @@ class DeletionJobsScreen(Screen):
         try:
             registry = CloneRegistry(self.registry_path)
             try:
-                jobs = [(r["id"], r["path"], r["pending"] or 0, bool(r["cancelled"]))
-                        for r in clone_delete.deletions(registry) if r["name"] == self.set_name]
+                jobs = [
+                    (r["id"], r["path"], r["pending"] or 0, bool(r["cancelled"]), False)
+                    for r in clone_delete.deletions(registry) if r["name"] == self.set_name
+                ]
+                jobs.extend(
+                    (r["id"], r["path"], r["pending"] or 0, bool(r["cancelled"]), True)
+                    for r in clone_directory_delete.directory_deletions(registry)
+                    if r["name"] == self.set_name
+                )
             finally:
                 registry.close()
         except (CloneError, sqlite3.Error, OSError) as exc:
@@ -273,19 +318,21 @@ class DeletionJobsScreen(Screen):
         if not worker.is_cancelled:
             self.app.call_from_thread(self._show_jobs, jobs)
 
-    def _show_jobs(self, jobs: list[tuple[str, str, int, bool]]) -> None:
+    def _show_jobs(self, jobs: list[tuple[str, str, int, bool, bool]]) -> None:
         self.jobs = jobs
         self.query_one("#deletion-apply-all", Button).disabled = not any(
-            pending and not cancelled for _, _, pending, cancelled in jobs
+            pending and not cancelled for _, _, pending, cancelled, _ in jobs
         )
         options = self.query_one("#deletion-list", OptionList)
-        options.add_options([Option(Text(f"{path} ({'cancelled' if cancelled else f'{pending} pending'}) "
-                                         f"[{job_id[:8]}]"))
-                             for job_id, path, pending, cancelled in jobs])
+        options.add_options([
+            Option(Text(f"{'[directory] ' if is_directory else ''}{path} "
+                        f"({'cancelled' if cancelled else f'{pending} pending'}) [{job_id[:8]}]"))
+            for job_id, path, pending, cancelled, is_directory in jobs
+        ])
         if jobs:
             index = next((i for i, job in enumerate(jobs) if job[0] == self.selected_id), 0)
             options.highlighted = index
-            self.load_preview(jobs[index][0])
+            self.load_preview(jobs[index][0], jobs[index][4])
         else:
             self.selected_id = None
             self.query_one("#deletion-details", Static).update("No deletions in this clone set.")
@@ -293,22 +340,24 @@ class DeletionJobsScreen(Screen):
     @on(OptionList.OptionHighlighted, "#deletion-list")
     def select_job(self, event: OptionList.OptionHighlighted) -> None:
         if not self.running and event.option_index < len(self.jobs):
-            self.load_preview(self.jobs[event.option_index][0])
+            job = self.jobs[event.option_index]
+            self.load_preview(job[0], job[4])
 
-    def load_preview(self, deletion_id: str) -> None:
+    def load_preview(self, deletion_id: str, is_directory: bool = False) -> None:
         self.selected_id = deletion_id
+        self.selected_is_directory = is_directory
         self.preview = None
         for selector in ("#deletion-apply", "#deletion-cancel", "#deletion-reconcile"):
             self.query_one(selector, Button).disabled = True
-        self._read_preview(deletion_id)
+        self._read_preview(deletion_id, is_directory)
 
     @work(thread=True, exclusive=True, group="deletion-preview", exit_on_error=False)
-    def _read_preview(self, deletion_id: str) -> None:
+    def _read_preview(self, deletion_id: str, is_directory: bool) -> None:
         worker = get_current_worker()
         try:
             registry = CloneRegistry(self.registry_path)
             try:
-                preview = _preview(registry, deletion_id)
+                preview = _preview(registry, deletion_id, is_directory)
             finally:
                 registry.close()
         except (CloneError, sqlite3.Error, OSError) as exc:
@@ -319,7 +368,7 @@ class DeletionJobsScreen(Screen):
             self.app.call_from_thread(self._show_preview, preview)
 
     def _show_preview(self, preview: DeletionPreview) -> None:
-        if self.selected_id != preview.id or self.running:
+        if self.selected_id != preview.id or self.selected_is_directory != preview.is_directory or self.running:
             return
         self.preview = preview
         self.query_one("#deletion-details", Static).update(_describe(preview))
@@ -362,7 +411,7 @@ class DeletionJobsScreen(Screen):
 
     @on(Button.Pressed, "#deletion-apply-all")
     def apply_all(self) -> None:
-        if self.running or not any(pending and not cancelled for _, _, pending, cancelled in self.jobs):
+        if self.running or not any(pending and not cancelled for _, _, pending, cancelled, _ in self.jobs):
             return
         self.running = True
         self.pause_requested.clear()
@@ -380,8 +429,14 @@ class DeletionJobsScreen(Screen):
             try:
                 with clone_queue.job_lock(registry):
                     previews = tuple(
-                        _preview(registry, job["id"]) for job in clone_delete.deletions(registry)
-                        if job["name"] == self.set_name and job["pending"] and not job["cancelled"]
+                        [
+                            _preview(registry, job["id"]) for job in clone_delete.deletions(registry)
+                            if job["name"] == self.set_name and job["pending"] and not job["cancelled"]
+                        ] + [
+                            _preview(registry, job["id"], True)
+                            for job in clone_directory_delete.directory_deletions(registry)
+                            if job["name"] == self.set_name and job["pending"] and not job["cancelled"]
+                        ]
                     )
             finally:
                 registry.close()
@@ -434,16 +489,14 @@ class DeletionJobsScreen(Screen):
                 with clone_queue.job_lock(registry):
                     for current in previews:
                         checkpoint()
-                        if _preview(registry, current.id) != current:
+                        if _preview(registry, current.id, current.is_directory) != current:
                             raise CloneError("Deletion or mappings changed since preview; refresh and review again.")
                     for current in previews:
                         checkpoint()
-                        if _preview(registry, current.id) != current:
+                        if _preview(registry, current.id, current.is_directory) != current:
                             raise CloneError("Deletion or mappings changed since preview; refresh and review again.")
                         progress(f"Job {completed + 1}/{len(previews)}: {current.path}")
-                        pending_targets += clone_delete.apply_deletion(
-                            registry, current.id, progress=progress, checkpoint=checkpoint
-                        )
+                        pending_targets += _apply_deletion(registry, current, progress, checkpoint)
                         completed += 1
             finally:
                 registry.close()
@@ -486,19 +539,17 @@ class DeletionJobsScreen(Screen):
             registry = CloneRegistry(self.registry_path)
             try:
                 with clone_queue.job_lock(registry):
-                    if _preview(registry, preview.id) != preview:
+                    if _preview(registry, preview.id, preview.is_directory) != preview:
                         raise CloneError("Deletion or mappings changed since preview; refresh and review again.")
                     if action == "apply":
-                        remaining = clone_delete.apply_deletion(
-                            registry, preview.id, progress=progress, checkpoint=checkpoint
-                        )
+                        remaining = _apply_deletion(registry, preview, progress, checkpoint)
                         result = (f"{remaining} target(s) remain pending; inspect and retry."
                                   if remaining else "All targets resolved.")
                     elif action == "cancel":
-                        clone_delete.cancel_deletion(registry, preview.id)
+                        _cancel_deletion(registry, preview)
                         result = "Remaining targets cancelled; no files were changed."
                     else:
-                        clone_delete.reconcile_missing(registry, preview.id, target)
+                        _reconcile_deletion(registry, preview, target)
                         result = "Target recorded as resolved; no files were changed."
             finally:
                 registry.close()

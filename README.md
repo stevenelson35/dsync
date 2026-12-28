@@ -328,8 +328,8 @@ be resolved first. Interrupted source and target renames can be resumed under **
 
 For clone directories, **Quarantine clones** and **Restore clones** use the directory-move journal
 instead. The selected tree is renamed first; separately review and confirm matching trees under
-**Directory moves**. Empty directories are retained. Nothing is deleted, and permanent propagated
-directory deletion is available through the CLI.
+**Directory moves**. Empty directories are retained; these move operations do not delete data.
+Permanent propagated directory deletion can be queued from the browser or CLI.
 
 To permanently delete a quarantined regular file, select it and choose **Delete...**. Review the
 exact path and type `DELETE` to confirm. This removes only the selected copy, with no recycle bin
@@ -384,6 +384,10 @@ uv run dsync clones directory-delete-queue SET MEMBER_NUMBER RELATIVE_QUARANTINE
 uv run dsync clones directory-delete-list
 uv run dsync clones directory-delete-apply DIRECTORY_DELETION_ID
 ```
+
+In the browser, select a quarantined directory and choose **Delete clone tree...**. Type `QUEUE`
+to create the job without changing files. The Deletions screen lists file and directory jobs
+together and provides the same separately confirmed apply, cancel, and reconcile actions.
 
 The CLI requires typing `DELETE` before applying. Every available target must have the exact
 queued tree manifest; changed content, symlinks, special files, mount points, or a recreated
