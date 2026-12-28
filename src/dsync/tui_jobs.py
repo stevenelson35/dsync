@@ -124,6 +124,49 @@ class ConfirmApplyScreen(ModalScreen[bool]):
         self.dismiss(False)
 
 
+class ConfirmBulkApplyScreen(ModalScreen[bool]):
+    BINDINGS = [("escape", "cancel", "Cancel")]
+    DEFAULT_CSS = """
+    ConfirmBulkApplyScreen { align: center middle; }
+    ConfirmBulkApplyScreen #bulk-apply-dialog {
+        width: 90%; max-width: 100; height: 80%; max-height: 28;
+        background: $surface; border: solid $primary; padding: 1 2;
+    }
+    ConfirmBulkApplyScreen #bulk-apply-preview { height: 1fr; }
+    ConfirmBulkApplyScreen #bulk-apply-actions { height: auto; }
+    ConfirmBulkApplyScreen #bulk-apply-actions Button { margin-right: 1; }
+    """
+
+    def __init__(self, previews: tuple[JobPreview, ...]):
+        super().__init__()
+        self.previews = previews
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="bulk-apply-dialog"):
+            yield Static(Text(f"Review {len(self.previews):,} pending job(s) before copying"))
+            with VerticalScroll(id="bulk-apply-preview"):
+                yield Static(
+                    "Only the jobs shown below will be applied. Different files are not overwritten. "
+                    "Offline targets remain pending. The batch stops at the first error; earlier copies remain."
+                )
+                details = Text()
+                for preview in self.previews:
+                    details.append_text(_describe(preview, pending_only=True))
+                    details.append("\n")
+                yield Static(details, id="bulk-apply-details")
+            with Horizontal(id="bulk-apply-actions"):
+                yield Button("Copy jobs", id="confirm-bulk-apply", variant="warning")
+                yield Button("Cancel", id="cancel-bulk-apply")
+
+    @on(Button.Pressed, "#confirm-bulk-apply")
+    def confirm(self) -> None:
+        self.dismiss(True)
+
+    @on(Button.Pressed, "#cancel-bulk-apply")
+    def action_cancel(self) -> None:
+        self.dismiss(False)
+
+
 class JobCancelled(Exception):
     pass
 
@@ -138,8 +181,8 @@ class JobsScreen(Screen):
     }
     JobsScreen #jobs-list, JobsScreen #job-details-scroll { height: 1fr; }
     JobsScreen #job-status { height: auto; max-height: 7; overflow-y: auto; }
-    JobsScreen #job-actions { height: auto; }
-    JobsScreen #job-actions Button { min-width: 1; margin-right: 1; }
+    JobsScreen #job-actions, JobsScreen #job-bulk-actions { height: auto; }
+    JobsScreen #job-actions Button, JobsScreen #job-bulk-actions Button { min-width: 1; margin-right: 1; }
     """
 
     def __init__(self, registry_path: Path, set_name: str):
@@ -167,6 +210,8 @@ class JobsScreen(Screen):
                     yield Button("Apply", id="job-apply", compact=True, disabled=True)
                     yield Button("Refresh", id="job-refresh", compact=True)
                     yield Button("Back", id="job-back", compact=True)
+                with Horizontal(id="job-bulk-actions"):
+                    yield Button("Apply pending jobs", id="job-apply-pending", compact=True, disabled=True)
         yield Footer()
 
     def on_mount(self) -> None:
@@ -176,6 +221,7 @@ class JobsScreen(Screen):
         self.preview = None
         self.jobs = []
         self.query_one("#job-apply", Button).disabled = True
+        self.query_one("#job-apply-pending", Button).disabled = True
         self.query_one("#jobs-list", OptionList).clear_options()
         self.query_one("#job-details", Static).update("Loading jobs...")
         self._read_jobs()
@@ -205,6 +251,7 @@ class JobsScreen(Screen):
 
     def _show_jobs(self, jobs: list[JobSummary]) -> None:
         self.jobs = jobs
+        self.query_one("#job-apply-pending", Button).disabled = not any(item.pending for item in jobs)
         options = self.query_one("#jobs-list", OptionList)
         options.add_options([
             Option(Text(f"{item.path}  ({item.pending}/{item.targets} pending) [{item.job_id[:8]}]"))
@@ -267,12 +314,110 @@ class JobsScreen(Screen):
         def confirmed(accept: bool) -> None:
             if accept:
                 self.applying = True
-                for selector in ("#jobs-list", "#job-apply", "#job-refresh", "#job-back"):
+                for selector in ("#jobs-list", "#job-apply", "#job-apply-pending", "#job-refresh", "#job-back"):
                     self.query_one(selector).disabled = True
                 self._status("Preparing to copy...")
                 self._apply(preview)
 
         self.app.push_screen(ConfirmApplyScreen(preview), confirmed)
+
+    @on(Button.Pressed, "#job-apply-pending")
+    def apply_pending(self) -> None:
+        if self.applying or not any(job.pending for job in self.jobs):
+            return
+        self.applying = True
+        for selector in ("#jobs-list", "#job-apply", "#job-apply-pending", "#job-refresh", "#job-back"):
+            self.query_one(selector).disabled = True
+        self._status("Preparing pending jobs for review...")
+        self._prepare_bulk()
+
+    @work(thread=True, exclusive=True, group="apply-job", exit_on_error=False)
+    def _prepare_bulk(self) -> None:
+        worker = get_current_worker()
+        try:
+            registry = CloneRegistry(self.registry_path)
+            try:
+                with clone_queue.job_lock(registry):
+                    clone_set = registry.get_set(self.set_name)
+                    jobs = [row for row in clone_queue.jobs(registry) if row["name"] == self.set_name]
+                    count = registry.conn.execute(
+                        "SELECT COUNT(*) FROM clone_jobs WHERE set_id=?", (clone_set["id"],)
+                    ).fetchone()[0]
+                    if count != len(jobs):
+                        raise CloneError("Some jobs have missing source members or targets; review the registry.")
+                    previews = []
+                    for job in jobs:
+                        if worker.is_cancelled:
+                            return
+                        if job["pending"]:
+                            previews.append(_preview(registry, job["id"]))
+            finally:
+                registry.close()
+        except (CloneError, sqlite3.Error, OSError) as exc:
+            if not worker.is_cancelled:
+                self.app.call_from_thread(self._finished, f"Could not prepare jobs: {exc}")
+            return
+        if not worker.is_cancelled:
+            if previews:
+                self.app.call_from_thread(self._confirm_bulk, tuple(previews))
+            else:
+                self.app.call_from_thread(self._finished, "No pending jobs.")
+
+    def _confirm_bulk(self, previews: tuple[JobPreview, ...]) -> None:
+        def confirmed(accept: bool) -> None:
+            if accept:
+                self._status("Preparing to copy reviewed jobs...")
+                self._apply_bulk(previews)
+            else:
+                self._finished("No jobs applied.")
+
+        self.app.push_screen(ConfirmBulkApplyScreen(previews), confirmed)
+
+    @work(thread=True, exclusive=True, group="apply-job", exit_on_error=False)
+    def _apply_bulk(self, previews: tuple[JobPreview, ...]) -> None:
+        worker = get_current_worker()
+        messages: deque[str] = deque(maxlen=4)
+        finished = 0
+        pending_jobs = 0
+        pending_targets = 0
+        current: JobPreview | None = None
+
+        def progress(message: str) -> None:
+            if worker.is_cancelled:
+                raise JobCancelled()
+            messages.append(message)
+            self.app.call_from_thread(self._status, "\n".join(messages))
+
+        try:
+            registry = CloneRegistry(self.registry_path)
+            try:
+                with clone_queue.job_lock(registry):
+                    for current in previews:
+                        if worker.is_cancelled:
+                            raise JobCancelled()
+                        if _preview(registry, current.job_id) != current:
+                            raise CloneError("Job or mappings changed since preview; refresh and review again.")
+                    for current in previews:
+                        if _preview(registry, current.job_id) != current:
+                            raise CloneError("Job or mappings changed since preview; refresh and review again.")
+                        progress(f"Job {finished + 1}/{len(previews)}: {current.path}")
+                        remaining = clone_queue.apply_job(registry, current.job_id, progress=progress)
+                        finished += 1
+                        pending_jobs += bool(remaining)
+                        pending_targets += remaining
+            finally:
+                registry.close()
+            result = (f"Processed {finished}/{len(previews)} job(s); "
+                      f"{pending_jobs} job(s) have {pending_targets} pending target(s).")
+        except JobCancelled:
+            return
+        except (CloneError, sqlite3.Error, OSError) as exc:
+            job = f" at {current.path} [{current.job_id}]" if current is not None else ""
+            result = (f"Stopped after {finished}/{len(previews)} job(s){job}: {exc}. "
+                      f"Earlier jobs have {pending_targets} pending target(s). "
+                      "The current job may have partially copied; review remaining jobs.")
+        if not worker.is_cancelled:
+            self.app.call_from_thread(self._finished, "\n".join([*messages, result]))
 
     @work(thread=True, exclusive=True, group="apply-job", exit_on_error=False)
     def _apply(self, preview: JobPreview) -> None:
@@ -317,6 +462,7 @@ class JobsScreen(Screen):
     def _error(self, message: str) -> None:
         self.preview = None
         self.query_one("#job-apply", Button).disabled = True
+        self.query_one("#job-apply-pending", Button).disabled = True
         self.query_one("#job-details", Static).update(Text(f"Cannot load job: {message}"))
 
     @on(Button.Pressed, "#job-refresh")

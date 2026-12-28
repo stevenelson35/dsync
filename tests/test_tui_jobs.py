@@ -7,7 +7,7 @@ from dsync import clone_copy, clone_queue, clone_rename
 from dsync.clones import CloneRegistry
 from dsync.inventory import initialize
 from dsync.tui import DsyncApp
-from dsync.tui_jobs import ConfirmApplyScreen, JobsScreen
+from dsync.tui_jobs import ConfirmApplyScreen, ConfirmBulkApplyScreen, JobsScreen
 from dsync.tui_copy_jobs import ConfirmCopyResumeScreen, CopyJobsScreen
 from dsync.tui_rename_jobs import ConfirmRenameJobScreen, RenameJobsScreen
 
@@ -46,6 +46,201 @@ async def confirm_apply(app, pilot):
     await pilot.pause()
     await app.workers.wait_for_complete()
     await pilot.pause()
+
+
+async def open_bulk_apply(app, pilot):
+    await pilot.click("#job-apply-pending")
+    await app.workers.wait_for_complete()
+    await pilot.pause()
+    assert isinstance(app.screen, ConfirmBulkApplyScreen)
+
+
+async def confirm_bulk_apply(app, pilot):
+    await pilot.click("#confirm-bulk-apply")
+    await app.workers.wait_for_complete()
+    await pilot.pause()
+    await app.workers.wait_for_complete()
+    await pilot.pause()
+
+
+@pytest.mark.parametrize("size", [(80, 24), (120, 40)])
+def test_bulk_apply_previews_exact_jobs_and_requires_confirmation(queued_job, size):
+    registry_path, roots, first_id = queued_job
+    (roots[0] / "second.jpg").write_bytes(b"second")
+    (roots[0] / "finished.jpg").write_bytes(b"finished")
+    registry = CloneRegistry(registry_path)
+    second_id = clone_queue.add_file(registry, "Photos", 1, "second.jpg")
+    finished_id = clone_queue.add_file(registry, "Photos", 1, "finished.jpg")
+    assert clone_queue.apply_job(registry, finished_id) == 0
+    registry.close()
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=size) as pilot:
+            await open_jobs(app, pilot)
+            await open_bulk_apply(app, pilot)
+            assert [preview.job_id for preview in app.screen.previews] == [first_id, second_id]
+            assert all(len(preview.targets) == 2 for preview in app.screen.previews)
+            details = str(app.screen.query_one("#bulk-apply-details", Static).content)
+            assert all(value in details for value in (first_id, second_id, "file.jpg", "second.jpg", str(roots[1])))
+            await pilot.press("escape")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert not (roots[1] / "file.jpg").exists()
+            assert not (roots[1] / "second.jpg").exists()
+            await pilot.pause(0.25)
+            await open_bulk_apply(app, pilot)
+            (roots[0] / "later.jpg").write_bytes(b"later")
+            registry = CloneRegistry(registry_path)
+            later_id = clone_queue.add_file(registry, "Photos", 1, "later.jpg")
+            registry.close()
+            assert later_id not in [preview.job_id for preview in app.screen.previews]
+            await confirm_bulk_apply(app, pilot)
+            assert "Processed 2/2" in str(app.screen.query_one("#job-status", Static).content)
+            for root in roots[1:]:
+                assert (root / "file.jpg").read_bytes() == b"photo data"
+                assert (root / "second.jpg").read_bytes() == b"second"
+                assert not (root / "later.jpg").exists()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("change", ["mapping", "second-job"])
+def test_bulk_apply_rechecks_all_jobs_before_copying(queued_job, tmp_path, change):
+    registry_path, roots, _ = queued_job
+    (roots[0] / "second.jpg").write_bytes(b"second")
+    registry = CloneRegistry(registry_path)
+    second_id = clone_queue.add_file(registry, "Photos", 1, "second.jpg")
+    registry.close()
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await open_jobs(app, pilot)
+            await open_bulk_apply(app, pilot)
+            registry = CloneRegistry(registry_path)
+            if change == "mapping":
+                moved = tmp_path / "moved-b"
+                roots[1].rename(moved)
+                registry.map_drive(moved)
+            else:
+                moved = roots[1]
+                with registry.conn:
+                    registry.conn.execute("UPDATE clone_jobs SET digest=? WHERE id=?", ("0" * 64, second_id))
+            registry.close()
+            await confirm_bulk_apply(app, pilot)
+            status = str(app.screen.query_one("#job-status", Static).content)
+            assert "Stopped after 0/2" in status and "mappings changed" in status
+            assert not (moved / "file.jpg").exists()
+            assert not (roots[2] / "file.jpg").exists()
+            assert not (roots[2] / "second.jpg").exists()
+
+    asyncio.run(exercise())
+
+
+def test_bulk_apply_stops_at_conflict_and_keeps_earlier_progress(queued_job):
+    registry_path, roots, first_id = queued_job
+    registry = CloneRegistry(registry_path)
+    for name in ("second.jpg", "third.jpg"):
+        (roots[0] / name).write_bytes(name.encode())
+        clone_queue.add_file(registry, "Photos", 1, name)
+    registry.close()
+    (roots[1] / "second.jpg").write_bytes(b"keep")
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await open_jobs(app, pilot)
+            await open_bulk_apply(app, pilot)
+            await confirm_bulk_apply(app, pilot)
+            status = str(app.screen.query_one("#job-status", Static).content)
+            assert "Stopped after 1/3" in status and "different contents" in status
+            assert (roots[1] / "file.jpg").read_bytes() == b"photo data"
+            assert (roots[2] / "file.jpg").read_bytes() == b"photo data"
+            assert (roots[1] / "second.jpg").read_bytes() == b"keep"
+            assert not (roots[2] / "second.jpg").exists()
+            assert not (roots[1] / "third.jpg").exists()
+
+    asyncio.run(exercise())
+    registry = CloneRegistry(registry_path)
+    try:
+        jobs = clone_queue.jobs(registry)
+        assert jobs[0]["id"] == first_id
+        assert [job["pending"] for job in jobs] == [0, 2, 2]
+    finally:
+        registry.close()
+
+
+def test_bulk_apply_reports_partial_job_and_can_retry(queued_job, monkeypatch):
+    registry_path, roots, first_id = queued_job
+    (roots[0] / "second.jpg").write_bytes(b"second")
+    registry = CloneRegistry(registry_path)
+    second_id = clone_queue.add_file(registry, "Photos", 1, "second.jpg")
+    registry.close()
+    copy_verified = clone_queue._copy_verified
+    second_targets = 0
+
+    def interrupt(source, *args, **kwargs):
+        nonlocal second_targets
+        if source.name == "second.jpg":
+            second_targets += 1
+            if second_targets == 2:
+                raise OSError("simulated interruption")
+        return copy_verified(source, *args, **kwargs)
+
+    monkeypatch.setattr(clone_queue, "_copy_verified", interrupt)
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await open_jobs(app, pilot)
+            await open_bulk_apply(app, pilot)
+            await confirm_bulk_apply(app, pilot)
+            status = str(app.screen.query_one("#job-status", Static).content)
+            assert "Stopped after 1/2" in status and "may have partially copied" in status
+            assert (roots[1] / "second.jpg").read_bytes() == b"second"
+            assert not (roots[2] / "second.jpg").exists()
+            registry = CloneRegistry(registry_path)
+            try:
+                assert all(t["status"] == "completed" for t in clone_queue.targets(registry, first_id))
+                assert [t["status"] for t in clone_queue.targets(registry, second_id)] == ["completed", "pending"]
+            finally:
+                registry.close()
+            monkeypatch.setattr(clone_queue, "_copy_verified", copy_verified)
+            await pilot.pause(0.25)
+            await open_bulk_apply(app, pilot)
+            assert [preview.job_id for preview in app.screen.previews] == [second_id]
+            await confirm_bulk_apply(app, pilot)
+            assert (roots[2] / "second.jpg").read_bytes() == b"second"
+
+    asyncio.run(exercise())
+
+
+def test_bulk_apply_leaves_offline_targets_pending_and_can_retry(queued_job, tmp_path):
+    registry_path, roots, _ = queued_job
+    (roots[0] / "second.jpg").write_bytes(b"second")
+    registry = CloneRegistry(registry_path)
+    clone_queue.add_file(registry, "Photos", 1, "second.jpg")
+    registry.close()
+    roots[2].rename(tmp_path / "offline")
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await open_jobs(app, pilot)
+            await open_bulk_apply(app, pilot)
+            await confirm_bulk_apply(app, pilot)
+            status = str(app.screen.query_one("#job-status", Static).content)
+            assert "2 job(s) have 2 pending target(s)" in status
+            assert (roots[1] / "file.jpg").exists() and (roots[1] / "second.jpg").exists()
+            (tmp_path / "offline").rename(roots[2])
+            await pilot.pause(0.25)
+            await open_bulk_apply(app, pilot)
+            await confirm_bulk_apply(app, pilot)
+            assert "0 job(s) have 0 pending target(s)" in str(app.screen.query_one("#job-status", Static).content)
+            assert (roots[2] / "file.jpg").exists() and (roots[2] / "second.jpg").exists()
+
+    asyncio.run(exercise())
 
 
 def test_jobs_preview_confirm_and_resume_offline_target(queued_job, tmp_path):

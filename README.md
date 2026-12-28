@@ -145,6 +145,9 @@ Select **Jobs** on the dashboard to review and apply jobs, or use
 `dsync clones queue-apply <job-id>`. Applying requires a separate confirmation showing the source
 and pending targets. Conflicting destinations are not overwritten; offline targets remain pending.
 Interrupted jobs can be retried. Directory differences cannot be queued this way.
+In **Jobs**, **Apply pending jobs** previews every currently pending propagation job and its targets
+for one confirmation. Only the jobs shown are applied. The batch stops on the first error; earlier
+copies and any partial progress remain, while offline targets stay pending for a later retry.
 
 The browser can create a directory tree after preview and confirmation. It creates directories only
 in the selected location; they are not automatically queued for other clones. Existing final
@@ -311,7 +314,7 @@ snapshot contains moves; older versions reject those jobs. Imported targets star
 confirmation. Reimporting does not reset local completion. Snapshots do not synchronize automatically;
 keep the live database local and do not operate on the same drives from multiple computers at once.
 
-Bulk operations are not implemented in the TUI yet.
+Bulk application currently covers propagation jobs, not moves, renames, or deletion.
 
 ## Verify
 
