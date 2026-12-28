@@ -172,6 +172,16 @@ directories cannot be renamed. Safe renaming requires Linux or WSL and
 filesystem support for atomic no-replace renames and directory fsync. Avoid changing files or
 remounting drives during these operations.
 
+For a regular file in the selected clone set, **Quarantine** previews and renames only that
+copy to a hidden sibling whose name preserves its original filename. It does not delete the file,
+free space, change other members, or create a propagation job. Select the quarantined file in
+the browser and choose **Restore** to preview a rename back to its original name; an existing
+destination is never overwritten. Quarantined files remain visible in dsync comparisons, and
+missing-copy suggestions can still propose restoring the original from another member.
+Pending conflicting jobs block both actions. A filename that is too long to preserve is rejected.
+If the operation is interrupted, check both displayed names before retrying; the quarantine name
+itself retains the original name. This is not deletion or deletion propagation.
+
 To copy a regular file into a clone, select it in one pane, open the destination directory in the
 other pane, and choose **Copy to other pane**. The destination must be inside a member of the
 selected clone set. Review and confirm the copy; the source remains in place and propagation is

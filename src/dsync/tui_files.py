@@ -123,11 +123,15 @@ def _intersects(left: Path, right: Path) -> bool:
     return left == right or left in right.parents or right in left.parents
 
 
-def _check_local_rename(registry: CloneRegistry, source: Path, is_directory: bool) -> None:
+def _check_registry_path(registry: CloneRegistry, source: Path, is_directory: bool) -> None:
     db_path = Path(registry.conn.execute("PRAGMA database_list").fetchone()["file"]).resolve()
     protected = [db_path, *(Path(str(db_path) + suffix) for suffix in ("-wal", "-shm", "-journal", ".jobs.lock"))]
     if any(source == path or (is_directory and source in path.parents) for path in protected):
         raise CloneError("Cannot rename the active dsync registry, its lock files, or their parent directories.")
+
+
+def _check_local_rename(registry: CloneRegistry, source: Path, is_directory: bool) -> None:
+    _check_registry_path(registry, source, is_directory)
     rows = registry.conn.execute(
         """SELECT m.drive_id, m.relative_path, p.root FROM members m
            LEFT JOIN mounts p ON p.drive_id=m.drive_id"""

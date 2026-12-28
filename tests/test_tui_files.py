@@ -1,4 +1,5 @@
 import asyncio
+import os
 
 import pytest
 from textual.widgets import Input, Static
@@ -12,6 +13,10 @@ from dsync.tui import BrowserScreen, DirectoryPane, DsyncApp
 from dsync.tui_clone_rename import CloneRenameScreen
 from dsync.tui_clone_copy import CloneCopyScreen
 from dsync.tui_clone_move import CloneMoveScreen
+from dsync.tui_clone_quarantine import (
+    CloneQuarantineScreen, _rename_local_clone, original_name, quarantine_name,
+)
+from dsync.tui_clone_rename import _preview
 from dsync.tui_files import create_directory, directory_anchor, directory_parts, rename_anchor, rename_local
 
 
@@ -538,6 +543,162 @@ def test_browser_clone_rename_previews_then_queues_targets(tmp_path):
     assert clone_rename.renames(registry)[0]["status"] == "queued"
     assert clone_rename.targets(registry, clone_rename.renames(registry)[0]["id"])[0]["status"] == "pending"
     registry.close()
+
+
+@pytest.mark.parametrize("size", [(80, 24), (120, 40)])
+def test_browser_quarantine_and_restore_only_selected_copy(browser_move_environment, size, tmp_path):
+    registry_path, roots = browser_move_environment
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=size) as pilot:
+            await pilot.click("#browse")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            pane = list(app.screen.query(DirectoryPane))[0]
+            pane.query_one(".directory-entries").highlighted = next(
+                i for i, entry in enumerate(pane.entries) if entry[0] == "photo.jpg"
+            )
+            await pilot.pause()
+            await pilot.click(pane.query_one(".quarantine-entry"))
+            assert isinstance(app.screen, CloneQuarantineScreen)
+            assert "does not delete" in str(app.screen.query_one("#quarantine-warning", Static).content)
+            assert str(roots[0] / "photo.jpg") in str(app.screen.query_one("#quarantine-details", Static).content)
+            assert (roots[0] / "photo.jpg").exists()
+            await pilot.press("escape")
+            assert (roots[0] / "photo.jpg").exists()
+            await pilot.click(pane.query_one(".quarantine-entry"))
+            await pilot.click("#quarantine-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            hidden = next(path for path in roots[0].iterdir() if original_name(path.name) == "photo.jpg")
+            assert hidden.read_bytes() == b"photo data"
+            assert (roots[1] / "photo.jpg").read_bytes() == b"photo data"
+            assert not (roots[0] / "photo.jpg").exists()
+            roots[1].rename(tmp_path / "offline")
+            pane.query_one(".directory-entries").highlighted = next(
+                i for i, entry in enumerate(pane.entries) if entry[0] == hidden.name
+            )
+            await pilot.pause()
+            assert str(pane.query_one(".quarantine-entry").label) == "Restore"
+            await pilot.click(pane.query_one(".quarantine-entry"))
+            await pilot.click("#quarantine-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert (roots[0] / "photo.jpg").read_bytes() == b"photo data"
+            assert not hidden.exists()
+
+    asyncio.run(exercise())
+    registry = CloneRegistry(registry_path)
+    try:
+        assert clone_rename.renames(registry) == []
+        assert clone_queue.jobs(registry) == []
+    finally:
+        registry.close()
+
+
+@pytest.mark.parametrize("change", ["source", "symlink", "destination", "pending"])
+def test_quarantine_rechecks_before_changing_file(browser_move_environment, change):
+    registry_path, roots = browser_move_environment
+    registry = CloneRegistry(registry_path)
+    try:
+        anchor = rename_anchor(roots[0], "photo.jpg")
+        name = quarantine_name(anchor)
+        preview = _preview(registry, "Photos", anchor, name)
+        if change == "source":
+            (roots[0] / "photo.jpg").write_bytes(b"changed")
+        elif change == "symlink":
+            (roots[0] / "photo.jpg").unlink()
+            (roots[0] / "photo.jpg").symlink_to(roots[1] / "photo.jpg")
+        elif change == "destination":
+            (roots[0] / name).write_bytes(b"keep")
+        else:
+            clone_queue.add_file(registry, "Photos", 1, "photo.jpg")
+        with clone_queue.job_lock(registry), pytest.raises(CloneError):
+            _rename_local_clone(registry, "Photos", anchor, preview, lambda: None)
+        assert (roots[0] / "photo.jpg").exists()
+        if change == "destination":
+            assert (roots[0] / name).read_bytes() == b"keep"
+        if change == "symlink":
+            assert (roots[1] / "photo.jpg").read_bytes() == b"photo data"
+    finally:
+        registry.close()
+
+
+def test_quarantine_failure_after_rename_can_be_restored(browser_move_environment, monkeypatch):
+    registry_path, roots = browser_move_environment
+    registry = CloneRegistry(registry_path)
+    anchor = rename_anchor(roots[0], "photo.jpg")
+    name = quarantine_name(anchor)
+    preview = _preview(registry, "Photos", anchor, name)
+    fsync = os.fsync
+
+    def fail_fsync(fd):
+        raise OSError("simulated failure")
+
+    try:
+        monkeypatch.setattr("dsync.tui_clone_quarantine.os.fsync", fail_fsync)
+        with clone_queue.job_lock(registry), pytest.raises(CloneError, match="may have completed"):
+            _rename_local_clone(registry, "Photos", anchor, preview, lambda: None)
+        assert (roots[0] / name).read_bytes() == b"photo data"
+        monkeypatch.setattr("dsync.tui_clone_quarantine.os.fsync", fsync)
+        anchor = rename_anchor(roots[0], name)
+        assert original_name(name) == "photo.jpg"
+        preview = _preview(registry, "Photos", anchor, "photo.jpg")
+        with clone_queue.job_lock(registry):
+            _rename_local_clone(registry, "Photos", anchor, preview, lambda: None)
+        assert (roots[0] / "photo.jpg").read_bytes() == b"photo data"
+    finally:
+        registry.close()
+
+
+def test_quarantine_refuses_long_names_and_invalid_restore_names(browser_move_environment):
+    _, roots = browser_move_environment
+    name = "a" * 230
+    (roots[0] / name).write_text("contents")
+    with pytest.raises(CloneError, match="too long"):
+        quarantine_name(rename_anchor(roots[0], name))
+    assert original_name(".dsync-quarantine-" + "0" * 32 + "--..") is None
+    assert original_name(".dsync-quarantine-" + "0" * 32 + "--.dsync") is None
+
+
+def test_restore_never_overwrites_a_recreated_original(browser_move_environment):
+    registry_path, roots = browser_move_environment
+    registry = CloneRegistry(registry_path)
+    try:
+        anchor = rename_anchor(roots[0], "photo.jpg")
+        name = quarantine_name(anchor)
+        preview = _preview(registry, "Photos", anchor, name)
+        with clone_queue.job_lock(registry):
+            _rename_local_clone(registry, "Photos", anchor, preview, lambda: None)
+        (roots[0] / "photo.jpg").write_bytes(b"new original")
+        with pytest.raises(CloneError, match="already exists"):
+            _preview(registry, "Photos", rename_anchor(roots[0], name), "photo.jpg")
+        assert (roots[0] / name).read_bytes() == b"photo data"
+        assert (roots[0] / "photo.jpg").read_bytes() == b"new original"
+    finally:
+        registry.close()
+
+
+def test_quarantine_cannot_rename_active_registry(tmp_path):
+    roots = [tmp_path / "a", tmp_path / "b"]
+    for root in roots:
+        root.mkdir()
+        initialize(root, root.name)
+    registry = CloneRegistry(roots[0] / "state.sqlite3")
+    try:
+        registry.create("Photos")
+        for root in roots:
+            registry.add_member("Photos", root, root)
+        clone_rename._schema(registry)
+        anchor = rename_anchor(roots[0], "state.sqlite3")
+        name = quarantine_name(anchor)
+        preview = _preview(registry, "Photos", anchor, name)
+        with clone_queue.job_lock(registry), pytest.raises(CloneError, match="active dsync registry"):
+            _rename_local_clone(registry, "Photos", anchor, preview, lambda: None)
+        assert (roots[0] / "state.sqlite3").exists()
+    finally:
+        registry.close()
 
 
 def test_browser_clone_rename_refuses_changed_membership(tmp_path):
