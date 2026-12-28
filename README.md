@@ -225,6 +225,14 @@ paths; the entry may still exist under the staging name, or deletion may already
 Clone paths, the registry, pending copy sources, and directory paths that cannot be checked safely
 remain protected. Avoid changing files or directories during deletion.
 
+For several unrelated local files or empty directories, use **Mark** and **Delete marked** to
+review every original and staging path, then type `DELETE` to confirm permanent deletion. The
+entire selection is checked before confirmation and again before deletion starts, and each entry
+is rechecked before it is deleted. Nonempty directories are refused; deletion is not recursive.
+The batch stops at the first error without undoing earlier deletions. Successfully deleted entries
+are unmarked; inspect the reported original and staging paths for a failed entry before retrying.
+This local-only batch creates no clone job and is not journaled or resumable.
+
 For a regular file in the selected clone set, **Quarantine** previews and renames only that
 copy to a hidden sibling whose name preserves its original filename. It does not delete the file,
 free space, change other members, or create a propagation job. Select the quarantined file in

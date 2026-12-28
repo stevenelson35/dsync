@@ -15,6 +15,7 @@ from dsync.cli import app as cli_app
 from dsync.clones import CloneError, CloneRegistry
 from dsync.inventory import initialize
 from dsync.tui import BrowserScreen, DirectoryPane, DsyncApp
+from dsync.tui_bulk_local_delete import BulkLocalDeleteScreen, _validate_batch as _validate_delete_batch
 from dsync.tui_bulk_local_transfer import BulkLocalCopyScreen, BulkLocalMoveScreen, _validate_batch
 from dsync.tui_clone_rename import CloneRenameScreen
 from dsync.tui_clone_copy import CloneCopyScreen
@@ -673,6 +674,209 @@ def test_browser_local_delete_requires_confirmation(tmp_path, monkeypatch, size,
             assert not any(item[0] == "entry" for item in left.entries)
 
     asyncio.run(exercise())
+
+
+async def open_marked_local_delete(app, pilot, names):
+    await pilot.click("#browse")
+    await app.workers.wait_for_complete()
+    await pilot.pause()
+    pane = list(app.screen.query(DirectoryPane))[0]
+    for name in names:
+        pane.query_one(".directory-entries").highlighted = next(
+            i for i, item in enumerate(pane.entries) if item[0] == name
+        )
+        await pilot.pause()
+        await pilot.click(pane.query_one(".mark-entry"))
+        await pilot.pause(0.25)
+    await pilot.click(pane.query_one(".delete-marked"))
+    await app.workers.wait_for_complete()
+    await pilot.pause()
+    assert isinstance(app.screen, BulkLocalDeleteScreen)
+    return pane
+
+
+@pytest.mark.parametrize("size", [(80, 24), (120, 40)])
+def test_bulk_local_delete_requires_confirmation_and_deletes_only_marked(tmp_path, monkeypatch, size):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "file").write_text("contents")
+    (source / "folder").mkdir()
+    (source / "keep").write_text("keep")
+    monkeypatch.setenv("HOME", str(source))
+
+    async def exercise():
+        app = DsyncApp(tmp_path / "state.sqlite3")
+        async with app.run_test(size=size) as pilot:
+            pane = await open_marked_local_delete(app, pilot, ("file", "folder"))
+            assert pane.query_one(".directory-entries").region.height > 0
+            details = str(app.screen.query_one("#bulk-local-delete-details", Static).content)
+            for anchor, stage in app.screen.entries:
+                assert str(source / anchor.name) in details and str(source / stage) in details
+            assert app.screen.query_one("#bulk-local-delete-confirm").disabled
+            app.screen.query_one("#bulk-local-delete-confirmation", Input).value = "delete"
+            await pilot.pause()
+            assert app.screen.query_one("#bulk-local-delete-confirm").disabled
+            await pilot.press("escape")
+            assert (source / "file").exists() and (source / "folder").exists()
+            await pilot.click(pane.query_one(".delete-marked"))
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            app.screen.query_one("#bulk-local-delete-confirmation", Input).value = "DELETE"
+            await pilot.pause()
+            await pilot.click("#bulk-local-delete-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert not (source / "file").exists() and not (source / "folder").exists()
+            assert (source / "keep").read_text() == "keep"
+            assert not pane.marked
+
+    asyncio.run(exercise())
+
+
+def test_bulk_local_delete_rechecks_all_entries_before_deleting(tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    source.mkdir()
+    for name in ("a", "b"):
+        (source / name).write_text(name)
+    monkeypatch.setenv("HOME", str(source))
+
+    async def exercise():
+        app = DsyncApp(tmp_path / "state.sqlite3")
+        async with app.run_test(size=(120, 40)) as pilot:
+            pane = await open_marked_local_delete(app, pilot, ("a", "b"))
+            app.screen.query_one("#bulk-local-delete-confirmation", Input).value = "DELETE"
+            await pilot.pause()
+            assert not app.screen.query_one("#bulk-local-delete-confirm").disabled
+            (source / "b").write_text("changed")
+            await pilot.click("#bulk-local-delete-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            status = str(app.screen.query_one("#bulk-local-delete-status", Static).content)
+            assert "before deleting any entries" in status and "changed since preview" in status
+            assert (source / "a").read_text() == "a"
+            assert (source / "b").read_text() == "changed"
+            assert set(pane.marked) == {"a", "b"}
+
+    asyncio.run(exercise())
+
+
+def test_bulk_local_delete_cannot_confirm_nonempty_directory(tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "file").write_text("keep")
+    (source / "folder").mkdir()
+    (source / "folder" / "child").write_text("keep")
+    monkeypatch.setenv("HOME", str(source))
+
+    async def exercise():
+        app = DsyncApp(tmp_path / "state.sqlite3")
+        async with app.run_test(size=(80, 24)) as pilot:
+            await open_marked_local_delete(app, pilot, ("file", "folder"))
+            app.screen.query_one("#bulk-local-delete-confirmation", Input).value = "DELETE"
+            await pilot.pause()
+            assert app.screen.query_one("#bulk-local-delete-confirm").disabled
+            assert "Only empty directories" in str(app.screen.query_one("#bulk-local-delete-status", Static).content)
+            assert (source / "file").exists() and (source / "folder" / "child").exists()
+
+    asyncio.run(exercise())
+
+
+def test_bulk_local_delete_stops_after_failure_and_preserves_staged_entry(tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    source.mkdir()
+    for name in ("a", "b", "c"):
+        (source / name).write_text(name)
+    monkeypatch.setenv("HOME", str(source))
+
+    def fail_second(registry_path, anchor, stage, progress):
+        if anchor.name == "b":
+            (source / anchor.name).rename(source / stage)
+            raise CloneError(f"No deletion was attempted; check staged: {source / stage}")
+        delete_local(registry_path, anchor, stage, progress)
+
+    monkeypatch.setattr("dsync.tui_bulk_local_delete.delete_local", fail_second)
+
+    async def exercise():
+        app = DsyncApp(tmp_path / "state.sqlite3")
+        async with app.run_test(size=(120, 40)) as pilot:
+            pane = await open_marked_local_delete(app, pilot, ("a", "b", "c"))
+            stage = next(stage for anchor, stage in app.screen.entries if anchor.name == "b")
+            app.screen.query_one("#bulk-local-delete-confirmation", Input).value = "DELETE"
+            await pilot.pause()
+            await pilot.click("#bulk-local-delete-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            status = str(app.screen.query_one("#bulk-local-delete-status", Static).content)
+            assert "Deleted 1/3" in status and "stopped at b" in status and str(source / stage) in status
+            assert not (source / "a").exists()
+            assert (source / stage).read_text() == "b"
+            assert (source / "c").read_text() == "c"
+            await pilot.press("escape")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert set(pane.marked) == {"b", "c"}
+
+    asyncio.run(exercise())
+
+
+def test_bulk_local_delete_preflight_rejects_nonempty_directories_and_staging_collisions(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "a").write_text("a")
+    (source / "folder").mkdir()
+    (source / "folder" / "keep").write_text("keep")
+    entries = ((rename_anchor(source, "a"), ".stage-a"), (rename_anchor(source, "folder"), ".stage-folder"))
+    with pytest.raises(CloneError, match="Only empty directories"):
+        _validate_delete_batch(tmp_path / "state.sqlite3", entries)
+    (source / "folder" / "keep").unlink()
+    (source / ".stage-folder").write_text("keep")
+    entries = ((rename_anchor(source, "a"), ".stage-a"), (rename_anchor(source, "folder"), ".stage-folder"))
+    with pytest.raises(CloneError, match="staging name already exists"):
+        _validate_delete_batch(tmp_path / "state.sqlite3", entries)
+    assert (source / "a").read_text() == "a"
+    assert (source / ".stage-folder").read_text() == "keep"
+
+
+def test_bulk_local_delete_preflight_protects_clone_and_pending_sources(browser_copy_environment, tmp_path):
+    registry_path, source, roots = browser_copy_environment
+    (roots[0] / "entry").write_text("clone")
+    with pytest.raises(CloneError, match="clone members"):
+        _validate_delete_batch(registry_path, ((rename_anchor(roots[0], "entry"), ".stage"),))
+    (roots[0] / "nested").mkdir()
+    (roots[0] / "nested" / "entry").write_text("clone")
+    alias = tmp_path / "alias"
+    alias.symlink_to(roots[0], target_is_directory=True)
+    with pytest.raises(CloneError, match="canonical path"):
+        _validate_delete_batch(registry_path, ((rename_anchor(alias / "nested", "entry"), ".stage"),))
+    registry = CloneRegistry(registry_path)
+    try:
+        clone_copy.start_copy(registry, "Photos", 1, source / "photo.jpg", "photo.jpg")
+    finally:
+        registry.close()
+    with pytest.raises(CloneError, match="pending copy references"):
+        _validate_delete_batch(registry_path, ((rename_anchor(source, "photo.jpg"), ".stage"),))
+    assert (source / "photo.jpg").read_bytes() == b"photo data"
+    assert (roots[0] / "entry").read_text() == "clone"
+
+
+def test_bulk_local_delete_preflight_surfaces_symlink_loop_and_protects_registry(tmp_path):
+    registry_path = tmp_path / "state.sqlite3"
+    registry = CloneRegistry(registry_path)
+    clone_copy._schema(registry)
+    registry.close()
+    with pytest.raises(CloneError, match="registry"):
+        _validate_delete_batch(registry_path, ((rename_anchor(tmp_path, registry_path.name), ".stage"),))
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "file").write_text("keep")
+    anchor = rename_anchor(source, "file")
+    source.rename(tmp_path / "saved")
+    source.symlink_to(source, target_is_directory=True)
+    with pytest.raises(CloneError, match="source"):
+        _validate_delete_batch(registry_path, ((anchor, ".stage"),))
+    assert (tmp_path / "saved" / "file").read_text() == "keep"
 
 
 @pytest.mark.parametrize("operation", ["copy", "delete"])

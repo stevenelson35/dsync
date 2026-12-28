@@ -20,6 +20,7 @@ from . import clone_queue, clone_rename
 from .clone_compare import Comparison, _member_path, compare_set
 from .clones import CloneError, CloneRegistry
 from .inventory import InventoryError, marker
+from .tui_bulk_local_delete import BulkLocalDeleteScreen
 from .tui_bulk_local_transfer import BulkLocalCopyScreen, BulkLocalMoveScreen
 from .tui_clone_copy import CloneCopyScreen
 from .tui_clone_delete import CloneDeleteScreen
@@ -112,11 +113,13 @@ class DirectoryPane(Vertical):
             yield Button("Local copy to other pane", classes="copy-local", compact=True, disabled=True)
         with Horizontal(classes="pane-controls"):
             yield Button("Local delete...", classes="delete-local", compact=True, disabled=True)
-            yield Button("Clear marks", classes="clear-marks", compact=True, disabled=True)
+            yield Button("Delete marked", classes="delete-marked", compact=True, disabled=True)
         with Horizontal(classes="pane-controls"):
             yield Button("Mark", classes="mark-entry", compact=True, disabled=True)
             yield Button("Move marked", classes="move-marked", compact=True, disabled=True)
             yield Button("Copy marked", classes="copy-marked", compact=True, disabled=True)
+        with Horizontal(classes="pane-controls"):
+            yield Button("Clear marks", classes="clear-marks", compact=True, disabled=True)
         yield Static("Loading...", classes="directory-status")
         yield OptionList(classes="directory-entries", markup=False)
 
@@ -201,6 +204,7 @@ class DirectoryPane(Vertical):
         mark.label = "Unmark" if self.selected_entry in self.marked else "Mark"
         self.query_one(".move-marked", Button).disabled = not self.marked
         self.query_one(".copy-marked", Button).disabled = not self.marked
+        self.query_one(".delete-marked", Button).disabled = not self.marked
         self.query_one(".clear-marks", Button).disabled = not self.marked
 
     def _update_marks(self) -> None:
@@ -245,6 +249,22 @@ class DirectoryPane(Vertical):
     def copy_marked(self) -> None:
         if self.marked:
             self.post_message(self.CopyMarkedToOther(self, tuple(self.marked.values())))
+
+    @on(Button.Pressed, ".delete-marked")
+    def delete_marked(self) -> None:
+        if not self.marked:
+            return
+        screen = BulkLocalDeleteScreen(self.registry_path, tuple(self.marked.values()))
+
+        def deleted(success: bool | None) -> None:
+            for name in screen.completed:
+                self.marked.pop(name, None)
+            if success:
+                self.notify(f"Deleted {len(screen.completed):,} entries locally; no clone job was created.")
+            if screen.started:
+                self.load_directory(screen.entries[0][0].directory.root)
+
+        self.app.push_screen(screen, deleted)
 
     @on(Input.Submitted)
     def submitted(self, event: Input.Submitted) -> None:
