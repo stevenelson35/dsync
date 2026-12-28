@@ -174,6 +174,11 @@ blocked while clone drives are unavailable or unmapped. The active local registr
 directories cannot be renamed. Safe renaming requires Linux or WSL and
 filesystem support for atomic no-replace renames and directory fsync. Avoid changing files or
 remounting drives during these operations.
+For paths outside clone sets, **Local move to other pane** previews and moves one file or directory
+to the directory open in the other pane. It never overwrites a destination and does not create clone
+jobs. The source and destination must be on the same filesystem; cross-filesystem moves are not
+supported. Clone members, active registry files, symlinks, and conflicting pending copy sources
+remain protected. A failure after the move may require checking both paths.
 
 For a regular file in the selected clone set, **Quarantine** previews and renames only that
 copy to a hidden sibling whose name preserves its original filename. It does not delete the file,

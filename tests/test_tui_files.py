@@ -1,4 +1,5 @@
 import asyncio
+import errno
 import os
 
 import pytest
@@ -19,6 +20,7 @@ from dsync.tui_clone_quarantine import (
 )
 from dsync.tui_clone_rename import _preview
 from dsync.tui_files import create_directory, directory_anchor, directory_parts, rename_anchor, rename_local
+from dsync.tui_local_move import LocalMoveScreen, move_local
 
 
 @pytest.mark.parametrize("value", ["", "/absolute", "a/../b", ".", "a//b", ".dsync/data", "a/.DSYNC/b", "a/"])
@@ -330,6 +332,167 @@ def test_local_rename_file_and_directory_never_replaces_existing(tmp_path):
     (folder / "child").write_text("contents")
     assert rename_local(registry_path, rename_anchor(tmp_path, "folder"), "renamed") == tmp_path / "renamed"
     assert (tmp_path / "renamed" / "child").read_text() == "contents"
+
+
+@pytest.mark.parametrize("kind", ["file", "directory"])
+def test_local_move_file_or_directory_never_overwrites(tmp_path, kind):
+    source, target = tmp_path / "source", tmp_path / "target"
+    source.mkdir()
+    target.mkdir()
+    if kind == "file":
+        (source / "entry").write_text("contents")
+        (target / "entry").write_text("keep")
+    else:
+        (source / "entry").mkdir()
+        (source / "entry" / "child").write_text("contents")
+        (target / "entry").mkdir()
+        (target / "entry" / "child").write_text("keep")
+    anchor, destination = rename_anchor(source, "entry"), directory_anchor(target)
+    with pytest.raises(CloneError, match="already exists"):
+        move_local(tmp_path / "state.sqlite3", anchor, destination)
+    if kind == "file":
+        assert (target / "entry").read_text() == "keep"
+        (target / "entry").unlink()
+    else:
+        assert (target / "entry" / "child").read_text() == "keep"
+        (target / "entry" / "child").unlink()
+        (target / "entry").rmdir()
+    assert move_local(tmp_path / "state.sqlite3", anchor, destination) == target / "entry"
+    result = target / "entry" if kind == "file" else target / "entry" / "child"
+    assert result.read_text() == "contents"
+    assert not (source / "entry").exists()
+
+
+def test_local_move_rechecks_source_and_destination_and_rejects_self_move(tmp_path):
+    source, target = tmp_path / "source", tmp_path / "target"
+    source.mkdir()
+    target.mkdir()
+    (source / "entry").write_text("contents")
+    anchor, destination = rename_anchor(source, "entry"), directory_anchor(target)
+    (source / "entry").write_text("changed")
+    with pytest.raises(CloneError, match="changed since preview"):
+        move_local(tmp_path / "state.sqlite3", anchor, destination)
+    anchor = rename_anchor(source, "entry")
+    target.rename(tmp_path / "former")
+    target.mkdir()
+    with pytest.raises(CloneError, match="destination directory changed"):
+        move_local(tmp_path / "state.sqlite3", anchor, destination)
+    (source / "folder" / "child").mkdir(parents=True)
+    with pytest.raises(CloneError, match="inside itself"):
+        move_local(tmp_path / "state.sqlite3", rename_anchor(source, "folder"),
+                   directory_anchor(source / "folder" / "child"))
+    assert (source / "entry").read_text() == "changed"
+
+
+def test_local_move_blocks_clone_paths_and_pending_copy_sources(browser_copy_environment):
+    registry_path, source, roots = browser_copy_environment
+    (roots[0] / "entry").write_text("clone")
+    with pytest.raises(CloneError, match="clone members"):
+        move_local(registry_path, rename_anchor(roots[0], "entry"), directory_anchor(source))
+    with pytest.raises(CloneError, match="clone members"):
+        move_local(registry_path, rename_anchor(source, "photo.jpg"), directory_anchor(roots[0]))
+    registry = CloneRegistry(registry_path)
+    try:
+        clone_copy.start_copy(registry, "Photos", 1, source / "photo.jpg", "photo.jpg")
+    finally:
+        registry.close()
+    other = source / "other"
+    other.mkdir()
+    with pytest.raises(CloneError, match="pending copy references"):
+        move_local(registry_path, rename_anchor(source, "photo.jpg"), directory_anchor(other))
+    assert (source / "photo.jpg").read_bytes() == b"photo data"
+
+
+def test_local_move_reports_failure_before_and_after_atomic_move(tmp_path, monkeypatch):
+    source, target = tmp_path / "source", tmp_path / "target"
+    source.mkdir()
+    target.mkdir()
+    (source / "entry").write_text("contents")
+    anchor, destination = rename_anchor(source, "entry"), directory_anchor(target)
+
+    def cross_device(*args, **kwargs):
+        raise OSError(errno.EXDEV, "Cross-device link")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("dsync.tui_local_move.rename_noreplace", cross_device)
+        with pytest.raises(CloneError, match="No move was performed"):
+            move_local(tmp_path / "state.sqlite3", anchor, destination)
+    assert (source / "entry").read_text() == "contents"
+
+    def fail_sync(fd):
+        raise OSError("simulated failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("dsync.tui_local_move.os.fsync", fail_sync)
+        with pytest.raises(CloneError, match="move may have completed"):
+            move_local(tmp_path / "state.sqlite3", anchor, destination)
+    assert (target / "entry").read_text() == "contents"
+    assert not (source / "entry").exists()
+
+
+def test_local_move_never_replaces_destination_created_after_preview(tmp_path, monkeypatch):
+    source, target = tmp_path / "source", tmp_path / "target"
+    source.mkdir()
+    target.mkdir()
+    (source / "entry").write_text("contents")
+    from dsync.tui_local_move import rename_noreplace
+
+    def create_destination(*args, **kwargs):
+        (target / "entry").write_text("keep")
+        rename_noreplace(*args, **kwargs)
+
+    monkeypatch.setattr("dsync.tui_local_move.rename_noreplace", create_destination)
+    with pytest.raises(CloneError, match="nothing was overwritten"):
+        move_local(tmp_path / "state.sqlite3", rename_anchor(source, "entry"), directory_anchor(target))
+    assert (source / "entry").read_text() == "contents"
+    assert (target / "entry").read_text() == "keep"
+
+
+@pytest.mark.parametrize("kind", ["file", "directory"])
+@pytest.mark.parametrize("size", [(80, 24), (120, 40)])
+def test_browser_local_move_works_without_a_clone_set(tmp_path, monkeypatch, kind, size):
+    source, target = tmp_path / "source", tmp_path / "target"
+    source.mkdir()
+    target.mkdir()
+    if kind == "file":
+        (source / "entry").write_text("contents")
+    else:
+        (source / "entry").mkdir()
+        (source / "entry" / "child").write_text("contents")
+    monkeypatch.setenv("HOME", str(source))
+
+    async def exercise():
+        app = DsyncApp(tmp_path / "state.sqlite3")
+        async with app.run_test(size=size) as pilot:
+            await pilot.click("#browse")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            left, right = list(app.screen.query(DirectoryPane))
+            assert left.query_one(".directory-entries").region.height > 0
+            right.query_one(".directory-path", Input).value = str(target)
+            await pilot.click(right.query_one(".open"))
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            left.query_one(".directory-entries").highlighted = next(
+                i for i, entry in enumerate(left.entries) if entry[0] == "entry"
+            )
+            await pilot.pause()
+            await pilot.click(left.query_one(".move-local"))
+            assert isinstance(app.screen, LocalMoveScreen)
+            assert "no clone job" in str(app.screen.query_one("#local-move-warning", Static).content)
+            assert str(target / "entry") in str(app.screen.query_one("#local-move-details", Static).content)
+            await pilot.press("escape")
+            assert (source / "entry").exists()
+            await pilot.click(left.query_one(".move-local"))
+            await pilot.click("#local-move-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            result = target / "entry" if kind == "file" else target / "entry" / "child"
+            assert result.read_text() == "contents"
+            assert not (source / "entry").exists()
+            assert any(entry[0] == "entry" for entry in right.entries)
+
+    asyncio.run(exercise())
 
 
 @pytest.fixture
