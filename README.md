@@ -145,6 +145,12 @@ To queue several differences, select the desired source version for each file an
 Marks persist across result pages, but not after leaving the results screen; choose **Queue marked**
 to review them and their clone membership.
 Queueing stops on the first error: earlier jobs remain queued and unqueued files stay marked for retry.
+**Suggest missing** reviews the current results page for regular files that had one scanned version
+but were missing from at least one member. It excludes existing marks and paths with pending
+propagation jobs at the time of the check, and selects one matching copy as the proposed source. Review the
+suggestions before marking them; marking creates no jobs. A missing file may have been intentionally
+deleted, so these suggestions restore copies rather than propagate deletions. Queueing and applying
+still require separate confirmations, and changed or conflicting files are not overwritten.
 Select **Jobs** on the dashboard to review and apply jobs, or use
 `dsync clones queue-apply <job-id>`. Applying requires a separate confirmation showing the source
 and pending targets. Conflicting destinations are not overwritten; offline targets remain pending.

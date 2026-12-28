@@ -520,6 +520,13 @@ class DifferenceMember:
     digest: str | None
 
 
+@dataclass(frozen=True)
+class MissingSuggestion:
+    path: str
+    source: DifferenceMember
+    present: int
+
+
 class ConfirmQueueScreen(ModalScreen[bool]):
     BINDINGS = [("escape", "cancel", "Cancel")]
 
@@ -598,6 +605,56 @@ class ConfirmBulkQueueScreen(ModalScreen[bool]):
         self.dismiss(False)
 
 
+class ConfirmMissingSuggestionsScreen(ModalScreen[bool]):
+    BINDINGS = [("escape", "cancel", "Cancel")]
+    DEFAULT_CSS = """
+    ConfirmMissingSuggestionsScreen { align: center middle; }
+    ConfirmMissingSuggestionsScreen #missing-suggestions-dialog {
+        width: 90%; max-width: 100; height: 80%; max-height: 28;
+        background: $surface; border: solid $primary; padding: 1 2;
+    }
+    ConfirmMissingSuggestionsScreen #missing-suggestions-preview { height: 1fr; }
+    ConfirmMissingSuggestionsScreen #missing-suggestions-actions { height: auto; }
+    ConfirmMissingSuggestionsScreen #missing-suggestions-actions Button { margin-right: 1; }
+    """
+
+    def __init__(self, suggestions: tuple[MissingSuggestion, ...], members: int):
+        super().__init__()
+        self.suggestions, self.members = suggestions, members
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="missing-suggestions-dialog"):
+            yield Static(Text(f"Review {len(self.suggestions):,} missing-copy suggestion(s) on this page"))
+            with VerticalScroll(id="missing-suggestions-preview"):
+                yield Static(
+                    "These files had one scanned version and were absent from at least one member. "
+                    "A missing copy might have been intentionally deleted; this suggests restoring it, not deleting. "
+                    "Results can be stale. Marking changes no files and creates no jobs; "
+                    "queueing and applying require separate confirmation. Existing marks and paths with pending "
+                    "propagation jobs at the time of this check are excluded.",
+                    id="missing-suggestions-warning",
+                )
+                details = Text()
+                for item in self.suggestions:
+                    source = item.source
+                    assert source.size is not None and source.digest is not None
+                    details.append(f"\n{item.path} ({item.present}/{self.members} present)\n"
+                                   f"  Source: {source.name} [{source.drive_id[:8]}]:{source.member_path}\n"
+                                   f"  {source.size:,} bytes; SHA-256 {source.digest}\n")
+                yield Static(details, id="missing-suggestions-details")
+            with Horizontal(id="missing-suggestions-actions"):
+                yield Button("Mark suggestions", id="confirm-missing-suggestions", variant="warning")
+                yield Button("Cancel", id="cancel-missing-suggestions")
+
+    @on(Button.Pressed, "#confirm-missing-suggestions")
+    def confirm(self) -> None:
+        self.dismiss(True)
+
+    @on(Button.Pressed, "#cancel-missing-suggestions")
+    def action_cancel(self) -> None:
+        self.dismiss(False)
+
+
 class DifferenceScreen(Screen):
     PAGE_SIZE = 100
     BINDINGS = [("escape", "back", "Dashboard")]
@@ -624,6 +681,8 @@ class DifferenceScreen(Screen):
                 with Horizontal(classes="difference-controls"):
                     yield Button("Previous", id="difference-previous", compact=True)
                     yield Button("Next", id="difference-next", compact=True)
+                with Horizontal(classes="difference-controls"):
+                    yield Button("Suggest missing", id="difference-suggest-missing", compact=True, disabled=True)
             with Vertical(id="difference-members-column"):
                 yield Static("Select a file version to queue")
                 yield OptionList(id="difference-members", markup=False)
@@ -658,6 +717,7 @@ class DifferenceScreen(Screen):
         self.query_one("#difference-queue", Button).disabled = True
         self.query_one("#difference-mark", Button).disabled = True
         self.query_one("#difference-queue-marked", Button).disabled = True
+        self.query_one("#difference-suggest-missing", Button).disabled = True
         self.query_one("#difference-previous", Button).disabled = True
         self.query_one("#difference-next", Button).disabled = True
         self.query_one("#difference-status", Static).update("Loading differences...")
@@ -796,6 +856,9 @@ class DifferenceScreen(Screen):
         self.query_one("#difference-queue-marked", Button).disabled = (
             self.queueing or self.details_loading or not self.marked
         )
+        self.query_one("#difference-suggest-missing", Button).disabled = (
+            self.queueing or self.details_loading or not self.entries
+        )
         self.query_one("#difference-mark-count", Static).update(f"{len(self.marked):,} marked")
 
     def _update_marked_paths(self) -> None:
@@ -815,6 +878,82 @@ class DifferenceScreen(Screen):
             self.marked[path] = source
         self._update_marked_paths()
 
+    @on(Button.Pressed, "#difference-suggest-missing")
+    def suggest_missing(self) -> None:
+        if self.queueing or self.details_loading or not self.entries:
+            return
+        paths = tuple(item.path for item in self.entries if item.path not in self.marked)
+        if not paths:
+            self._queue_status("All paths on this page are already marked.")
+            return
+        self._start_queueing()
+        self._queue_status("Checking this page for missing copies...")
+        self._suggest_missing(paths)
+
+    @work(thread=True, exclusive=True, group="queue-difference", exit_on_error=False)
+    def _suggest_missing(self, paths: tuple[str, ...]) -> None:
+        worker = get_current_worker()
+        suggestions: list[MissingSuggestion] = []
+        try:
+            registry = CloneRegistry(self.registry_path)
+            try:
+                with registry.conn:
+                    registry.conn.execute("BEGIN")
+                    comparison = self._comparison(registry)
+                    pending: set[str] = set()
+                    if registry.conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='clone_jobs'"
+                    ).fetchone():
+                        placeholders = ",".join("?" for _ in paths)
+                        pending = {row["path"] for row in registry.conn.execute(
+                            f"""SELECT DISTINCT j.path FROM clone_jobs j WHERE j.set_id=?
+                                AND j.path IN ({placeholders}) AND EXISTS
+                                (SELECT 1 FROM clone_job_targets t WHERE t.job_id=j.id AND t.status='pending')""",
+                            (comparison.set_id, *paths),
+                        )}
+                    for path in paths:
+                        if worker.is_cancelled:
+                            return
+                        if path in pending:
+                            continue
+                        rows = comparison.details(path).fetchall()
+                        files = [row for row in rows if row["kind"] == "file"]
+                        if (len(rows) != len(self.result.members) or not files or len(files) == len(rows)
+                                or any(row["kind"] not in (None, "file") for row in rows)):
+                            continue
+                        if len({(row["size"], row["digest"]) for row in files}) != 1:
+                            continue
+                        source = files[0]
+                        suggestions.append(MissingSuggestion(
+                            path, DifferenceMember(source["drive_id"], source["relative_path"], source["drive_name"],
+                                                   source["kind"], source["size"], source["digest"]), len(files)
+                        ))
+            finally:
+                registry.close()
+        except (CloneError, sqlite3.Error, OSError) as exc:
+            if not worker.is_cancelled:
+                self.app.call_from_thread(self._queue_finished, f"Could not find missing copies: {exc}")
+            return
+        if not worker.is_cancelled:
+            if suggestions:
+                self.app.call_from_thread(self._confirm_missing, tuple(suggestions))
+            else:
+                self.app.call_from_thread(
+                    self._queue_finished,
+                    "No unmarked missing-copy suggestions on this page; paths may be pending or conflicting.",
+                )
+
+    def _confirm_missing(self, suggestions: tuple[MissingSuggestion, ...]) -> None:
+        def confirmed(accept: bool) -> None:
+            if accept:
+                for item in suggestions:
+                    self.marked.setdefault(item.path, item.source)
+                self._queue_finished(f"Marked {len(suggestions)} suggestion(s). No jobs or files changed.")
+            else:
+                self._queue_finished("No suggestions marked.")
+
+        self.app.push_screen(ConfirmMissingSuggestionsScreen(suggestions, len(self.result.members)), confirmed)
+
     @on(Button.Pressed, "#difference-queue-marked")
     def queue_marked(self) -> None:
         if self.queueing or not self.marked:
@@ -832,7 +971,7 @@ class DifferenceScreen(Screen):
         self.queueing = True
         for selector in ("#difference-paths", "#difference-members", "#difference-previous",
                          "#difference-next", "#difference-queue", "#difference-mark",
-                         "#difference-queue-marked", "#difference-back"):
+                         "#difference-queue-marked", "#difference-suggest-missing", "#difference-back"):
             self.query_one(selector).disabled = True
         self.query_one("#difference-status", Static).update("Hashing source before queueing...")
 
@@ -961,6 +1100,7 @@ class DifferenceScreen(Screen):
         self.query_one("#difference-queue", Button).disabled = True
         self.query_one("#difference-mark", Button).disabled = True
         self.query_one("#difference-queue-marked", Button).disabled = True
+        self.query_one("#difference-suggest-missing", Button).disabled = True
         self._queue_status(f"Cannot load comparison results: {message}")
 
     @on(Button.Pressed, "#difference-back")

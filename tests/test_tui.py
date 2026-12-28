@@ -6,7 +6,10 @@ from textual.widgets import Input, OptionList, Static
 from dsync import clone_queue
 from dsync.clones import CloneError, CloneRegistry
 from dsync.inventory import initialize
-from dsync.tui import BrowserScreen, ConfirmBulkQueueScreen, ConfirmQueueScreen, DifferenceScreen, DirectoryPane, DsyncApp
+from dsync.tui import (
+    BrowserScreen, ConfirmBulkQueueScreen, ConfirmMissingSuggestionsScreen, ConfirmQueueScreen,
+    DifferenceScreen, DirectoryPane, DsyncApp,
+)
 from dsync.tui_picker import DirectoryPicker
 
 
@@ -455,6 +458,253 @@ async def choose_difference(app, pilot, path, source_name):
     index = next(i for i, source in enumerate(screen.sources) if source.name == source_name)
     screen.query_one("#difference-members", OptionList).highlighted = index
     await pilot.pause()
+
+
+@pytest.mark.parametrize("size", [(80, 24), (120, 40)])
+def test_missing_suggestions_only_mark_single_version_files_and_preserve_existing_marks(tmp_path, size):
+    registry_path = tmp_path / "state.sqlite3"
+    registry = CloneRegistry(registry_path)
+    registry.create("Photos")
+    roots = [tmp_path / name for name in ("a", "b", "c")]
+    for root in roots:
+        root.mkdir()
+        initialize(root, root.name)
+        registry.add_member("Photos", root, root)
+    (roots[0] / "one.txt").write_text("one")
+    for root in roots[:2]:
+        (root / "same.txt").write_text("same")
+    (roots[0] / "conflict.txt").write_text("first")
+    (roots[1] / "conflict.txt").write_text("second")
+    (roots[0] / "type-conflict").write_text("file")
+    (roots[1] / "type-conflict").mkdir()
+    (roots[0] / "empty-directory").mkdir()
+    (roots[1] / "already.txt").write_text("marked manually")
+    registry.close()
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=size) as pilot:
+            await open_differences(app, pilot)
+            await choose_difference(app, pilot, "already.txt", "b")
+            await pilot.click("#difference-mark")
+            await pilot.click("#difference-suggest-missing")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert isinstance(app.screen, ConfirmMissingSuggestionsScreen)
+            assert [item.path for item in app.screen.suggestions] == ["one.txt", "same.txt"]
+            assert [item.source.name for item in app.screen.suggestions] == ["a", "a"]
+            warning = str(app.screen.query_one("#missing-suggestions-warning", Static).content)
+            assert "intentionally deleted" in warning and "creates no jobs" in warning
+            details = str(app.screen.query_one("#missing-suggestions-details", Static).content)
+            assert all(value in details for value in ("one.txt", "same.txt", "1/3", "2/3", "SHA-256"))
+            await pilot.press("escape")
+            assert set(app.screen.marked) == {"already.txt"}
+            await pilot.pause(0.25)
+            await pilot.click("#difference-suggest-missing")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await pilot.click("#confirm-missing-suggestions")
+            await pilot.pause()
+            assert set(app.screen.marked) == {"already.txt", "one.txt", "same.txt"}
+            assert app.screen.marked["already.txt"].name == "b"
+            check = CloneRegistry(registry_path)
+            try:
+                assert clone_queue.jobs(check) == []
+            finally:
+                check.close()
+            assert not (roots[2] / "one.txt").exists()
+            assert not (roots[2] / "same.txt").exists()
+            (roots[1] / "one.txt").write_text("keep this")
+            await pilot.click("#difference-queue-marked")
+            await pilot.click("#confirm-bulk-queue")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert "Queued 3/3" in str(app.screen.query_one("#difference-status", Static).content)
+
+    asyncio.run(exercise())
+    registry = CloneRegistry(registry_path)
+    try:
+        job = next(row for row in clone_queue.jobs(registry) if row["path"] == "one.txt")
+        with pytest.raises(CloneError, match="different contents"):
+            clone_queue.apply_job(registry, job["id"])
+        assert (roots[1] / "one.txt").read_text() == "keep this"
+        assert not (roots[2] / "one.txt").exists()
+    finally:
+        registry.close()
+
+
+def test_missing_suggestions_exclude_pending_jobs(bulk_difference_environment):
+    registry_path, roots = bulk_difference_environment
+    (roots[0] / "pending.txt").write_text("pending")
+    (roots[0] / "available.txt").write_text("available")
+    registry = CloneRegistry(registry_path)
+    clone_queue.add_file(registry, "Photos", 1, "pending.txt")
+    registry.close()
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await open_differences(app, pilot)
+            await pilot.click("#difference-suggest-missing")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert isinstance(app.screen, ConfirmMissingSuggestionsScreen)
+            assert [item.path for item in app.screen.suggestions] == ["available.txt"]
+            await pilot.click("#confirm-missing-suggestions")
+            await pilot.pause()
+            assert set(app.screen.marked) == {"available.txt"}
+
+    asyncio.run(exercise())
+
+
+def test_missing_suggestion_rechecks_source_before_queue(bulk_difference_environment):
+    registry_path, roots = bulk_difference_environment
+    (roots[0] / "missing.txt").write_text("original")
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await open_differences(app, pilot)
+            await pilot.click("#difference-suggest-missing")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert [item.path for item in app.screen.suggestions] == ["missing.txt"]
+            await pilot.click("#confirm-missing-suggestions")
+            await pilot.pause()
+            (roots[0] / "missing.txt").write_text("changed")
+            await pilot.click("#difference-queue-marked")
+            await pilot.click("#confirm-bulk-queue")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            status = str(app.screen.query_one("#difference-status", Static).content)
+            assert "Queued 0/1" in status and "changed since comparison" in status
+            assert set(app.screen.marked) == {"missing.txt"}
+            assert not (roots[1] / "missing.txt").exists()
+
+    asyncio.run(exercise())
+    registry = CloneRegistry(registry_path)
+    try:
+        assert clone_queue.jobs(registry) == []
+    finally:
+        registry.close()
+
+
+def test_missing_suggestions_report_when_only_conflicts_are_present(bulk_difference_environment):
+    registry_path, _ = bulk_difference_environment
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await open_differences(app, pilot)
+            await pilot.click("#difference-suggest-missing")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert isinstance(app.screen, DifferenceScreen)
+            assert "No unmarked missing-copy suggestions" in str(
+                app.screen.query_one("#difference-status", Static).content
+            )
+            assert not app.screen.marked
+
+    asyncio.run(exercise())
+
+
+def test_missing_suggestions_cover_only_current_page(tmp_path):
+    registry_path = tmp_path / "state.sqlite3"
+    registry = CloneRegistry(registry_path)
+    registry.create("Photos")
+    for name in ("a", "b"):
+        root = tmp_path / name
+        root.mkdir()
+        initialize(root, name)
+        registry.add_member("Photos", root, root)
+    for number in range(101):
+        (tmp_path / "a" / f"file-{number:03}").write_text("data")
+    registry.close()
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await open_differences(app, pilot)
+            await pilot.click("#difference-suggest-missing")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert isinstance(app.screen, ConfirmMissingSuggestionsScreen)
+            assert len(app.screen.suggestions) == 100
+            assert all(item.path != "file-100" for item in app.screen.suggestions)
+            await pilot.click("#confirm-missing-suggestions")
+            await pilot.pause()
+            assert len(app.screen.marked) == 100
+            await pilot.click("#difference-next")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await pilot.click("#difference-suggest-missing")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert [item.path for item in app.screen.suggestions] == ["file-100"]
+            await pilot.click("#confirm-missing-suggestions")
+            await pilot.pause()
+            assert len(app.screen.marked) == 101
+
+    asyncio.run(exercise())
+
+
+def test_missing_suggestions_refuse_changed_membership(bulk_difference_environment, tmp_path):
+    registry_path, _ = bulk_difference_environment
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await open_differences(app, pilot)
+            root = tmp_path / "c"
+            root.mkdir()
+            initialize(root, root.name)
+            changed = CloneRegistry(registry_path)
+            changed.add_member("Photos", root, root)
+            changed.close()
+            await pilot.click("#difference-suggest-missing")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert "membership changed" in str(app.screen.query_one("#difference-status", Static).content)
+            assert not app.screen.marked
+
+    asyncio.run(exercise())
+
+
+def test_missing_suggestions_recheck_membership_when_queued(bulk_difference_environment, tmp_path):
+    registry_path, roots = bulk_difference_environment
+    (roots[0] / "missing.txt").write_text("data")
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await open_differences(app, pilot)
+            await pilot.click("#difference-suggest-missing")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert [item.path for item in app.screen.suggestions] == ["missing.txt"]
+            root = tmp_path / "c"
+            root.mkdir()
+            initialize(root, root.name)
+            registry = CloneRegistry(registry_path)
+            registry.add_member("Photos", root, root)
+            registry.close()
+            await pilot.click("#confirm-missing-suggestions")
+            await pilot.pause()
+            await pilot.click("#difference-queue-marked")
+            await pilot.click("#confirm-bulk-queue")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert "membership changed" in str(app.screen.query_one("#difference-status", Static).content)
+            assert set(app.screen.marked) == {"missing.txt"}
+
+    asyncio.run(exercise())
+    registry = CloneRegistry(registry_path)
+    try:
+        assert clone_queue.jobs(registry) == []
+    finally:
+        registry.close()
 
 
 @pytest.mark.parametrize("size", [(80, 24), (120, 40)])
