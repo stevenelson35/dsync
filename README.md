@@ -384,8 +384,10 @@ confirmation. Reimporting does not reset local completion. Snapshots do not sync
 keep the live database local and do not operate on the same drives from multiple computers at once.
 
 In **Renames**, **Apply queued targets** previews all queued rename and move jobs with pending
-targets for one confirmation. Source operations that still need recovery are excluded; resume them
-individually first. Only the displayed jobs are applied, and the batch stops on the first error.
+targets for one confirmation. Source operations that still need recovery are excluded; use
+**Resume pending sources** to review and resume them as a separate batch. Source recovery never
+applies the other members' targets automatically. Only the displayed jobs are applied, and the
+batch stops on the first error.
 Earlier changes remain, and an interrupted job may have completed some targets. Missing or offline
 targets remain pending for a later retry. Bulk deletion is not supported.
 

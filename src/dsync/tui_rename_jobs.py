@@ -5,6 +5,7 @@ import time
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from rich.text import Text
 from textual import on, work
@@ -122,15 +123,18 @@ class ConfirmBulkRenameScreen(ModalScreen[bool]):
     ConfirmBulkRenameScreen #bulk-rename-actions Button { margin-right: 1; }
     """
 
-    def __init__(self, previews: tuple[RenamePreview, ...]):
+    def __init__(self, previews: tuple[RenamePreview, ...], mode: Literal["sources", "targets"] = "targets"):
         super().__init__()
-        self.previews = previews
+        self.previews, self.mode = previews, mode
 
     def compose(self) -> ComposeResult:
         with Vertical(id="bulk-rename-dialog"):
-            yield Static(Text(f"Review {len(self.previews):,} queued rename or move job(s)"))
+            yield Static(Text(f"Review {len(self.previews):,} rename or move job(s)"))
             with VerticalScroll(id="bulk-rename-preview"):
                 yield Static(
+                    "Only the displayed source operations will be resumed. Targets remain pending for "
+                    "separate confirmation. Existing names are never overwritten. The batch stops at "
+                    "the first error; earlier changes remain." if self.mode == "sources" else
                     "Only pending targets of the jobs shown will be applied. Source renames awaiting "
                     "recovery are excluded. Existing names are never overwritten; offline or missing "
                     "targets remain pending. The batch stops at the first error; earlier changes remain."
@@ -141,7 +145,8 @@ class ConfirmBulkRenameScreen(ModalScreen[bool]):
                     details.append("\n")
                 yield Static(details, id="bulk-rename-details")
             with Horizontal(id="bulk-rename-actions"):
-                yield Button("Apply targets", id="confirm-bulk-rename", variant="warning")
+                yield Button("Resume sources" if self.mode == "sources" else "Apply targets",
+                             id="confirm-bulk-rename", variant="warning")
                 yield Button("Cancel", id="cancel-bulk-rename")
 
     @on(Button.Pressed, "#confirm-bulk-rename")
@@ -166,8 +171,10 @@ class RenameJobsScreen(Screen):
     }
     RenameJobsScreen #rename-jobs-list, RenameJobsScreen #rename-jobs-detail-scroll { height: 1fr; }
     RenameJobsScreen #rename-jobs-status { height: auto; max-height: 7; overflow-y: auto; }
-    RenameJobsScreen #rename-jobs-actions, RenameJobsScreen #rename-jobs-bulk-actions { height: auto; }
-    RenameJobsScreen #rename-jobs-actions Button, RenameJobsScreen #rename-jobs-bulk-actions Button {
+    RenameJobsScreen #rename-jobs-actions, RenameJobsScreen #rename-jobs-bulk-actions,
+    RenameJobsScreen #rename-jobs-recovery-actions { height: auto; }
+    RenameJobsScreen #rename-jobs-actions Button, RenameJobsScreen #rename-jobs-bulk-actions Button,
+    RenameJobsScreen #rename-jobs-recovery-actions Button {
         min-width: 1; margin-right: 1;
     }
     """
@@ -197,6 +204,8 @@ class RenameJobsScreen(Screen):
                     yield Button("Back", id="rename-jobs-back", compact=True)
                 with Horizontal(id="rename-jobs-bulk-actions"):
                     yield Button("Apply queued targets", id="rename-jobs-apply-pending", compact=True, disabled=True)
+                with Horizontal(id="rename-jobs-recovery-actions"):
+                    yield Button("Resume pending sources", id="rename-jobs-resume-pending", compact=True, disabled=True)
         yield Footer()
 
     def on_mount(self) -> None:
@@ -207,6 +216,7 @@ class RenameJobsScreen(Screen):
         self.jobs = []
         self.query_one("#rename-jobs-apply", Button).disabled = True
         self.query_one("#rename-jobs-apply-pending", Button).disabled = True
+        self.query_one("#rename-jobs-resume-pending", Button).disabled = True
         self.query_one("#rename-jobs-list", OptionList).clear_options()
         self.query_one("#rename-jobs-details", Static).update("Loading renames...")
         self._load()
@@ -232,6 +242,9 @@ class RenameJobsScreen(Screen):
         self.jobs = jobs
         self.query_one("#rename-jobs-apply-pending", Button).disabled = not any(
             status == "queued" and pending for _, _, status, pending in jobs
+        )
+        self.query_one("#rename-jobs-resume-pending", Button).disabled = not any(
+            status == "local_pending" for _, _, status, _ in jobs
         )
         options = self.query_one("#rename-jobs-list", OptionList)
         options.add_options([Option(Text(f"{path} ({status}, {pending} pending) [{job_id[:8]}]"))
@@ -291,6 +304,7 @@ class RenameJobsScreen(Screen):
             if accept:
                 self.running = True
                 for selector in ("#rename-jobs-list", "#rename-jobs-apply", "#rename-jobs-apply-pending",
+                                 "#rename-jobs-resume-pending",
                                  "#rename-jobs-refresh", "#rename-jobs-back"):
                     self.query_one(selector).disabled = True
                 self._status("Verifying...")
@@ -302,15 +316,25 @@ class RenameJobsScreen(Screen):
     def apply_pending(self) -> None:
         if self.running or not any(status == "queued" and pending for _, _, status, pending in self.jobs):
             return
+        self._start_bulk("targets")
+
+    @on(Button.Pressed, "#rename-jobs-resume-pending")
+    def resume_pending(self) -> None:
+        if self.running or not any(status == "local_pending" for _, _, status, _ in self.jobs):
+            return
+        self._start_bulk("sources")
+
+    def _start_bulk(self, mode: Literal["sources", "targets"]) -> None:
         self.running = True
         for selector in ("#rename-jobs-list", "#rename-jobs-apply", "#rename-jobs-apply-pending",
-                         "#rename-jobs-refresh", "#rename-jobs-back"):
+                         "#rename-jobs-resume-pending", "#rename-jobs-refresh", "#rename-jobs-back"):
             self.query_one(selector).disabled = True
-        self._status("Preparing queued targets for review...")
-        self._prepare_bulk()
+        self._status("Preparing pending sources for review..." if mode == "sources" else
+                     "Preparing queued targets for review...")
+        self._prepare_bulk(mode)
 
     @work(thread=True, exclusive=True, group="rename-job-apply", exit_on_error=False)
-    def _prepare_bulk(self) -> None:
+    def _prepare_bulk(self, mode: Literal["sources", "targets"]) -> None:
         worker = get_current_worker()
         try:
             registry = CloneRegistry(self.registry_path)
@@ -320,7 +344,9 @@ class RenameJobsScreen(Screen):
                     for job in clone_rename.renames(registry):
                         if worker.is_cancelled:
                             return
-                        if job["name"] == self.set_name and job["status"] == "queued" and job["pending"]:
+                        eligible = (job["status"] == "local_pending" if mode == "sources" else
+                                    job["status"] == "queued" and bool(job["pending"]))
+                        if job["name"] == self.set_name and eligible:
                             previews.append(_preview(registry, job["id"]))
             finally:
                 registry.close()
@@ -330,32 +356,43 @@ class RenameJobsScreen(Screen):
             return
         if not worker.is_cancelled:
             if previews:
-                self.app.call_from_thread(self._confirm_bulk, tuple(previews))
+                self.app.call_from_thread(self._confirm_bulk, tuple(previews), mode)
             else:
-                self.app.call_from_thread(self._finished, "No queued targets.")
+                self.app.call_from_thread(self._finished, "No pending sources." if mode == "sources" else
+                                          "No queued targets.")
 
-    def _confirm_bulk(self, previews: tuple[RenamePreview, ...]) -> None:
+    def _confirm_bulk(self, previews: tuple[RenamePreview, ...], mode: Literal["sources", "targets"]) -> None:
         def confirmed(accept: bool) -> None:
             if accept:
-                self._status("Preparing reviewed targets...")
-                self._apply_bulk(previews)
+                self._status("Preparing reviewed sources..." if mode == "sources" else "Preparing reviewed targets...")
+                self._apply_bulk(previews, mode)
             else:
                 self._finished("No jobs applied.")
 
-        self.app.push_screen(ConfirmBulkRenameScreen(previews), confirmed)
+        self.app.push_screen(ConfirmBulkRenameScreen(previews, mode), confirmed)
 
     @work(thread=True, exclusive=True, group="rename-job-apply", exit_on_error=False)
-    def _apply_bulk(self, previews: tuple[RenamePreview, ...]) -> None:
+    def _apply_bulk(self, previews: tuple[RenamePreview, ...], mode: Literal["sources", "targets"]) -> None:
         worker = get_current_worker()
         messages: deque[str] = deque(maxlen=4)
         finished = pending_jobs = pending_targets = 0
         current: RenamePreview | None = None
+        last_report = time.monotonic()
 
         def progress(message: str) -> None:
             if worker.is_cancelled:
                 raise RenameCancelled()
             messages.append(message)
             self.app.call_from_thread(self._status, "\n".join(messages))
+
+        def heartbeat() -> None:
+            nonlocal last_report
+            if worker.is_cancelled:
+                raise RenameCancelled()
+            now = time.monotonic()
+            if now - last_report >= 5:
+                progress("Still verifying the source file...")
+                last_report = now
 
         try:
             registry = CloneRegistry(self.registry_path)
@@ -370,21 +407,32 @@ class RenameJobsScreen(Screen):
                         if _preview(registry, current.id) != current:
                             raise CloneError("Rename or mappings changed since preview; refresh and review again.")
                         progress(f"Job {finished + 1}/{len(previews)}: {current.old} -> {current.new}")
-                        remaining = clone_rename.apply_file_rename(registry, current.id, progress=progress)
+                        if mode == "sources":
+                            clone_rename.finish_file_rename(registry, current.id, progress=heartbeat)
+                            remaining = 0
+                        else:
+                            remaining = clone_rename.apply_file_rename(registry, current.id, progress=progress)
                         finished += 1
                         pending_jobs += bool(remaining)
                         pending_targets += remaining
             finally:
                 registry.close()
-            result = (f"Processed {finished}/{len(previews)} job(s); "
+            result = (f"Resumed {finished}/{len(previews)} source job(s); targets need separate confirmation."
+                      if mode == "sources" else
+                      f"Processed {finished}/{len(previews)} job(s); "
                       f"{pending_jobs} job(s) have {pending_targets} pending target(s).")
         except RenameCancelled:
             return
         except (CloneError, sqlite3.Error, OSError) as exc:
             job = f" at {current.old} [{current.id}]" if current is not None else ""
-            result = (f"Stopped after {finished}/{len(previews)} job(s){job}: {exc}. "
-                      f"Earlier jobs have {pending_targets} pending target(s). "
-                      "The current job may be partially applied; review remaining jobs.")
+            if mode == "sources":
+                result = (f"Stopped after {finished}/{len(previews)} job(s){job}: {exc}. "
+                          "The current source may have moved; review both names before retrying. "
+                          "Targets were not applied.")
+            else:
+                result = (f"Stopped after {finished}/{len(previews)} job(s){job}: {exc}. "
+                          f"Earlier jobs have {pending_targets} pending target(s). "
+                          "The current job may be partially applied; review remaining jobs.")
         if not worker.is_cancelled:
             self.app.call_from_thread(self._finished, "\n".join([*messages, result]))
 
