@@ -24,6 +24,7 @@ from .inventory import InventoryError, marker
 from .tui_bulk_local_delete import BulkLocalDeleteScreen
 from .tui_bulk_clone_rename import BulkCloneRenameScreen
 from .tui_bulk_clone_move import BulkCloneMoveScreen
+from .tui_bulk_clone_directory_move import BulkCloneDirectoryMoveScreen
 from .tui_bulk_clone_delete import BulkCloneDeleteScreen
 from .tui_bulk_local_rename import BulkLocalRenameScreen
 from .tui_bulk_local_transfer import BulkLocalCopyScreen, BulkLocalMoveScreen
@@ -692,6 +693,12 @@ class BrowserScreen(Screen):
     def move_marked_clones(self, event: DirectoryPane.MoveMarkedClonesToOther) -> None:
         if self.set_name is None:
             return
+        directory_flags = [stat.S_ISDIR(source.mode) for source in event.sources]
+        if any(directory_flags) and not all(directory_flags):
+            event.pane.query_one(".directory-status", Static).update(
+                "Move clone marks requires either files or directories, not a mixture."
+            )
+            return
         target = next((pane for pane in self.query(DirectoryPane) if pane is not event.pane), None)
         if target is None or target.current is None:
             event.pane.query_one(".directory-status", Static).update("Open the destination directory in the other pane.")
@@ -701,13 +708,21 @@ class BrowserScreen(Screen):
         except CloneError as exc:
             event.pane.query_one(".directory-status", Static).update(Text(str(exc)))
             return
-        screen = BulkCloneMoveScreen(self.registry_path, self.set_name, event.sources, destination)
+        screen = (
+            BulkCloneDirectoryMoveScreen(self.registry_path, self.set_name, event.sources, destination)
+            if all(directory_flags) else
+            BulkCloneMoveScreen(self.registry_path, self.set_name, event.sources, destination)
+        )
 
         def moved(success: bool | None) -> None:
             for name in screen.completed:
                 event.pane.marked.pop(name, None)
             if success:
-                self.notify(f"Moved {len(screen.completed):,} files; review queued targets under Renames.")
+                label = "directories" if all(directory_flags) else "files"
+                destination_jobs = "Directory moves" if all(directory_flags) else "Renames"
+                self.notify(
+                    f"Moved {len(screen.completed):,} {label}; review queued targets under {destination_jobs}."
+                )
             if screen.started:
                 event.pane.load_directory(event.sources[0].directory.root)
                 target.load_directory(destination.root)

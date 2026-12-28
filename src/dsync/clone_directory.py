@@ -156,6 +156,9 @@ def inspect_directory_change(registry: CloneRegistry, set_name: str, member_numb
                     raise CloneError(f"Not a directory: {old}")
                 if clone_rename._stat_at(new_fd, new.name) is not None:
                     raise CloneError(f"Destination already exists; nothing was overwritten: {new}")
+                if (old_info.st_dev != root_info.st_dev
+                        or os.fstat(new_fd).st_dev != root_info.st_dev):
+                    raise CloneError("Clone-directory moves must stay on the clone member's filesystem.")
                 clone_rename._check_parent(root, old.parts[:-1], old_fd)
                 clone_rename._check_parent(root, new.parts[:-1], new_fd)
         if (_member_path(member) != root or

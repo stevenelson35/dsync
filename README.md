@@ -237,6 +237,13 @@ separate confirmation under **Renames**. The batch stops at the first error; an 
 journaled source move can be reviewed and resumed under **Renames**. The source and destination
 must be on the same filesystem.
 
+The same **Move clone marks** action also supports marked directories, but a batch must contain
+only files or only directories. Each selected directory is independently tree-verified and journaled;
+the destination parent must already exist inside the same clone member. Only the selected member moves
+initially. Review and confirm other members separately under **Directory moves**. Earlier directory
+moves remain completed if a later one fails; an interrupted current move can be resumed under
+**Directory moves**.
+
 For a regular file outside clone sets, **Local copy >** previews and copies it to the
 other pane, including across filesystems. It retains the source, verifies the copied bytes, never
 overwrites a destination, and creates no clone job. Directories and symlinks are not supported.
