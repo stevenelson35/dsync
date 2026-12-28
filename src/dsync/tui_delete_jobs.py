@@ -146,6 +146,59 @@ class ConfirmDeletionScreen(ModalScreen[str | None]):
         self.dismiss(None)
 
 
+class ConfirmBulkDeletionScreen(ModalScreen[bool]):
+    BINDINGS = [("escape", "cancel", "Cancel")]
+    DEFAULT_CSS = """
+    ConfirmBulkDeletionScreen { align: center middle; }
+    ConfirmBulkDeletionScreen #bulk-deletion-confirm-dialog {
+        width: 90%; max-width: 100; height: 85%; max-height: 32;
+        background: $surface; border: solid $error; padding: 1 2;
+    }
+    ConfirmBulkDeletionScreen #bulk-deletion-confirm-details { height: 1fr; }
+    ConfirmBulkDeletionScreen #bulk-deletion-confirm-actions { height: auto; }
+    ConfirmBulkDeletionScreen #bulk-deletion-confirm-actions Button { min-width: 1; margin-right: 1; }
+    """
+
+    def __init__(self, previews: tuple[DeletionPreview, ...]):
+        super().__init__()
+        self.previews = previews
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="bulk-deletion-confirm-dialog"):
+            yield Static(Text(f"Review {len(self.previews):,} deletion job(s)"))
+            with VerticalScroll(id="bulk-deletion-confirm-details"):
+                yield Static(
+                    "IRREVERSIBLE: applying these exact jobs permanently deletes matching quarantined files "
+                    "on their available targets, without a recycle bin. The batch stops at the first error; "
+                    "earlier deletions remain. Jobs created after this preview are not included."
+                )
+                details = Text()
+                for preview in self.previews:
+                    details.append_text(_describe(preview))
+                    details.append("\n\n")
+                yield Static(details, id="bulk-deletion-jobs-details")
+            yield Input(placeholder="Type DELETE", id="bulk-deletion-confirmation")
+            with Horizontal(id="bulk-deletion-confirm-actions"):
+                yield Button("Apply reviewed jobs", id="bulk-deletion-confirm", variant="error",
+                             compact=True, disabled=True)
+                yield Button("Cancel", id="bulk-deletion-cancel", compact=True)
+
+    @on(Input.Changed, "#bulk-deletion-confirmation")
+    def changed(self) -> None:
+        self.query_one("#bulk-deletion-confirm", Button).disabled = (
+            self.query_one("#bulk-deletion-confirmation", Input).value != "DELETE"
+        )
+
+    @on(Button.Pressed, "#bulk-deletion-confirm")
+    def confirm(self) -> None:
+        if not self.query_one("#bulk-deletion-confirm", Button).disabled:
+            self.dismiss(True)
+
+    @on(Button.Pressed, "#bulk-deletion-cancel")
+    def action_cancel(self) -> None:
+        self.dismiss(False)
+
+
 class DeletionJobsScreen(Screen):
     BINDINGS = [("escape", "back", "Dashboard")]
     DEFAULT_CSS = """
@@ -187,6 +240,8 @@ class DeletionJobsScreen(Screen):
                     yield Button("Reconcile...", id="deletion-reconcile", compact=True, disabled=True)
                     yield Button("Refresh", id="deletion-refresh", compact=True)
                     yield Button("Back", id="deletion-back", compact=True)
+                with Horizontal(classes="deletion-actions"):
+                    yield Button("Apply pending jobs...", id="deletion-apply-all", compact=True, disabled=True)
         yield Footer()
 
     def on_mount(self) -> None:
@@ -195,7 +250,7 @@ class DeletionJobsScreen(Screen):
     def load_jobs(self) -> None:
         self.preview = None
         self.jobs = []
-        for selector in ("#deletion-apply", "#deletion-cancel", "#deletion-reconcile"):
+        for selector in ("#deletion-apply", "#deletion-cancel", "#deletion-reconcile", "#deletion-apply-all"):
             self.query_one(selector, Button).disabled = True
         self.query_one("#deletion-list", OptionList).clear_options()
         self.query_one("#deletion-details", Static).update("Loading deletions...")
@@ -220,6 +275,9 @@ class DeletionJobsScreen(Screen):
 
     def _show_jobs(self, jobs: list[tuple[str, str, int, bool]]) -> None:
         self.jobs = jobs
+        self.query_one("#deletion-apply-all", Button).disabled = not any(
+            pending and not cancelled for _, _, pending, cancelled in jobs
+        )
         options = self.query_one("#deletion-list", OptionList)
         options.add_options([Option(Text(f"{path} ({'cancelled' if cancelled else f'{pending} pending'}) "
                                          f"[{job_id[:8]}]"))
@@ -294,13 +352,113 @@ class DeletionJobsScreen(Screen):
                 self.running = True
                 self.pause_requested.clear()
                 for selector in ("#deletion-list", "#deletion-apply", "#deletion-cancel", "#deletion-reconcile",
-                                 "#deletion-refresh", "#deletion-back"):
+                                 "#deletion-apply-all", "#deletion-refresh", "#deletion-back"):
                     self.query_one(selector).disabled = True
                 self.query_one("#deletion-pause", Button).disabled = action != "apply"
                 self._status("Working...")
                 self._run(preview, action, target)
 
         self.app.push_screen(ConfirmDeletionScreen(preview, action), confirmed)
+
+    @on(Button.Pressed, "#deletion-apply-all")
+    def apply_all(self) -> None:
+        if self.running or not any(pending and not cancelled for _, _, pending, cancelled in self.jobs):
+            return
+        self.running = True
+        self.pause_requested.clear()
+        for selector in ("#deletion-list", "#deletion-apply", "#deletion-cancel", "#deletion-reconcile",
+                         "#deletion-apply-all", "#deletion-refresh", "#deletion-back"):
+            self.query_one(selector).disabled = True
+        self._status("Preparing pending jobs for review...")
+        self._prepare_bulk()
+
+    @work(thread=True, exclusive=True, group="deletion-run", exit_on_error=False)
+    def _prepare_bulk(self) -> None:
+        worker = get_current_worker()
+        try:
+            registry = CloneRegistry(self.registry_path)
+            try:
+                with clone_queue.job_lock(registry):
+                    previews = tuple(
+                        _preview(registry, job["id"]) for job in clone_delete.deletions(registry)
+                        if job["name"] == self.set_name and job["pending"] and not job["cancelled"]
+                    )
+            finally:
+                registry.close()
+        except (CloneError, sqlite3.Error, OSError) as exc:
+            if not worker.is_cancelled:
+                self.app.call_from_thread(self._finished, f"Could not prepare jobs: {exc}")
+            return
+        if not worker.is_cancelled:
+            if previews:
+                self.app.call_from_thread(self._confirm_bulk, previews)
+            else:
+                self.app.call_from_thread(self._finished, "No pending deletion jobs.")
+
+    def _confirm_bulk(self, previews: tuple[DeletionPreview, ...]) -> None:
+        def confirmed(accept: bool | None) -> None:
+            if accept:
+                self.query_one("#deletion-pause", Button).disabled = False
+                self._status("Checking reviewed jobs...")
+                self._run_bulk(previews)
+            else:
+                self._finished("No jobs applied.")
+
+        self.app.push_screen(ConfirmBulkDeletionScreen(previews), confirmed)
+
+    @work(thread=True, exclusive=True, group="deletion-run", exit_on_error=False)
+    def _run_bulk(self, previews: tuple[DeletionPreview, ...]) -> None:
+        worker = get_current_worker()
+        completed = pending_targets = 0
+        current: DeletionPreview | None = None
+        last_report = time.monotonic()
+
+        def checkpoint() -> None:
+            nonlocal last_report
+            if worker.is_cancelled:
+                raise DeletionStopped()
+            if self.pause_requested.is_set():
+                raise DeletionPaused()
+            now = time.monotonic()
+            if now - last_report >= 5:
+                self.app.call_from_thread(self._status, "Still verifying; pause is available.")
+                last_report = now
+
+        def progress(message: str) -> None:
+            checkpoint()
+            self.app.call_from_thread(self._status, message)
+
+        try:
+            registry = CloneRegistry(self.registry_path)
+            try:
+                with clone_queue.job_lock(registry):
+                    for current in previews:
+                        checkpoint()
+                        if _preview(registry, current.id) != current:
+                            raise CloneError("Deletion or mappings changed since preview; refresh and review again.")
+                    for current in previews:
+                        checkpoint()
+                        if _preview(registry, current.id) != current:
+                            raise CloneError("Deletion or mappings changed since preview; refresh and review again.")
+                        progress(f"Job {completed + 1}/{len(previews)}: {current.path}")
+                        pending_targets += clone_delete.apply_deletion(
+                            registry, current.id, progress=progress, checkpoint=checkpoint
+                        )
+                        completed += 1
+            finally:
+                registry.close()
+            result = f"Processed {completed}/{len(previews)} job(s); {pending_targets} target(s) remain pending."
+        except DeletionStopped:
+            return
+        except DeletionPaused:
+            result = (f"Paused after {completed}/{len(previews)} job(s); the current job may be partially applied. "
+                      "Review target states before confirming again.")
+        except (CloneError, sqlite3.Error, OSError) as exc:
+            location = f" at {current.path} [{current.id}]" if current is not None else ""
+            result = (f"Stopped after {completed}/{len(previews)} job(s){location}: {exc}. "
+                      "The current job may be partially applied; review target states.")
+        if not worker.is_cancelled:
+            self.app.call_from_thread(self._finished, result)
 
     @work(thread=True, exclusive=True, group="deletion-run", exit_on_error=False)
     def _run(self, preview: DeletionPreview, action: Action, target: str) -> None:

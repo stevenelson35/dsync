@@ -23,6 +23,7 @@ from .inventory import InventoryError, marker
 from .tui_bulk_local_delete import BulkLocalDeleteScreen
 from .tui_bulk_clone_rename import BulkCloneRenameScreen
 from .tui_bulk_clone_move import BulkCloneMoveScreen
+from .tui_bulk_clone_delete import BulkCloneDeleteScreen
 from .tui_bulk_local_rename import BulkLocalRenameScreen
 from .tui_bulk_local_transfer import BulkLocalCopyScreen, BulkLocalMoveScreen
 from .tui_clone_copy import CloneCopyScreen
@@ -122,7 +123,8 @@ class DirectoryPane(Vertical):
             yield Button("Local move >", classes="move-local", compact=True, disabled=True)
             yield Button("Move clone marks", classes="move-marked-clones", compact=True, disabled=True)
         with Horizontal(classes="pane-controls"):
-            yield Button("Local copy to other pane", classes="copy-local", compact=True, disabled=True)
+            yield Button("Local copy >", classes="copy-local", compact=True, disabled=True)
+            yield Button("Queue clone deletes", classes="delete-marked-clones", compact=True, disabled=True)
         with Horizontal(classes="pane-controls"):
             yield Button("Local delete...", classes="delete-local", compact=True, disabled=True)
             yield Button("Delete marked", classes="delete-marked", compact=True, disabled=True)
@@ -225,6 +227,7 @@ class DirectoryPane(Vertical):
         self.query_one(".rename-marked", Button).disabled = not self.marked
         self.query_one(".rename-marked-clones", Button).disabled = not self.marked or self.set_name is None
         self.query_one(".move-marked-clones", Button).disabled = not self.marked or self.set_name is None
+        self.query_one(".delete-marked-clones", Button).disabled = not self.marked or self.set_name is None
         self.query_one(".clear-marks", Button).disabled = not self.marked
 
     def _update_marks(self) -> None:
@@ -290,6 +293,22 @@ class DirectoryPane(Vertical):
                 self.load_directory(screen.entries[0][0].directory.root)
 
         self.app.push_screen(screen, deleted)
+
+    @on(Button.Pressed, ".delete-marked-clones")
+    def delete_marked_clones(self) -> None:
+        if not self.marked or self.set_name is None:
+            return
+        screen = BulkCloneDeleteScreen(self.registry_path, self.set_name, tuple(self.marked.values()))
+
+        def queued(success: bool | None) -> None:
+            for name in screen.completed:
+                self.marked.pop(name, None)
+            if success:
+                self.notify(f"Queued {len(screen.completed):,} deletion(s); review them under Deletions.")
+            if screen.started:
+                self.load_directory(screen.entries[0][0].directory.root)
+
+        self.app.push_screen(screen, queued)
 
     @on(Button.Pressed, ".rename-marked")
     def rename_marked(self) -> None:

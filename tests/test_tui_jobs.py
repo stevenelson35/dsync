@@ -11,7 +11,7 @@ from dsync.tui import DsyncApp
 from dsync.tui_jobs import ConfirmApplyScreen, ConfirmBulkApplyScreen, ConfirmCancelJobScreen, JobsScreen
 from dsync.tui_copy_jobs import ConfirmBulkCopyResumeScreen, ConfirmCopyResumeScreen, CopyJobsScreen
 from dsync.tui_rename_jobs import ConfirmBulkRenameScreen, ConfirmRenameJobScreen, RenameJobsScreen
-from dsync.tui_delete_jobs import ConfirmDeletionScreen, DeletionJobsScreen
+from dsync.tui_delete_jobs import ConfirmBulkDeletionScreen, ConfirmDeletionScreen, DeletionJobsScreen
 
 
 @pytest.fixture
@@ -234,6 +234,100 @@ def test_deletion_job_can_pause_during_verification_and_resume(tmp_path, monkeyp
             await app.workers.wait_for_complete()
             await pilot.pause()
             assert all(not (root / name).exists() for root in roots)
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("size", [(80, 24), (120, 40)])
+def test_bulk_deletion_applies_only_reviewed_jobs(tmp_path, size):
+    registry_path = tmp_path / "state.sqlite3"
+    registry = CloneRegistry(registry_path)
+    registry.create("Photos")
+    roots = [tmp_path / name for name in ("a", "b")]
+    names = tuple(f".dsync-quarantine-{digit * 32}--{digit}.jpg" for digit in ("a", "b", "c"))
+    for root in roots:
+        root.mkdir()
+        initialize(root, root.name)
+        registry.add_member("Photos", root, root)
+        for name in names:
+            (root / name).write_bytes(name.encode())
+    reviewed = [clone_delete.queue_deletion(registry, "Photos", 1, name) for name in names[:2]]
+    registry.close()
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=size) as pilot:
+            await pilot.click("#deletion-jobs")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await pilot.click("#deletion-apply-all")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert isinstance(app.screen, ConfirmBulkDeletionScreen)
+            assert [preview.id for preview in app.screen.previews] == reviewed
+            assert app.screen.query_one("#bulk-deletion-confirm").disabled
+            await pilot.press("escape")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert all((root / name).exists() for root in roots for name in names)
+            await pilot.click("#deletion-apply-all")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            registry = CloneRegistry(registry_path)
+            late = clone_delete.queue_deletion(registry, "Photos", 1, names[2])
+            registry.close()
+            assert late not in [preview.id for preview in app.screen.previews]
+            app.screen.query_one("#bulk-deletion-confirmation").value = "DELETE"
+            await pilot.pause()
+            await pilot.click("#bulk-deletion-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert all(not (root / name).exists() for root in roots for name in names[:2])
+            assert all((root / names[2]).exists() for root in roots)
+
+    asyncio.run(exercise())
+
+
+def test_bulk_deletion_rechecks_every_job_before_any_deletion(tmp_path):
+    registry_path = tmp_path / "state.sqlite3"
+    registry = CloneRegistry(registry_path)
+    registry.create("Photos")
+    roots = [tmp_path / name for name in ("a", "b")]
+    names = tuple(f".dsync-quarantine-{digit * 32}--{digit}.jpg" for digit in ("a", "b"))
+    for root in roots:
+        root.mkdir()
+        initialize(root, root.name)
+        registry.add_member("Photos", root, root)
+        for name in names:
+            (root / name).write_bytes(name.encode())
+    jobs = [clone_delete.queue_deletion(registry, "Photos", 1, name) for name in names]
+    registry.close()
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.click("#deletion-jobs")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await pilot.click("#deletion-apply-all")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            registry = CloneRegistry(registry_path)
+            with registry.conn:
+                registry.conn.execute("UPDATE clone_deletions SET digest=? WHERE id=?", ("0" * 64, jobs[1]))
+            registry.close()
+            app.screen.query_one("#bulk-deletion-confirmation").value = "DELETE"
+            await pilot.pause()
+            await pilot.click("#bulk-deletion-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            status = str(app.screen.query_one("#deletion-status", Static).content)
+            assert "changed since preview" in status and "Stopped after 0/2" in status
+            assert all((root / name).exists() for root in roots for name in names)
 
     asyncio.run(exercise())
 

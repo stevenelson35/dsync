@@ -18,6 +18,7 @@ from dsync.tui import BrowserScreen, DirectoryPane, DsyncApp
 from dsync.tui_bulk_local_delete import BulkLocalDeleteScreen, _validate_batch as _validate_delete_batch
 from dsync.tui_bulk_clone_rename import BulkCloneRenameScreen
 from dsync.tui_bulk_clone_move import BulkCloneMoveScreen
+from dsync.tui_bulk_clone_delete import BulkCloneDeleteScreen, _preview_all as _preview_delete_batch
 from dsync.tui_bulk_local_rename import BulkLocalRenameScreen, _validate_batch as _validate_rename_batch
 from dsync.tui_bulk_local_transfer import BulkLocalCopyScreen, BulkLocalMoveScreen, _validate_batch
 from dsync.tui_clone_rename import CloneRenameScreen
@@ -2779,6 +2780,69 @@ def test_bulk_clone_move_reports_interrupted_journal(browser_move_environment, m
     registry = CloneRegistry(registry_path)
     try:
         assert sorted(row["status"] for row in clone_rename.renames(registry)) == ["local_pending", "queued"]
+    finally:
+        registry.close()
+
+
+@pytest.mark.parametrize("size", [(80, 24), (120, 40)])
+def test_bulk_clone_deletion_queue_changes_no_files(browser_move_environment, size):
+    registry_path, roots = browser_move_environment
+    names = (".dsync-quarantine-" + "a" * 32 + "--photo.jpg",
+             ".dsync-quarantine-" + "b" * 32 + "--second.jpg")
+    for root in roots:
+        (root / "photo.jpg").rename(root / names[0])
+        (root / names[1]).write_bytes(b"second")
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=size) as pilot:
+            await pilot.click("#browse")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            pane = list(app.screen.query(DirectoryPane))[0]
+            for name in names:
+                pane.query_one(".directory-entries").highlighted = next(
+                    i for i, entry in enumerate(pane.entries) if entry[0] == name
+                )
+                await pilot.pause()
+                await pilot.click(pane.query_one(".mark-entry"))
+                await pilot.pause(0.25)
+            await pilot.click(pane.query_one(".delete-marked-clones"))
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert isinstance(app.screen, BulkCloneDeleteScreen)
+            assert app.screen.query_one("#bulk-clone-delete-confirm").disabled
+            details = str(app.screen.query_one("#bulk-clone-delete-details", Static).content)
+            assert all(name in details for name in names) and str(roots[1]) in details
+            app.screen.query_one("#bulk-clone-delete-confirmation", Input).value = "QUEUE"
+            await pilot.pause()
+            await pilot.click("#bulk-clone-delete-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert all((root / name).exists() for root in roots for name in names)
+
+    asyncio.run(exercise())
+    from dsync import clone_delete
+    registry = CloneRegistry(registry_path)
+    try:
+        jobs = clone_delete.deletions(registry)
+        assert len(jobs) == 2 and all(job["pending"] == 2 for job in jobs)
+    finally:
+        registry.close()
+
+
+def test_bulk_clone_deletion_rejects_multiple_quarantines_for_same_original(browser_move_environment):
+    registry_path, roots = browser_move_environment
+    names = (".dsync-quarantine-" + "a" * 32 + "--photo.jpg",
+             ".dsync-quarantine-" + "b" * 32 + "--photo.jpg")
+    (roots[0] / "photo.jpg").rename(roots[0] / names[0])
+    (roots[0] / names[1]).write_bytes(b"photo data")
+    entries = tuple((rename_anchor(roots[0], name), f".dsync-preview-{index}") for index, name in enumerate(names))
+    registry = CloneRegistry(registry_path)
+    try:
+        with pytest.raises(CloneError, match="same original name"):
+            _preview_delete_batch(registry, "Photos", entries)
+        assert all((roots[0] / name).exists() for name in names)
     finally:
         registry.close()
 

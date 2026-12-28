@@ -235,7 +235,7 @@ separate confirmation under **Renames**. The batch stops at the first error; an 
 journaled source move can be reviewed and resumed under **Renames**. The source and destination
 must be on the same filesystem.
 
-For a regular file outside clone sets, **Local copy to other pane** previews and copies it to the
+For a regular file outside clone sets, **Local copy >** previews and copies it to the
 other pane, including across filesystems. It retains the source, verifies the copied bytes, never
 overwrites a destination, and creates no clone job. Directories and symlinks are not supported.
 It creates the destination with the source's ordinary permission bits filtered by the process umask;
@@ -307,6 +307,13 @@ shows each job, its three names, and per-target state. **Apply...** requires typ
 requires the target ID shown in the job details. During application, **Pause** requests a stop
 at a safe checkpoint; review the target states and confirm again to resume. A file being verified
 may already have been staged when the pause takes effect.
+
+To queue several quarantined clone files, mark them, choose **Queue clone deletes**, review the
+files and members, and type `QUEUE`. This creates individual deletion jobs without deleting files.
+Under **Deletions**, **Apply pending jobs...** previews the exact pending jobs and targets and
+requires typing `DELETE`. Only those reviewed jobs are applied; jobs created later are excluded.
+The batch stops on the first error without undoing earlier deletions. Missing or offline targets
+remain pending, and **Pause** stops at a safe checkpoint. Review target states before resuming.
 
 Alternatively, use the CLI to preview and queue the exact quarantined name:
 
