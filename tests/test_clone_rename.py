@@ -1,3 +1,4 @@
+import errno
 import json
 import os
 import sqlite3
@@ -41,6 +42,197 @@ def test_rename_journals_source_then_applies_after_offline_member_reconnects(ren
     assert clone_rename.apply_file_rename(registry, rename_id) == 0
     assert (roots[2] / "photos" / "new.jpg").read_bytes() == b"photo data"
     assert all(not (root / "photos" / "old.jpg").exists() for root in roots)
+
+
+def test_move_cli_previews_and_requires_separate_propagation_confirmation(rename_environment, tmp_path, monkeypatch):
+    registry, roots = rename_environment
+    for root in roots:
+        (root / "photos" / "destination").mkdir()
+    monkeypatch.setattr("dsync.cli._registry", lambda: CloneRegistry(tmp_path / "state.sqlite3"))
+    runner = CliRunner()
+    args = ["clones", "move-file", "Photos", "1", "old.jpg", "destination/old.jpg"]
+    preview = runner.invoke(app, args)
+    assert preview.exit_code == 0, preview.output
+    assert "Preview only" in preview.output
+    assert clone_rename.renames(registry) == []
+    applied = runner.invoke(app, [*args, "--apply"])
+    assert applied.exit_code == 0, applied.output
+    rename_id = clone_rename.renames(registry)[0]["id"]
+    assert (roots[0] / "photos" / "destination" / "old.jpg").read_bytes() == b"photo data"
+    assert not (roots[0] / "photos" / "old.jpg").exists()
+    assert all((root / "photos" / "old.jpg").exists() for root in roots[1:])
+    declined = runner.invoke(app, ["clones", "rename-apply", rename_id], input="n\n")
+    assert declined.exit_code == 0, declined.output
+    assert all((root / "photos" / "old.jpg").exists() for root in roots[1:])
+    accepted = runner.invoke(app, ["clones", "rename-apply", rename_id], input="y\n")
+    assert accepted.exit_code == 0, accepted.output
+    assert all((root / "photos" / "destination" / "old.jpg").read_bytes() == b"photo data" for root in roots)
+    assert all(not (root / "photos" / "old.jpg").exists() for root in roots)
+
+
+def test_move_keeps_missing_destination_pending_and_refuses_overwrite(rename_environment):
+    registry, roots = rename_environment
+    for root in roots[:2]:
+        (root / "photos" / "destination").mkdir()
+    rename_id = clone_rename.start_file_move(registry, "Photos", 1, "old.jpg", "destination/new.jpg")
+    clone_rename.finish_file_rename(registry, rename_id)
+    target = roots[1] / "photos" / "destination" / "new.jpg"
+    target.write_bytes(b"keep")
+    with pytest.raises(CloneError, match="Both names exist"):
+        clone_rename.apply_file_rename(registry, rename_id)
+    assert target.read_bytes() == b"keep"
+    assert (roots[1] / "photos" / "old.jpg").read_bytes() == b"photo data"
+    target.unlink()
+    assert clone_rename.apply_file_rename(registry, rename_id) == 1
+    assert (roots[2] / "photos" / "old.jpg").exists()
+    (roots[2] / "photos" / "destination").mkdir()
+    assert clone_rename.apply_file_rename(registry, rename_id) == 0
+
+
+def test_move_recovers_after_interruption_and_syncs_both_directories(rename_environment, monkeypatch):
+    registry, roots = rename_environment
+    (roots[0] / "photos" / "destination").mkdir()
+    rename_id = clone_rename.start_file_move(registry, "Photos", 1, "old.jpg", "destination/new.jpg")
+    fsync = os.fsync
+    syncs = []
+
+    def interrupt_second(fd):
+        syncs.append(os.fstat(fd).st_ino)
+        if len(syncs) == 2:
+            raise OSError("simulated failure")
+        fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", interrupt_second)
+    with pytest.raises(CloneError, match="may have completed"):
+        clone_rename.finish_file_rename(registry, rename_id)
+    assert syncs == [(roots[0] / "photos").stat().st_ino, (roots[0] / "photos" / "destination").stat().st_ino]
+    assert clone_rename.renames(registry)[0]["status"] == "local_pending"
+    syncs.clear()
+
+    def record_sync(fd):
+        syncs.append(os.fstat(fd).st_ino)
+        fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", record_sync)
+    clone_rename.finish_file_rename(registry, rename_id)
+    assert syncs == [(roots[0] / "photos").stat().st_ino, (roots[0] / "photos" / "destination").stat().st_ino]
+    assert (roots[0] / "photos" / "destination" / "new.jpg").read_bytes() == b"photo data"
+    assert not (roots[0] / "photos" / "old.jpg").exists()
+
+
+def test_move_rejects_replaced_or_symlink_destination_directory(rename_environment):
+    registry, roots = rename_environment
+    destination = roots[0] / "photos" / "destination"
+    destination.mkdir()
+    _, _, _, info = clone_rename.inspect_file_move(registry, "Photos", 1, "old.jpg", "destination/new.jpg")
+    destination.rename(destination.with_name("former"))
+    destination.mkdir()
+    with pytest.raises(CloneError, match="destination directory changed since the preview"):
+        clone_rename.start_file_move(registry, "Photos", 1, "old.jpg", "destination/new.jpg",
+                                     expected_destination=info)
+    destination.rmdir()
+    destination.symlink_to(destination.with_name("former"), target_is_directory=True)
+    with pytest.raises(CloneError, match="Cannot inspect source"):
+        clone_rename.start_file_move(registry, "Photos", 1, "old.jpg", "destination/new.jpg")
+    assert (roots[0] / "photos" / "old.jpg").exists()
+    assert clone_rename.renames(registry) == []
+
+
+def test_move_refuses_destination_directory_replaced_during_verification(rename_environment):
+    registry, roots = rename_environment
+    destination = roots[0] / "photos" / "destination"
+    destination.mkdir()
+    rename_id = clone_rename.start_file_move(registry, "Photos", 1, "old.jpg", "destination/new.jpg")
+    moved = destination.with_name("former")
+    changed = False
+
+    def replace_destination():
+        nonlocal changed
+        if not changed:
+            destination.rename(moved)
+            destination.mkdir()
+            changed = True
+
+    with pytest.raises(CloneError, match="parent directory changed"):
+        clone_rename.finish_file_rename(registry, rename_id, replace_destination)
+    assert (roots[0] / "photos" / "old.jpg").read_bytes() == b"photo data"
+    assert not (moved / "new.jpg").exists()
+    assert not (destination / "new.jpg").exists()
+    assert clone_rename.renames(registry)[0]["status"] == "local_pending"
+
+
+def test_move_refuses_destination_changed_after_journaling(rename_environment):
+    registry, roots = rename_environment
+    destination = roots[0] / "photos" / "destination"
+    destination.mkdir()
+    _, _, _, info = clone_rename.inspect_file_move(registry, "Photos", 1, "old.jpg", "destination/new.jpg")
+    rename_id = clone_rename.start_file_move(registry, "Photos", 1, "old.jpg", "destination/new.jpg",
+                                             expected_destination=info)
+    destination.rename(destination.with_name("former"))
+    destination.mkdir()
+    with pytest.raises(CloneError, match="destination directory changed since the preview"):
+        clone_rename.finish_file_rename(registry, rename_id, expected_destination=(info.st_dev, info.st_ino))
+    assert (roots[0] / "photos" / "old.jpg").exists()
+    assert not (destination / "new.jpg").exists()
+    assert clone_rename.renames(registry)[0]["status"] == "local_pending"
+
+
+def test_move_cross_filesystem_failure_leaves_source_and_journal(rename_environment, monkeypatch):
+    registry, roots = rename_environment
+    (roots[0] / "photos" / "destination").mkdir()
+    rename_id = clone_rename.start_file_move(registry, "Photos", 1, "old.jpg", "destination/new.jpg")
+
+    def cross_device(*args, **kwargs):
+        raise OSError(errno.EXDEV, "Invalid cross-device link")
+
+    monkeypatch.setattr(clone_rename, "rename_noreplace", cross_device)
+    with pytest.raises(CloneError, match="cross-device"):
+        clone_rename.finish_file_rename(registry, rename_id)
+    assert (roots[0] / "photos" / "old.jpg").read_bytes() == b"photo data"
+    assert not (roots[0] / "photos" / "destination" / "new.jpg").exists()
+    assert clone_rename.renames(registry)[0]["status"] == "local_pending"
+
+
+def test_move_blocks_pending_jobs_at_both_paths(rename_environment):
+    registry, roots = rename_environment
+    (roots[0] / "photos" / "destination").mkdir()
+    clone_rename.start_file_move(registry, "Photos", 1, "old.jpg", "destination/new.jpg")
+    (roots[0] / "photos" / "destination" / "new.jpg").write_bytes(b"other")
+    for path in ("old.jpg", "destination/new.jpg"):
+        with pytest.raises(CloneError, match="pending rename"):
+            clone_queue.add_file(registry, "Photos", 1, path)
+    assert clone_queue.jobs(registry) == []
+
+
+@pytest.mark.parametrize("destination", ["../outside", "/absolute", ".dsync/data", "old.jpg"])
+def test_move_rejects_unsafe_or_unchanged_destination(rename_environment, destination):
+    registry, roots = rename_environment
+    with pytest.raises(CloneError):
+        clone_rename.start_file_move(registry, "Photos", 1, "old.jpg", destination)
+    assert (roots[0] / "photos" / "old.jpg").read_bytes() == b"photo data"
+    assert clone_rename.renames(registry) == []
+
+
+def test_move_portable_export_and_import(rename_environment, tmp_path):
+    registry, roots = rename_environment
+    for root in roots:
+        (root / "photos" / "destination").mkdir()
+    rename_id = clone_rename.start_file_move(registry, "Photos", 1, "old.jpg", "destination/new.jpg")
+    clone_rename.finish_file_rename(registry, rename_id)
+    sets_export = tmp_path / "sets.json"
+    jobs_export = tmp_path / "jobs.json"
+    registry.export_file(sets_export)
+    clone_rename.export_renames(registry, jobs_export)
+    other = CloneRegistry(tmp_path / "other.sqlite3")
+    try:
+        other.import_file(sets_export)
+        clone_rename.import_renames(other, jobs_export)
+        for root in roots:
+            other.map_drive(root)
+        assert clone_rename.apply_file_rename(other, rename_id) == 0
+        assert all((root / "photos" / "destination" / "new.jpg").read_bytes() == b"photo data" for root in roots)
+    finally:
+        other.close()
 
 
 def test_rename_refuses_pending_copy_and_propagation_jobs(rename_environment, tmp_path):

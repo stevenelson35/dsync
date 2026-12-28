@@ -275,6 +275,34 @@ def test_rename_jobs_resume_and_confirm_offline_targets(rename_job, tmp_path):
     registry.close()
 
 
+def test_rename_jobs_review_and_apply_move(tmp_path):
+    registry_path = tmp_path / "state.sqlite3"
+    registry = CloneRegistry(registry_path)
+    registry.create("Photos")
+    roots = [tmp_path / name for name in ("a", "b")]
+    for root in roots:
+        root.mkdir()
+        (root / "destination").mkdir()
+        initialize(root, root.name)
+        registry.add_member("Photos", root, root)
+        (root / "old.jpg").write_bytes(b"photo data")
+    rename_id = clone_rename.start_file_move(registry, "Photos", 1, "old.jpg", "destination/old.jpg")
+    clone_rename.finish_file_rename(registry, rename_id)
+    registry.close()
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await open_rename_jobs(app, pilot)
+            assert app.screen.preview.old == "old.jpg"
+            assert app.screen.preview.new == "destination/old.jpg"
+            await confirm_rename_job(app, pilot)
+            assert (roots[1] / "destination" / "old.jpg").read_bytes() == b"photo data"
+            assert not (roots[1] / "old.jpg").exists()
+
+    asyncio.run(exercise())
+
+
 def test_rename_jobs_reject_mapping_changed_after_confirmation(rename_job, tmp_path):
     registry_path, roots, _ = rename_job
 

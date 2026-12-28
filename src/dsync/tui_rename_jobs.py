@@ -1,4 +1,4 @@
-"""Review and confirm journaled clone-file renames."""
+"""Review and confirm journaled clone-file renames and moves."""
 
 import sqlite3
 import time
@@ -88,12 +88,12 @@ class ConfirmRenameJobScreen(ModalScreen[bool]):
 
     def compose(self) -> ComposeResult:
         with Vertical(id="rename-job-dialog"):
-            yield Static("Review this rename before continuing")
+            yield Static("Review this rename or move before continuing")
             with VerticalScroll(id="rename-job-confirm-details"):
                 yield Static(_describe(self.preview))
                 yield Static(
-                    "Resume the source rename?" if self.preview.status == "local_pending" else
-                    "Rename matching files on available targets? Existing names will not be overwritten."
+                    "Resume the source rename or move?" if self.preview.status == "local_pending" else
+                    "Rename or move matching files on available targets? Existing names will not be overwritten."
                 )
             with Horizontal(id="rename-job-confirm-actions"):
                 yield Button("Confirm", id="rename-job-confirm", variant="warning")
@@ -135,7 +135,7 @@ class RenameJobsScreen(Screen):
 
     def compose(self) -> ComposeResult:
         yield Header()
-        yield Static(Text(f"Clone renames: {self.set_name}"))
+        yield Static(Text(f"Clone renames and moves: {self.set_name}"))
         with Horizontal(id="rename-jobs-columns"):
             with Vertical(id="rename-jobs-list-column"):
                 yield Static("Select a rename")

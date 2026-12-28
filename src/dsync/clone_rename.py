@@ -52,6 +52,13 @@ def _new_path(old: PurePosixPath, name: str) -> PurePosixPath:
     return old.with_name(name)
 
 
+def _move_path(old: PurePosixPath, destination: str) -> PurePosixPath:
+    new = _relative(destination)
+    if new == old:
+        raise CloneError("The destination must differ from the current path.")
+    return new
+
+
 def _intersects(left: PurePosixPath, right: PurePosixPath) -> bool:
     return left == right or left in right.parents or right in left.parents
 
@@ -167,40 +174,55 @@ def _hash_at(fd: int, name: str, progress: Callable[[], None] | None = None) -> 
 
 
 def _rename_one(root: Path, old: PurePosixPath, new: PurePosixPath, size: int, digest: str,
-                progress: Callable[[], None] | None = None) -> bool:
+                progress: Callable[[], None] | None = None, *,
+                expected_destination: tuple[int, int] | None = None) -> bool:
     """Rename one matching file, or accept an already-completed matching rename."""
     root_info = root.stat()
     renamed = False
     try:
-        with _parent(root, old.parts[:-1]) as fd:
-            old_info, new_info = _stat_at(fd, old.name), _stat_at(fd, new.name)
+        with _parent(root, old.parts[:-1]) as old_fd, _parent(root, new.parts[:-1]) as new_fd:
+            destination_info = os.fstat(new_fd)
+            if expected_destination is not None and (
+                destination_info.st_dev, destination_info.st_ino
+            ) != expected_destination:
+                raise CloneError("The destination directory changed since the preview; review the pending job.")
+            old_info, new_info = _stat_at(old_fd, old.name), _stat_at(new_fd, new.name)
             if old_info is not None and new_info is not None:
                 raise CloneError(f"Both names exist; nothing was overwritten: {old} and {new}")
             if old_info is None and new_info is None:
                 return False
             name = old.name if old_info is not None else new.name
-            before, actual = _hash_at(fd, name, progress)
+            before, actual = _hash_at(old_fd if old_info is not None else new_fd, name, progress)
             if before.st_size != size or actual != digest:
                 raise CloneError(f"File contents differ from the queued rename: {name}")
-            _check_parent(root, old.parts[:-1], fd)
+            _check_parent(root, old.parts[:-1], old_fd)
+            _check_parent(root, new.parts[:-1], new_fd)
             if old_info is not None:
-                current = _stat_at(fd, old.name)
+                current = _stat_at(old_fd, old.name)
                 if current is None or _fingerprint(current) != _fingerprint(before):
                     raise CloneError(f"File changed before renaming: {old}")
-                rename_noreplace(fd, old.name, new.name)
+                rename_noreplace(old_fd, old.name, new.name, destination_fd=new_fd)
                 renamed = True
-                after = _stat_at(fd, new.name)
+                after = _stat_at(new_fd, new.name)
                 if after is None or (after.st_dev, after.st_ino) != (before.st_dev, before.st_ino):
                     raise CloneError("The renamed file changed during the operation.")
-                verified, actual = _hash_at(fd, new.name, progress)
+                verified, actual = _hash_at(new_fd, new.name, progress)
                 if verified.st_size != size or actual != digest:
                     raise CloneError("The renamed file changed during verification.")
-            os.fsync(fd)
-            _check_parent(root, old.parts[:-1], fd)
+            os.fsync(old_fd)
+            if old.parts[:-1] != new.parts[:-1]:
+                os.fsync(new_fd)
+            _check_parent(root, old.parts[:-1], old_fd)
+            _check_parent(root, new.parts[:-1], new_fd)
             current_root = root.stat()
             if (current_root.st_dev, current_root.st_ino) != (root_info.st_dev, root_info.st_ino):
                 raise CloneError("The clone directory changed during renaming.")
             return True
+    except FileNotFoundError as exc:
+        if not renamed:
+            return False
+        raise CloneError(f"Cannot rename {old}: {exc}. The rename may have completed; "
+                         "review both names before retrying.") from exc
     except (OSError, CloneError) as exc:
         outcome = " The rename may have completed; review both names before retrying." if renamed else ""
         raise CloneError(f"Cannot rename {old}: {exc}.{outcome}") from exc
@@ -230,6 +252,20 @@ def _validate_targets(registry: CloneRegistry, rename: sqlite3.Row, members: lis
 def inspect_file_rename(registry: CloneRegistry, name: str, member_number: int, path: str,
                         new_name: str) -> tuple[sqlite3.Row, Path, os.stat_result]:
     """Validate a rename preview without modifying the filesystem or recording a job."""
+    old = _relative(path)
+    member, root, info, _ = _inspect_change(registry, name, member_number, old, _new_path(old, new_name))
+    return member, root, info
+
+
+def inspect_file_move(registry: CloneRegistry, name: str, member_number: int, path: str,
+                      destination: str) -> tuple[sqlite3.Row, Path, os.stat_result, os.stat_result]:
+    """Validate a move preview and capture the destination directory identity."""
+    old = _relative(path)
+    return _inspect_change(registry, name, member_number, old, _move_path(old, destination))
+
+
+def _inspect_change(registry: CloneRegistry, name: str, member_number: int, old: PurePosixPath,
+                    new: PurePosixPath) -> tuple[sqlite3.Row, Path, os.stat_result, os.stat_result]:
     _schema(registry)
     set_id = registry.get_set(name)["id"]
     members = registry.members(name)
@@ -237,28 +273,28 @@ def inspect_file_rename(registry: CloneRegistry, name: str, member_number: int, 
         raise CloneError("A clone set needs at least two members.")
     if member_number < 1 or member_number > len(members):
         raise CloneError(f"Member number must be between 1 and {len(members)}.")
-    old = _relative(path)
-    new = _new_path(old, new_name)
     _check_other_sets(registry, set_id, members, old, new)
     _check_pending(registry, set_id, members, old, new)
     member = members[member_number - 1]
     root = _member_path(member)
     root_info = root.stat()
     try:
-        with _parent(root, old.parts[:-1]) as fd:
-            if _stat_at(fd, new.name) is not None:
+        with _parent(root, old.parts[:-1]) as old_fd, _parent(root, new.parts[:-1]) as new_fd:
+            if _stat_at(new_fd, new.name) is not None:
                 raise CloneError(f"Destination already exists; nothing was overwritten: {new}")
-            info = _stat_at(fd, old.name)
+            info = _stat_at(old_fd, old.name)
             if info is None or not stat.S_ISREG(info.st_mode):
                 raise CloneError(f"Not a regular file: {old}")
-            _check_parent(root, old.parts[:-1], fd)
+            destination_info = os.fstat(new_fd)
+            _check_parent(root, old.parts[:-1], old_fd)
+            _check_parent(root, new.parts[:-1], new_fd)
         current_root = root.stat()
         if (_member_path(member) != root or
                 (current_root.st_dev, current_root.st_ino) != (root_info.st_dev, root_info.st_ino)):
             raise CloneError("Source drive changed while inspecting the file.")
     except OSError as exc:
         raise CloneError(f"Cannot inspect source file: {exc}") from exc
-    return member, root, info
+    return member, root, info, destination_info
 
 
 def start_file_rename(registry: CloneRegistry, name: str, member_number: int, path: str, new_name: str,
@@ -267,7 +303,31 @@ def start_file_rename(registry: CloneRegistry, name: str, member_number: int, pa
                       expected_stat: os.stat_result | None = None,
                       expected_members: tuple[tuple[str, str, str | None], ...] | None = None) -> str:
     """Persist the rename and pending target definitions before changing any file."""
-    member, root, inspected = inspect_file_rename(registry, name, member_number, path, new_name)
+    old = _relative(path)
+    return _start_change(registry, name, member_number, old, _new_path(old, new_name), progress,
+                         expected_member=expected_member, expected_stat=expected_stat,
+                         expected_members=expected_members)
+
+
+def start_file_move(registry: CloneRegistry, name: str, member_number: int, path: str, destination: str,
+                    progress: Callable[[], None] | None = None, *,
+                    expected_member: tuple[str, str] | None = None,
+                    expected_stat: os.stat_result | None = None,
+                    expected_members: tuple[tuple[str, str, str | None], ...] | None = None,
+                    expected_destination: os.stat_result | None = None) -> str:
+    """Persist a move and pending target definitions before changing any file."""
+    old = _relative(path)
+    return _start_change(registry, name, member_number, old, _move_path(old, destination), progress,
+                         expected_member=expected_member, expected_stat=expected_stat,
+                         expected_members=expected_members, expected_destination=expected_destination)
+
+
+def _start_change(registry: CloneRegistry, name: str, member_number: int, old: PurePosixPath,
+                  new: PurePosixPath, progress: Callable[[], None] | None, *,
+                  expected_member: tuple[str, str] | None, expected_stat: os.stat_result | None,
+                  expected_members: tuple[tuple[str, str, str | None], ...] | None,
+                  expected_destination: os.stat_result | None = None) -> str:
+    member, root, inspected, destination_info = _inspect_change(registry, name, member_number, old, new)
     if expected_member and (member["drive_id"], member["relative_path"]) != expected_member:
         raise CloneError("Clone membership changed since the rename preview; preview it again.")
     if expected_stat and _fingerprint(inspected) != _fingerprint(expected_stat):
@@ -278,16 +338,25 @@ def start_file_rename(registry: CloneRegistry, name: str, member_number: int, pa
         (m["drive_id"], m["relative_path"], m["root"]) for m in members
     ) != expected_members:
         raise CloneError("Clone membership or mappings changed since the rename preview; preview it again.")
-    old, new = _relative(path), _new_path(_relative(path), new_name)
+    if expected_destination is not None and (
+        destination_info.st_dev, destination_info.st_ino
+    ) != (expected_destination.st_dev, expected_destination.st_ino):
+        raise CloneError("The destination directory changed since the preview; preview it again.")
     root_info = root.stat()
     try:
-        with _parent(root, old.parts[:-1]) as fd:
-            if _stat_at(fd, new.name) is not None:
+        with _parent(root, old.parts[:-1]) as old_fd, _parent(root, new.parts[:-1]) as new_fd:
+            current_destination = os.fstat(new_fd)
+            if (current_destination.st_dev, current_destination.st_ino) != (
+                destination_info.st_dev, destination_info.st_ino
+            ):
+                raise CloneError("The destination directory changed during verification.")
+            if _stat_at(new_fd, new.name) is not None:
                 raise CloneError(f"Destination already exists; nothing was overwritten: {new}")
-            info, digest = _hash_at(fd, old.name, progress)
+            info, digest = _hash_at(old_fd, old.name, progress)
             if _fingerprint(info) != _fingerprint(inspected):
                 raise CloneError("The selected file changed since inspection; preview it again.")
-            _check_parent(root, old.parts[:-1], fd)
+            _check_parent(root, old.parts[:-1], old_fd)
+            _check_parent(root, new.parts[:-1], new_fd)
         current_root = root.stat()
         if (_member_path(member) != root or
                 (current_root.st_dev, current_root.st_ino) != (root_info.st_dev, root_info.st_ino)):
@@ -328,7 +397,8 @@ def start_file_rename(registry: CloneRegistry, name: str, member_number: int, pa
 
 
 def finish_file_rename(registry: CloneRegistry, rename_id: str,
-                       progress: Callable[[], None] | None = None) -> str:
+                       progress: Callable[[], None] | None = None, *,
+                       expected_destination: tuple[int, int] | None = None) -> str:
     """Finish the original rename; a retry accepts a matching already-renamed file."""
     rename = _rename(registry, rename_id)
     with registry.conn:
@@ -344,8 +414,9 @@ def finish_file_rename(registry: CloneRegistry, rename_id: str,
         _validate_targets(registry, rename, members)
         _check_other_sets(registry, rename["set_id"], members, old, new)
         _check_pending(registry, rename["set_id"], members, old, new, exclude=rename["id"])
-        if not _rename_one(root, old, new, rename["size"], rename["digest"], progress):
-            raise CloneError("Neither the original nor the renamed source file exists.")
+        if not _rename_one(root, old, new, rename["size"], rename["digest"], progress,
+                           expected_destination=expected_destination):
+            raise CloneError("The original, destination, or a required directory is missing.")
         if _member_path(member) != root:
             raise CloneError("Source drive changed during renaming; review both names before retrying.")
         registry.conn.execute("UPDATE clone_file_renames SET status='queued' WHERE id=?", (rename["id"],))
@@ -450,7 +521,7 @@ def import_renames(registry: CloneRegistry, path: Path) -> None:
         if type(size) is not int or size < 0 or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
             raise CloneError(f"Invalid size or digest for rename {rename_id}.")
         old, new = _relative(old_value), _relative(new_value)
-        if old.as_posix() != old_value or new.as_posix() != new_value or _new_path(old, new.name) != new:
+        if old.as_posix() != old_value or new.as_posix() != new_value or old == new:
             raise CloneError(f"Invalid paths for rename {rename_id}.")
         target_data = item.get("targets")
         if not isinstance(target_data, list) or not target_data:
@@ -555,7 +626,7 @@ def apply_file_rename(registry: CloneRegistry, rename_id: str,
 
             if not _rename_one(root, old, new, rename["size"], rename["digest"], heartbeat):
                 if progress:
-                    progress(f"Pending {member['drive_name']}: neither name exists.")
+                    progress(f"Pending {member['drive_name']}: a file or required directory is missing.")
                 continue
             if _member_path(member) != root:
                 raise CloneError("A drive changed during renaming; review both names before retrying.")

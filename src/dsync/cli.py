@@ -458,6 +458,56 @@ def clones_rename_file(
         registry.close()
 
 
+@clones_app.command("move-file")
+def clones_move_file(
+    name: str,
+    member: int,
+    path: str,
+    destination: str,
+    apply: Annotated[bool, typer.Option(help="Move the selected copy and queue the other members.")] = False,
+) -> None:
+    """Preview or move one clone file to another path within the same member."""
+    registry = _registry()
+    try:
+        with clone_queue.job_lock(registry):
+            selected, root, info, destination_info = clone_rename.inspect_file_move(
+                registry, name, member, path, destination
+            )
+            members = registry.members(name)
+            member_snapshot = tuple((m["drive_id"], m["relative_path"], m["root"]) for m in members)
+            typer.echo(f"Clone set: {name}")
+            typer.echo(f"Source: {selected['drive_name']} [{selected['drive_id'][:8]}]: {root} / {path}")
+            typer.echo(f"Destination: {root} / {destination} ({info.st_size:,} bytes)")
+            typer.echo("Other members to queue:")
+            for target in members:
+                if (target["drive_id"], target["relative_path"]) != (
+                    selected["drive_id"], selected["relative_path"]
+                ):
+                    typer.echo(f"  {target['drive_name']} [{target['drive_id'][:8]}]: "
+                               f"{target['root'] or '(not mapped)'} / {target['relative_path']}")
+            typer.echo("The selected copy will be moved without overwriting; other members require confirmation.")
+            if not apply:
+                typer.echo("Preview only. Add --apply to move the selected copy.")
+                return
+            typer.echo("Verifying the source file...")
+            rename_id = clone_rename.start_file_move(
+                registry, name, member, path, destination, progress=_rename_heartbeat(),
+                expected_member=(selected["drive_id"], selected["relative_path"]), expected_stat=info,
+                expected_members=member_snapshot, expected_destination=destination_info,
+            )
+            typer.echo(f"Journaled move {rename_id}; use `dsync clones rename-resume {rename_id}` if interrupted.")
+            clone_rename.finish_file_rename(
+                registry, rename_id, progress=_rename_heartbeat(),
+                expected_destination=(destination_info.st_dev, destination_info.st_ino),
+            )
+            typer.echo("Other members are pending; review with `dsync clones rename-list`.")
+    except (CloneError, sqlite3.Error, OSError) as exc:
+        typer.secho(str(exc), fg="red", err=True)
+        raise typer.Exit(1) from exc
+    finally:
+        registry.close()
+
+
 def _show_rename(registry: CloneRegistry, rename_id: str) -> sqlite3.Row:
     rename = clone_rename.describe_rename(registry, rename_id)
     typer.echo(f"Rename {rename['id']}  {rename['name']}: {rename['old_path']} -> {rename['new_path']}")
@@ -472,7 +522,7 @@ def _show_rename(registry: CloneRegistry, rename_id: str) -> sqlite3.Row:
 
 @clones_app.command("rename-list")
 def clones_rename_list() -> None:
-    """List clone-file rename journals and their target status."""
+    """List clone-file rename and move journals and their target status."""
     registry = _registry()
     try:
         for rename in clone_rename.renames(registry):
@@ -486,7 +536,7 @@ def clones_rename_list() -> None:
 
 @clones_app.command("rename-resume")
 def clones_rename_resume(rename_id: str) -> None:
-    """Confirm and resume an interrupted source rename."""
+    """Confirm and resume an interrupted source rename or move."""
     registry = _registry()
     try:
         with clone_queue.job_lock(registry):
@@ -495,8 +545,8 @@ def clones_rename_resume(rename_id: str) -> None:
             if rename["status"] == "queued":
                 typer.echo("Source rename already completed; other members may still be pending.")
                 return
-            if not typer.confirm("Resume the source rename and queue the other members?", default=False):
-                typer.echo("No files renamed.")
+            if not typer.confirm("Resume the source rename or move and queue the other members?", default=False):
+                typer.echo("No files renamed or moved.")
                 return
             clone_rename.finish_file_rename(registry, rename["id"], progress=_rename_heartbeat())
             typer.echo("Source rename completed; other members remain pending.")
@@ -509,7 +559,7 @@ def clones_rename_resume(rename_id: str) -> None:
 
 @clones_app.command("rename-apply")
 def clones_rename_apply(rename_id: str) -> None:
-    """Confirm and apply a queued rename to available clone members."""
+    """Confirm and apply a queued rename or move to available clone members."""
     registry = _registry()
     try:
         with clone_queue.job_lock(registry):
@@ -520,8 +570,8 @@ def clones_rename_apply(rename_id: str) -> None:
             if not any(row["status"] == "pending" for row in clone_rename.targets(registry, rename["id"])):
                 typer.echo("No pending targets.")
                 return
-            if not typer.confirm("Rename matching files on available targets?", default=False):
-                typer.echo("No files renamed.")
+            if not typer.confirm("Rename or move matching files on available targets?", default=False):
+                typer.echo("No files renamed or moved.")
                 return
             remaining = clone_rename.apply_file_rename(registry, rename["id"], progress=typer.echo)
             if remaining:
