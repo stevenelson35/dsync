@@ -21,6 +21,9 @@ from .tui_files import DirectoryAnchor, RenameAnchor, _check_local_rename, direc
 
 
 def _validate(registry: CloneRegistry, source: RenameAnchor, destination: DirectoryAnchor) -> None:
+    if (source.directory.root.resolve(strict=True) != source.directory.root
+            or destination.root.resolve(strict=True) != destination.root):
+        raise CloneError("Move directories must be canonical paths without symlink aliases.")
     if rename_anchor(source.directory.root, source.name) != source:
         raise CloneError("The selected entry changed since preview.")
     if directory_anchor(destination.root) != destination:

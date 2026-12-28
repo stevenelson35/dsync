@@ -192,6 +192,15 @@ jobs. The source and destination must be on the same filesystem; cross-filesyste
 supported. Clone members, active registry files, symlinks, and conflicting pending copy sources
 remain protected. A failure after the move may require checking both paths.
 
+To move several unrelated entries, select each in one pane and use **Mark**, then choose
+**Move marked** to review their exact paths in the other pane. Marks survive pagination and
+refreshes, but are cleared when changing directories. All entries are checked before confirmation
+and rechecked before the batch starts; each move is checked again individually. The batch stops at
+the first error without undoing earlier moves. Successfully moved entries are unmarked; after a
+failure, inspect both paths for the failed entry before retrying. **Clear marks** removes the
+remaining selection. The same local-move restrictions apply, and no clone job is created.
+The batch is not journaled or resumable; after interruption, inspect both locations before retrying.
+
 For a regular file outside clone sets, **Local copy to other pane** previews and copies it to the
 other pane, including across filesystems. It retains the source, verifies the copied bytes, never
 overwrites a destination, and creates no clone job. Directories and symlinks are not supported.

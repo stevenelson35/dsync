@@ -3,6 +3,7 @@ import errno
 import os
 import tempfile
 import threading
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -14,6 +15,7 @@ from dsync.cli import app as cli_app
 from dsync.clones import CloneError, CloneRegistry
 from dsync.inventory import initialize
 from dsync.tui import BrowserScreen, DirectoryPane, DsyncApp
+from dsync.tui_bulk_local_move import BulkLocalMoveScreen, _validate_batch
 from dsync.tui_clone_rename import CloneRenameScreen
 from dsync.tui_clone_copy import CloneCopyScreen
 from dsync.tui_clone_delete import CloneDeleteScreen, _delete_local
@@ -855,6 +857,241 @@ def test_browser_local_move_works_without_a_clone_set(tmp_path, monkeypatch, kin
             assert any(entry[0] == "entry" for entry in right.entries)
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("size", [(80, 24), (120, 40)])
+def test_browser_bulk_local_move_confirms_files_and_directories(tmp_path, monkeypatch, size):
+    source, target = tmp_path / "source", tmp_path / "target"
+    source.mkdir()
+    target.mkdir()
+    (source / "file").write_text("file")
+    (source / "folder").mkdir()
+    (source / "folder" / "child").write_text("child")
+    monkeypatch.setenv("HOME", str(source))
+
+    async def exercise():
+        app = DsyncApp(tmp_path / "state.sqlite3")
+        async with app.run_test(size=size) as pilot:
+            await pilot.click("#browse")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            left, right = list(app.screen.query(DirectoryPane))
+            assert left.query_one(".directory-entries").region.height > 0
+            right.query_one(".directory-path", Input).value = str(target)
+            await pilot.click(right.query_one(".open"))
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            for name in ("file", "folder"):
+                left.query_one(".directory-entries").highlighted = next(
+                    i for i, entry in enumerate(left.entries) if entry[0] == name
+                )
+                await pilot.pause()
+                await pilot.click(left.query_one(".mark-entry"))
+                await pilot.pause(0.25)
+            assert set(left.marked) == {"file", "folder"}
+            await pilot.click(left.query_one(".move-marked"))
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert isinstance(app.screen, BulkLocalMoveScreen)
+            details = str(app.screen.query_one("#bulk-local-move-details", Static).content)
+            assert all(str(path / name) in details for path in (source, target) for name in ("file", "folder"))
+            await pilot.press("escape")
+            assert (source / "file").exists() and (source / "folder").exists()
+            assert set(left.marked) == {"file", "folder"}
+            await pilot.click(left.query_one(".move-marked"))
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await pilot.click("#bulk-local-move-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert (target / "file").read_text() == "file"
+            assert (target / "folder" / "child").read_text() == "child"
+            assert not (source / "file").exists() and not (source / "folder").exists()
+            assert not left.marked
+
+    asyncio.run(exercise())
+
+
+def test_bulk_local_move_rechecks_all_entries_before_any_move(tmp_path, monkeypatch):
+    source, target = tmp_path / "source", tmp_path / "target"
+    source.mkdir()
+    target.mkdir()
+    for name in ("a", "b"):
+        (source / name).write_text(name)
+    monkeypatch.setenv("HOME", str(source))
+
+    async def exercise():
+        app = DsyncApp(tmp_path / "state.sqlite3")
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.click("#browse")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            left, right = list(app.screen.query(DirectoryPane))
+            right.query_one(".directory-path", Input).value = str(target)
+            await pilot.click(right.query_one(".open"))
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            for index in range(2):
+                left.query_one(".directory-entries").highlighted = index
+                await pilot.pause()
+                await pilot.click(left.query_one(".mark-entry"))
+                await pilot.pause(0.25)
+            await pilot.click(left.query_one(".move-marked"))
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert not app.screen.query_one("#bulk-local-move-confirm").disabled
+            (source / "b").write_text("changed")
+            await pilot.click("#bulk-local-move-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            status = str(app.screen.query_one("#bulk-local-move-status", Static).content)
+            assert "before moving any entries" in status and "changed since preview" in status
+            assert (source / "a").exists() and (source / "b").exists()
+            assert not (target / "a").exists()
+
+    asyncio.run(exercise())
+
+
+def test_bulk_local_move_stops_on_uncertain_failure_and_retains_marks(tmp_path, monkeypatch):
+    source, target = tmp_path / "source", tmp_path / "target"
+    source.mkdir()
+    target.mkdir()
+    for name in ("a", "b", "c"):
+        (source / name).write_text(name)
+    monkeypatch.setenv("HOME", str(source))
+
+    def fail_after_second(registry_path, anchor, destination):
+        result = move_local(registry_path, anchor, destination)
+        if anchor.name == "b":
+            raise CloneError("The move may have completed; check both paths.")
+        return result
+
+    monkeypatch.setattr("dsync.tui_bulk_local_move.move_local", fail_after_second)
+
+    async def exercise():
+        app = DsyncApp(tmp_path / "state.sqlite3")
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.click("#browse")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            left, right = list(app.screen.query(DirectoryPane))
+            right.query_one(".directory-path", Input).value = str(target)
+            await pilot.click(right.query_one(".open"))
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            for index in range(3):
+                left.query_one(".directory-entries").highlighted = index
+                await pilot.pause()
+                await pilot.click(left.query_one(".mark-entry"))
+                await pilot.pause(0.25)
+            await pilot.click(left.query_one(".move-marked"))
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await pilot.click("#bulk-local-move-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            status = str(app.screen.query_one("#bulk-local-move-status", Static).content)
+            assert "Moved 1/3" in status and "stopped at b" in status and "may have completed" in status
+            assert (target / "a").exists() and (target / "b").exists()
+            assert (source / "c").exists() and not (target / "c").exists()
+            await pilot.press("escape")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert set(left.marked) == {"b", "c"}
+            await pilot.click(left.query_one(".clear-marks"))
+            assert not left.marked
+
+    asyncio.run(exercise())
+
+
+def test_bulk_local_move_marks_survive_pages_and_refresh_but_not_navigation(tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    source.mkdir()
+    for index in range(251):
+        (source / f"file-{index:03}").touch()
+    monkeypatch.setenv("HOME", str(source))
+
+    async def exercise():
+        app = DsyncApp(tmp_path / "state.sqlite3")
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.click("#browse")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            left = list(app.screen.query(DirectoryPane))[0]
+            await pilot.click(left.query_one(".mark-entry"))
+            await pilot.click(left.query_one(".next"))
+            await pilot.pause()
+            await pilot.click(left.query_one(".mark-entry"))
+            assert set(left.marked) == {"file-000", "file-250"}
+            left.load_directory(source)
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert set(left.marked) == {"file-000", "file-250"}
+            await pilot.click(left.query_one(".up"))
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert not left.marked
+
+    asyncio.run(exercise())
+
+
+def test_bulk_local_move_preflight_protects_destinations_and_symlink_aliases(tmp_path, monkeypatch):
+    source, target = tmp_path / "source", tmp_path / "target"
+    source.mkdir()
+    target.mkdir()
+    (source / "a").write_text("a")
+    (source / "b").write_text("b")
+    sources = tuple(rename_anchor(source, name) for name in ("a", "b"))
+    destination = directory_anchor(target)
+    (target / "b").write_text("keep")
+    with pytest.raises(CloneError, match="Destination already exists"):
+        _validate_batch(tmp_path / "state.sqlite3", sources, destination)
+    assert (source / "a").exists() and (target / "b").read_text() == "keep"
+    (target / "b").unlink()
+    alias = tmp_path / "alias"
+    alias.symlink_to(tmp_path, target_is_directory=True)
+    with pytest.raises(CloneError, match="canonical paths"):
+        _validate_batch(tmp_path / "state.sqlite3", (rename_anchor(alias / "source", "a"),), destination)
+    other_device = replace(destination, device=destination.device + 1)
+    monkeypatch.setattr("dsync.tui_local_move.directory_anchor", lambda root: other_device)
+    with pytest.raises(CloneError, match="across filesystems"):
+        _validate_batch(tmp_path / "state.sqlite3", sources, other_device)
+
+
+def test_bulk_local_move_preflight_protects_clone_and_pending_sources(browser_copy_environment):
+    registry_path, source, roots = browser_copy_environment
+    target = source / "target"
+    target.mkdir()
+    (source / "ordinary").write_text("ordinary")
+    (roots[0] / "clone").write_text("clone")
+    with pytest.raises(CloneError, match="clone members"):
+        _validate_batch(registry_path, (rename_anchor(roots[0], "clone"),), directory_anchor(target))
+    with pytest.raises(CloneError, match="clone members"):
+        _validate_batch(registry_path, (rename_anchor(source, "ordinary"),), directory_anchor(roots[0]))
+    registry = CloneRegistry(registry_path)
+    try:
+        clone_copy.start_copy(registry, "Photos", 1, source / "photo.jpg", "photo.jpg")
+    finally:
+        registry.close()
+    with pytest.raises(CloneError, match="pending copy references"):
+        _validate_batch(registry_path, (rename_anchor(source, "ordinary"), rename_anchor(source, "photo.jpg")),
+                        directory_anchor(target))
+    assert (source / "ordinary").exists() and (source / "photo.jpg").exists()
+    assert not (target / "ordinary").exists()
+
+
+def test_bulk_local_move_preflight_protects_registry(tmp_path):
+    registry_path = tmp_path / "state.sqlite3"
+    registry = CloneRegistry(registry_path)
+    clone_copy._schema(registry)
+    registry.close()
+    target = tmp_path / "target"
+    target.mkdir()
+    with pytest.raises(CloneError, match="registry"):
+        _validate_batch(registry_path, (rename_anchor(tmp_path, registry_path.name),), directory_anchor(target))
+    assert registry_path.exists()
 
 
 @pytest.fixture

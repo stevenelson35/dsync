@@ -20,6 +20,7 @@ from . import clone_queue, clone_rename
 from .clone_compare import Comparison, _member_path, compare_set
 from .clones import CloneError, CloneRegistry
 from .inventory import InventoryError, marker
+from .tui_bulk_local_move import BulkLocalMoveScreen
 from .tui_clone_copy import CloneCopyScreen
 from .tui_clone_delete import CloneDeleteScreen
 from .tui_clone_move import CloneMoveScreen
@@ -38,6 +39,12 @@ from .tui_rename_jobs import RenameJobsScreen
 
 class DirectoryPane(Vertical):
     PAGE_SIZE = 250
+
+    class MoveMarkedToOther(Message):
+        def __init__(self, pane: "DirectoryPane", sources: tuple[RenameAnchor, ...]):
+            super().__init__()
+            self.pane = pane
+            self.sources = sources
 
     class CopyToOther(Message):
         def __init__(self, pane: "DirectoryPane", source: RenameAnchor):
@@ -73,6 +80,7 @@ class DirectoryPane(Vertical):
         self.entries: list[tuple[str, bool, bool]] = []
         self.page = 0
         self.selected_entry: str | None = None
+        self.marked: dict[str, RenameAnchor] = {}
 
     def compose(self) -> ComposeResult:
         yield Static(self.title, classes="pane-title")
@@ -98,6 +106,10 @@ class DirectoryPane(Vertical):
             yield Button("Local copy to other pane", classes="copy-local", compact=True, disabled=True)
         with Horizontal(classes="pane-controls"):
             yield Button("Local delete...", classes="delete-local", compact=True, disabled=True)
+        with Horizontal(classes="pane-controls"):
+            yield Button("Mark", classes="mark-entry", compact=True, disabled=True)
+            yield Button("Move marked", classes="move-marked", compact=True, disabled=True)
+            yield Button("Clear marks", classes="clear-marks", compact=True, disabled=True)
         yield Static("Loading...", classes="directory-status")
         yield OptionList(classes="directory-entries", markup=False)
 
@@ -134,6 +146,10 @@ class DirectoryPane(Vertical):
         self.query_one(".directory-status", Static).update(Text(f"Cannot open directory: {message}"))
 
     def _show_directory(self, path: Path, entries: list[tuple[str, bool, bool]]) -> None:
+        if self.current != path and self.marked:
+            count = len(self.marked)
+            self.marked.clear()
+            self.notify(f"Cleared {count:,} mark(s) after changing directories.")
         self.current, self.entries, self.page = path, entries, 0
         self.query_one(Input).value = str(path)
         self._show_page()
@@ -154,7 +170,7 @@ class DirectoryPane(Vertical):
         start = self.page * self.PAGE_SIZE
         visible = self.entries[start:start + self.PAGE_SIZE]
         options.add_options([
-            Option(Text(f"{'[D]' if directory else '[L]' if link else '[F]'} {name}"), id=str(start + index))
+            Option(self._entry_label(name, directory, link), id=str(start + index))
             for index, (name, directory, link) in enumerate(visible)
         ])
         if visible:
@@ -162,10 +178,60 @@ class DirectoryPane(Vertical):
         total = len(self.entries)
         end = min(start + len(visible), total)
         self.query_one(".directory-status", Static).update(
-            f"{start + 1 if total else 0:,}-{end:,} of {total:,} entries."
+            f"{start + 1 if total else 0:,}-{end:,} of {total:,} entries; {len(self.marked):,} marked."
         )
         self.query_one(".previous", Button).disabled = self.page == 0
         self.query_one(".next", Button).disabled = end >= total
+        self._mark_controls()
+
+    def _entry_label(self, name: str, directory: bool, link: bool) -> Text:
+        kind = "[D]" if directory else "[L]" if link else "[F]"
+        return Text(f"{'[x]' if name in self.marked else '[ ]'} {kind} {name}")
+
+    def _mark_controls(self) -> None:
+        mark = self.query_one(".mark-entry", Button)
+        mark.disabled = self.selected_entry is None
+        mark.label = "Unmark" if self.selected_entry in self.marked else "Mark"
+        self.query_one(".move-marked", Button).disabled = not self.marked
+        self.query_one(".clear-marks", Button).disabled = not self.marked
+
+    def _update_marks(self) -> None:
+        options = self.query_one(OptionList)
+        start = self.page * self.PAGE_SIZE
+        visible = self.entries[start:start + self.PAGE_SIZE]
+        for index, (name, directory, link) in enumerate(visible):
+            options.replace_option_prompt_at_index(index, self._entry_label(name, directory, link))
+        total = len(self.entries)
+        end = min(start + len(visible), total)
+        self.query_one(".directory-status", Static).update(
+            f"{start + 1 if total else 0:,}-{end:,} of {total:,} entries; {len(self.marked):,} marked."
+        )
+        self._mark_controls()
+
+    @on(Button.Pressed, ".mark-entry")
+    def mark_entry(self) -> None:
+        if self.current is None or self.selected_entry is None:
+            return
+        name = self.selected_entry
+        if name in self.marked:
+            del self.marked[name]
+        else:
+            try:
+                self.marked[name] = rename_anchor(self.current, name)
+            except CloneError as exc:
+                self.query_one(".directory-status", Static).update(Text(str(exc)))
+                return
+        self._update_marks()
+
+    @on(Button.Pressed, ".clear-marks")
+    def clear_marks(self) -> None:
+        self.marked.clear()
+        self._update_marks()
+
+    @on(Button.Pressed, ".move-marked")
+    def move_marked(self) -> None:
+        if self.marked:
+            self.post_message(self.MoveMarkedToOther(self, tuple(self.marked.values())))
 
     @on(Input.Submitted)
     def submitted(self, event: Input.Submitted) -> None:
@@ -226,6 +292,7 @@ class DirectoryPane(Vertical):
         self.query_one(".move-local", Button).disabled = link
         self.query_one(".copy-local", Button).disabled = link or directory
         self.query_one(".delete-local", Button).disabled = link
+        self._mark_controls()
         quarantine = self.query_one(".quarantine-entry", Button)
         quarantine.label = "Restore" if original_name(name) is not None else "Quarantine"
         quarantine.disabled = link or directory or self.set_name is None
@@ -459,6 +526,31 @@ class BrowserScreen(Screen):
                 self.notify("Moved locally; no clone job was created.")
             if screen.started:
                 event.pane.load_directory(event.source.directory.root)
+                target.load_directory(destination.root)
+
+        self.app.push_screen(screen, moved)
+
+    @on(DirectoryPane.MoveMarkedToOther)
+    def move_marked(self, event: DirectoryPane.MoveMarkedToOther) -> None:
+        panes = list(self.query(DirectoryPane))
+        target = next((pane for pane in panes if pane is not event.pane), None)
+        if target is None or target.current is None:
+            event.pane.query_one(".directory-status", Static).update("Open the destination directory in the other pane.")
+            return
+        try:
+            destination = directory_anchor(target.current)
+        except CloneError as exc:
+            event.pane.query_one(".directory-status", Static).update(Text(str(exc)))
+            return
+        screen = BulkLocalMoveScreen(self.registry_path, event.sources, destination)
+
+        def moved(success: bool | None) -> None:
+            for name in screen.completed:
+                event.pane.marked.pop(name, None)
+            if success:
+                self.notify(f"Moved {len(screen.completed):,} entries locally; no clone job was created.")
+            if screen.started:
+                event.pane.load_directory(event.sources[0].directory.root)
                 target.load_directory(destination.root)
 
         self.app.push_screen(screen, moved)
