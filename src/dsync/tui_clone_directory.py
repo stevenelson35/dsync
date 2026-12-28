@@ -1,0 +1,483 @@
+"""Preview, apply, and recover journaled clone-directory moves."""
+
+import os
+import sqlite3
+import stat
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from rich.text import Text
+from textual import on, work
+from textual.app import ComposeResult
+from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.screen import ModalScreen, Screen
+from textual.widgets import Button, Footer, Header, Input, OptionList, Static
+from textual.widgets.option_list import Option
+from textual.worker import get_current_worker
+
+from . import clone_directory, clone_queue
+from .clone_compare import _fingerprint, _member_path
+from .clones import CloneError, CloneRegistry
+from .tui_files import RenameAnchor, directory_anchor
+
+
+@dataclass(frozen=True)
+class DirectoryMovePreview:
+    member_number: int
+    member_key: tuple[str, str]
+    members: tuple[tuple[str, str, str | None], ...]
+    old_path: str
+    new_path: str
+    info: os.stat_result = field(compare=False)
+    description: str
+    result: Path
+
+
+def _preview(registry: CloneRegistry, set_name: str, anchor: RenameAnchor,
+             destination: str) -> DirectoryMovePreview:
+    if not stat.S_ISDIR(anchor.mode):
+        raise CloneError("Select a directory for a clone-directory move.")
+    if directory_anchor(anchor.directory.root) != anchor.directory:
+        raise CloneError("The browser directory changed since the selection.")
+    source = anchor.directory.root / anchor.name
+    members = registry.members(set_name)
+    matches = []
+    for number, member in enumerate(members, 1):
+        try:
+            root = _member_path(member)
+        except CloneError:
+            continue
+        if source.is_relative_to(root) and source != root:
+            matches.append((number, member, source.relative_to(root).as_posix()))
+    if len(matches) != 1:
+        raise CloneError("Select a directory in exactly one accessible member of the selected clone set.")
+    number, member, old_path = matches[0]
+    selected, root, info = clone_directory.inspect_directory_change(
+        registry, set_name, number, old_path, destination
+    )
+    if (member["drive_id"], member["relative_path"]) != (selected["drive_id"], selected["relative_path"]):
+        raise CloneError("Clone membership changed; preview again.")
+    if root / old_path != source:
+        raise CloneError("The source drive mapping changed; preview again.")
+    expected = (anchor.device, anchor.inode, anchor.mode, anchor.size, anchor.mtime_ns, anchor.ctime_ns)
+    current = (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    if current != expected:
+        raise CloneError("The selected directory changed since it was selected.")
+    targets = [
+        f"  {item['drive_name']} [{item['drive_id'][:8]}]: "
+        f"{item['root'] or '(not mapped)'} / {item['relative_path']}"
+        for item in members if (item["drive_id"], item["relative_path"]) !=
+        (member["drive_id"], member["relative_path"])
+    ]
+    description = (
+        f"Clone set: {set_name}\nFrom: {root / old_path}\nTo: {root / destination}\n"
+        "The selected tree is verified and journaled before it is renamed. Other members are checked "
+        "and moved only after separate confirmation. Destination parents must already exist on each "
+        "member; existing destinations are never overwritten.\nOther members:\n" + "\n".join(targets)
+    )
+    snapshot = tuple((item["drive_id"], item["relative_path"], item["root"]) for item in members)
+    return DirectoryMovePreview(
+        number, (selected["drive_id"], selected["relative_path"]), snapshot,
+        old_path, destination, info, description, root / destination,
+    )
+
+
+class DirectoryMoveCancelled(Exception):
+    pass
+
+
+class CloneDirectoryMoveScreen(ModalScreen[Path | None]):
+    BINDINGS = [("escape", "cancel", "Cancel")]
+    DEFAULT_CSS = """
+    CloneDirectoryMoveScreen { align: center middle; }
+    CloneDirectoryMoveScreen #clone-directory-dialog {
+        width: 90%; max-width: 100; height: auto; max-height: 90%;
+        background: $surface; border: solid $primary; padding: 1 2;
+    }
+    CloneDirectoryMoveScreen #clone-directory-preview { height: auto; max-height: 10; overflow-y: auto; }
+    CloneDirectoryMoveScreen #clone-directory-actions { height: auto; }
+    CloneDirectoryMoveScreen #clone-directory-actions Button { min-width: 1; margin-right: 1; }
+    """
+
+    def __init__(self, registry_path: Path, set_name: str, anchor: RenameAnchor):
+        super().__init__()
+        self.registry_path, self.set_name, self.anchor = registry_path, set_name, anchor
+        self.preview: DirectoryMovePreview | None = None
+        self.moving = False
+        self.move_id: str | None = None
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="clone-directory-dialog"):
+            yield Static(Text(f"Clone-directory move: {self.anchor.directory.root / self.anchor.name}"))
+            yield Input(placeholder="Destination path relative to clone member",
+                        id="clone-directory-destination")
+            yield Static("Enter a destination path, then preview it.", id="clone-directory-preview")
+            with Horizontal(id="clone-directory-actions"):
+                yield Button("Preview", id="clone-directory-preview-button", compact=True)
+                yield Button("Move selected", id="clone-directory-confirm", compact=True, disabled=True)
+                yield Button("Cancel", id="clone-directory-cancel", compact=True)
+
+    @on(Input.Changed, "#clone-directory-destination")
+    def input_changed(self) -> None:
+        self.preview = None
+        self.query_one("#clone-directory-confirm", Button).disabled = True
+
+    @on(Input.Submitted, "#clone-directory-destination")
+    @on(Button.Pressed, "#clone-directory-preview-button")
+    def preview_move(self) -> None:
+        try:
+            registry = CloneRegistry(self.registry_path)
+            try:
+                preview = _preview(
+                    registry, self.set_name, self.anchor,
+                    self.query_one("#clone-directory-destination", Input).value,
+                )
+            finally:
+                registry.close()
+        except (CloneError, sqlite3.Error, OSError) as exc:
+            self.preview = None
+            self.query_one("#clone-directory-confirm", Button).disabled = True
+            self.query_one("#clone-directory-preview", Static).update(Text(str(exc)))
+            return
+        self.preview = preview
+        self.query_one("#clone-directory-preview", Static).update(Text(preview.description))
+        self.query_one("#clone-directory-confirm", Button).disabled = False
+
+    @on(Button.Pressed, "#clone-directory-confirm")
+    def confirm(self) -> None:
+        preview = self.preview
+        if preview is None or self.moving:
+            return
+        if self.query_one("#clone-directory-destination", Input).value != preview.new_path:
+            self.preview = None
+            self.query_one("#clone-directory-confirm", Button).disabled = True
+            self.query_one("#clone-directory-preview", Static).update("The path changed; preview it again.")
+            return
+        self.moving = True
+        for selector in ("#clone-directory-destination", "#clone-directory-preview-button",
+                         "#clone-directory-confirm", "#clone-directory-cancel"):
+            self.query_one(selector).disabled = True
+        self.query_one("#clone-directory-preview", Static).update("Verifying the selected directory tree...")
+        self.app.run_worker(lambda: self._move(preview), thread=True, exclusive=True,
+                            group="clone-directory-move", exit_on_error=False)
+
+    def _move(self, preview: DirectoryMovePreview) -> None:
+        worker = get_current_worker()
+        last_report = time.monotonic()
+
+        def heartbeat() -> None:
+            nonlocal last_report
+            if worker.is_cancelled:
+                raise DirectoryMoveCancelled()
+            now = time.monotonic()
+            if now - last_report >= 5:
+                self.app.call_from_thread(self._status, "Still verifying the directory tree...")
+                last_report = now
+
+        try:
+            heartbeat()
+            registry = CloneRegistry(self.registry_path)
+            try:
+                with clone_queue.job_lock(registry):
+                    fresh = _preview(registry, self.set_name, self.anchor, preview.new_path)
+                    if fresh != preview or _fingerprint(fresh.info) != _fingerprint(preview.info):
+                        raise CloneError("The selection or clone members changed; preview again.")
+                    move_id = clone_directory.start_directory_move(
+                        registry, self.set_name, preview.member_number, preview.old_path, preview.new_path,
+                        progress=heartbeat, expected_member=preview.member_key,
+                        expected_members=preview.members, expected_stat=preview.info,
+                    )
+                    self.move_id = move_id
+                    heartbeat()
+                    self.app.call_from_thread(self._status, f"Journaled {move_id}; moving selected directory...")
+                    clone_directory.finish_directory_move(registry, move_id, progress=heartbeat)
+            finally:
+                registry.close()
+        except DirectoryMoveCancelled:
+            return
+        except (CloneError, sqlite3.Error, OSError) as exc:
+            if not worker.is_cancelled:
+                detail = f" Review job {self.move_id} under Directory moves." if self.move_id else ""
+                self.app.call_from_thread(self._failed, str(exc) + detail)
+            return
+        if not worker.is_cancelled:
+            self.app.call_from_thread(self.dismiss, preview.result)
+
+    def _status(self, message: str) -> None:
+        self.query_one("#clone-directory-preview", Static).update(Text(message))
+
+    def _failed(self, message: str) -> None:
+        self.moving = False
+        self.preview = None
+        for selector in ("#clone-directory-destination", "#clone-directory-preview-button",
+                         "#clone-directory-cancel"):
+            self.query_one(selector).disabled = False
+        self._status(message)
+
+    @on(Button.Pressed, "#clone-directory-cancel")
+    def action_cancel(self) -> None:
+        if not self.moving:
+            self.dismiss(None)
+
+
+@dataclass(frozen=True)
+class DirectoryMoveJob:
+    id: str
+    set_name: str
+    old: str
+    new: str
+    status: str
+    pending: int
+    digest: str
+    targets: tuple[str, ...]
+
+
+def _job_preview(registry: CloneRegistry, move_id: str) -> DirectoryMoveJob:
+    row = clone_directory.describe_directory_rename(registry, move_id)
+    clone_directory.validate_directory_move(registry, row["id"])
+    targets = tuple(
+        f"{target['drive_name'] or '(missing member)'} [{target['drive_id'][:8]}]: "
+        f"{target['status']} - {target['root'] or '(not mapped)'} / {target['member_path']}"
+        for target in clone_directory.directory_targets(registry, row["id"])
+    )
+    return DirectoryMoveJob(
+        row["id"], row["name"], row["old_path"], row["new_path"], row["status"],
+        sum(target["status"] == "pending" for target in clone_directory.directory_targets(registry, row["id"])),
+        row["digest"], targets,
+    )
+
+
+def _describe_job(job: DirectoryMoveJob) -> Text:
+    text = Text(
+        f"Directory move {job.id}\n{job.set_name}: {job.old} -> {job.new}\n"
+        f"Tree manifest SHA-256: {job.digest}\nStatus: {job.status}; {job.pending} target(s) pending\n\nTargets:\n"
+    )
+    for target in job.targets:
+        text.append(f"  {target}\n")
+    text.append(
+        "\nMoves are no-overwrite and only accept trees matching the queued manifest. "
+        "Missing or offline members remain pending."
+    )
+    return text
+
+
+class ConfirmDirectoryMoveJobScreen(ModalScreen[bool]):
+    BINDINGS = [("escape", "cancel", "Cancel")]
+    DEFAULT_CSS = """
+    ConfirmDirectoryMoveJobScreen { align: center middle; }
+    ConfirmDirectoryMoveJobScreen #directory-move-confirm-dialog {
+        width: 90%; max-width: 100; height: 80%; max-height: 28;
+        background: $surface; border: solid $primary; padding: 1 2;
+    }
+    ConfirmDirectoryMoveJobScreen #directory-move-confirm-details { height: 1fr; }
+    ConfirmDirectoryMoveJobScreen #directory-move-confirm-actions { height: auto; }
+    ConfirmDirectoryMoveJobScreen #directory-move-confirm-actions Button { margin-right: 1; }
+    """
+
+    def __init__(self, job: DirectoryMoveJob):
+        super().__init__()
+        self.job = job
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="directory-move-confirm-dialog"):
+            yield Static("Review this directory move before continuing")
+            with VerticalScroll(id="directory-move-confirm-details"):
+                yield Static(_describe_job(self.job))
+                yield Static(
+                    "Resume the selected member's journaled move?" if self.job.status == "local_pending" else
+                    "Move matching directories on available targets? Existing destinations will not be overwritten."
+                )
+            with Horizontal(id="directory-move-confirm-actions"):
+                yield Button("Confirm", id="directory-move-confirm", variant="warning")
+                yield Button("Cancel", id="directory-move-cancel")
+
+    @on(Button.Pressed, "#directory-move-confirm")
+    def confirm(self) -> None:
+        self.dismiss(True)
+
+    @on(Button.Pressed, "#directory-move-cancel")
+    def action_cancel(self) -> None:
+        self.dismiss(False)
+
+
+class DirectoryMoveJobsScreen(Screen):
+    BINDINGS = [("escape", "back", "Dashboard")]
+    DEFAULT_CSS = """
+    DirectoryMoveJobsScreen #directory-move-jobs-columns { height: 1fr; }
+    DirectoryMoveJobsScreen #directory-move-jobs-list-column,
+    DirectoryMoveJobsScreen #directory-move-jobs-detail-column {
+        width: 1fr; border: solid $primary; padding: 0 1;
+    }
+    DirectoryMoveJobsScreen #directory-move-jobs-list,
+    DirectoryMoveJobsScreen #directory-move-jobs-detail-scroll { height: 1fr; }
+    DirectoryMoveJobsScreen #directory-move-jobs-status { height: auto; max-height: 6; overflow-y: auto; }
+    DirectoryMoveJobsScreen #directory-move-jobs-actions { height: auto; }
+    DirectoryMoveJobsScreen #directory-move-jobs-actions Button { min-width: 1; margin-right: 1; }
+    """
+
+    def __init__(self, registry_path: Path, set_name: str):
+        super().__init__()
+        self.registry_path, self.set_name = registry_path, set_name
+        self.jobs: list[DirectoryMoveJob] = []
+        self.preview: DirectoryMoveJob | None = None
+        self.selected_id: str | None = None
+        self.running = False
+
+    def compose(self) -> ComposeResult:
+        yield Header()
+        yield Static(Text(f"Clone-directory moves: {self.set_name}"))
+        with Horizontal(id="directory-move-jobs-columns"):
+            with Vertical(id="directory-move-jobs-list-column"):
+                yield Static("Select a directory move")
+                yield OptionList(id="directory-move-jobs-list", markup=False)
+            with Vertical(id="directory-move-jobs-detail-column"):
+                with VerticalScroll(id="directory-move-jobs-detail-scroll"):
+                    yield Static("", id="directory-move-jobs-details")
+                yield Static("", id="directory-move-jobs-status")
+                with Horizontal(id="directory-move-jobs-actions"):
+                    yield Button("Continue", id="directory-move-jobs-apply", compact=True, disabled=True)
+                    yield Button("Refresh", id="directory-move-jobs-refresh", compact=True)
+                    yield Button("Back", id="directory-move-jobs-back", compact=True)
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self.load_jobs()
+
+    def load_jobs(self) -> None:
+        self.preview = None
+        self.jobs = []
+        self.query_one("#directory-move-jobs-apply", Button).disabled = True
+        self.query_one("#directory-move-jobs-list", OptionList).clear_options()
+        self.query_one("#directory-move-jobs-details", Static).update("Loading directory moves...")
+        self._load()
+
+    @work(thread=True, exclusive=True, group="directory-move-jobs-load", exit_on_error=False)
+    def _load(self) -> None:
+        worker = get_current_worker()
+        try:
+            registry = CloneRegistry(self.registry_path)
+            try:
+                jobs = [
+                    _job_preview(registry, row["id"])
+                    for row in clone_directory.directory_renames(registry)
+                    if row["name"] == self.set_name
+                ]
+            finally:
+                registry.close()
+        except (CloneError, sqlite3.Error, OSError) as exc:
+            if not worker.is_cancelled:
+                self.app.call_from_thread(self._error, str(exc))
+            return
+        if not worker.is_cancelled:
+            self.app.call_from_thread(self._show_jobs, jobs)
+
+    def _show_jobs(self, jobs: list[DirectoryMoveJob]) -> None:
+        self.jobs = jobs
+        options = self.query_one("#directory-move-jobs-list", OptionList)
+        options.add_options([
+            Option(Text(f"{job.old} ({job.status}, {job.pending} pending) [{job.id[:8]}]"))
+            for job in jobs
+        ])
+        if jobs:
+            index = next((i for i, job in enumerate(jobs) if job.id == self.selected_id), 0)
+            options.highlighted = index
+            self._show_job(jobs[index])
+        else:
+            self.selected_id = None
+            self.query_one("#directory-move-jobs-details", Static).update("No directory moves in this clone set.")
+
+    @on(OptionList.OptionHighlighted, "#directory-move-jobs-list")
+    def select_job(self, event: OptionList.OptionHighlighted) -> None:
+        if not self.running and event.option_index < len(self.jobs):
+            self._show_job(self.jobs[event.option_index])
+
+    def _show_job(self, job: DirectoryMoveJob) -> None:
+        self.selected_id = job.id
+        self.preview = job
+        self.query_one("#directory-move-jobs-details", Static).update(_describe_job(job))
+        button = self.query_one("#directory-move-jobs-apply", Button)
+        button.label = "Resume source" if job.status == "local_pending" else "Apply targets"
+        button.disabled = job.status != "local_pending" and job.pending == 0
+
+    @on(Button.Pressed, "#directory-move-jobs-apply")
+    def apply(self) -> None:
+        job = self.preview
+        if self.running or job is None:
+            return
+
+        def confirmed(accept: bool) -> None:
+            if accept:
+                self.running = True
+                for selector in ("#directory-move-jobs-list", "#directory-move-jobs-apply",
+                                 "#directory-move-jobs-refresh", "#directory-move-jobs-back"):
+                    self.query_one(selector).disabled = True
+                self._status("Verifying...")
+                self._apply(job)
+
+        self.app.push_screen(ConfirmDirectoryMoveJobScreen(job), confirmed)
+
+    @work(thread=True, exclusive=True, group="directory-move-jobs-apply", exit_on_error=False)
+    def _apply(self, job: DirectoryMoveJob) -> None:
+        worker = get_current_worker()
+        last_report = time.monotonic()
+
+        def heartbeat() -> None:
+            nonlocal last_report
+            if worker.is_cancelled:
+                raise DirectoryMoveCancelled()
+            now = time.monotonic()
+            if now - last_report >= 5:
+                self.app.call_from_thread(self._status, "Still verifying the directory tree...")
+                last_report = now
+
+        try:
+            registry = CloneRegistry(self.registry_path)
+            try:
+                with clone_queue.job_lock(registry):
+                    current = _job_preview(registry, job.id)
+                    if current != job:
+                        raise CloneError("The directory move or mappings changed; refresh and review again.")
+                    heartbeat()
+                    if job.status == "local_pending":
+                        clone_directory.finish_directory_move(registry, job.id, progress=heartbeat)
+                        result = "Selected member moved; target members still need separate confirmation."
+                    else:
+                        remaining = clone_directory.apply_directory_move(
+                            registry, job.id, progress=lambda message: self.app.call_from_thread(self._status, message),
+                            heartbeat=heartbeat,
+                        )
+                        result = f"Move processed; {remaining} target(s) remain pending."
+            finally:
+                registry.close()
+        except DirectoryMoveCancelled:
+            return
+        except (CloneError, sqlite3.Error, OSError) as exc:
+            if not worker.is_cancelled:
+                result = f"Stopped: {exc}. Review both source and destination names before retrying."
+        if not worker.is_cancelled:
+            self.app.call_from_thread(self._finished, result)
+
+    def _status(self, message: str) -> None:
+        self.query_one("#directory-move-jobs-status", Static).update(Text(message))
+
+    def _finished(self, message: str) -> None:
+        self.running = False
+        self._status(message)
+        for selector in ("#directory-move-jobs-list", "#directory-move-jobs-apply",
+                         "#directory-move-jobs-refresh", "#directory-move-jobs-back"):
+            self.query_one(selector).disabled = False
+        self.load_jobs()
+
+    def _error(self, message: str) -> None:
+        self.query_one("#directory-move-jobs-details", Static).update(Text(message))
+
+    @on(Button.Pressed, "#directory-move-jobs-refresh")
+    def refresh_jobs(self) -> None:
+        if not self.running:
+            self.load_jobs()
+
+    @on(Button.Pressed, "#directory-move-jobs-back")
+    def back(self) -> None:
+        if not self.running:
+            self.app.pop_screen()

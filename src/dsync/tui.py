@@ -2,6 +2,7 @@
 
 import os
 import sqlite3
+import stat
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,7 +17,7 @@ from textual.widgets import Button, Footer, Header, Input, OptionList, Static
 from textual.widgets.option_list import Option
 from textual.worker import get_current_worker
 
-from . import clone_queue, clone_rename
+from . import clone_directory, clone_queue, clone_rename
 from .clone_compare import Comparison, _member_path, compare_set
 from .clones import CloneError, CloneRegistry
 from .inventory import InventoryError, marker
@@ -27,6 +28,7 @@ from .tui_bulk_clone_delete import BulkCloneDeleteScreen
 from .tui_bulk_local_rename import BulkLocalRenameScreen
 from .tui_bulk_local_transfer import BulkLocalCopyScreen, BulkLocalMoveScreen
 from .tui_clone_copy import CloneCopyScreen
+from .tui_clone_directory import CloneDirectoryMoveScreen, DirectoryMoveJobsScreen
 from .tui_clone_delete import CloneDeleteScreen
 from .tui_clone_move import CloneMoveScreen
 from .tui_clone_quarantine import CloneQuarantineScreen, original_name, quarantine_name
@@ -395,7 +397,9 @@ class DirectoryPane(Vertical):
         name, directory, link = self.entries[index]
         self.selected_entry = None if link else name
         self.query_one(".rename-entry", Button).disabled = link
-        self.query_one(".clone-rename-entry", Button).disabled = link or directory or self.set_name is None
+        clone_rename_button = self.query_one(".clone-rename-entry", Button)
+        clone_rename_button.label = "Clone dir move" if directory else "Clone rename"
+        clone_rename_button.disabled = link or self.set_name is None
         self.query_one(".copy-to-other", Button).disabled = link or directory or self.set_name is None
         self.query_one(".move-to-other", Button).disabled = link or directory or self.set_name is None
         self.query_one(".move-local", Button).disabled = link
@@ -437,6 +441,14 @@ class DirectoryPane(Vertical):
             anchor = rename_anchor(self.current, self.selected_entry)
         except CloneError as exc:
             self.query_one(".directory-status", Static).update(Text(str(exc)))
+            return
+        if stat.S_ISDIR(anchor.mode):
+            def moved(path: Path | None) -> None:
+                if path is not None:
+                    self.notify(f"Moved selected directory to {path}; review targets under Directory moves.")
+                    self.load_directory(anchor.directory.root)
+
+            self.app.push_screen(CloneDirectoryMoveScreen(self.registry_path, self.set_name, anchor), moved)
             return
 
         def renamed(path: Path | None) -> None:
@@ -1550,8 +1562,9 @@ class DsyncApp(App):
     #sets { height: 1fr; }
     #details { height: 1fr; overflow-y: auto; }
     #scan-status { height: auto; max-height: 8; overflow-y: auto; }
-    #actions, #operation-actions, #recovery-actions { height: auto; }
-    #actions Button, #operation-actions Button, #recovery-actions Button { min-width: 1; margin-right: 1; }
+    #actions, #operation-actions, #recovery-actions, #directory-recovery-actions { height: auto; }
+    #actions Button, #operation-actions Button, #recovery-actions Button,
+    #directory-recovery-actions Button { min-width: 1; margin-right: 1; }
     #browser-title, .pane-title { height: 1; text-style: bold; }
     #browser-panes { height: 1fr; }
     .directory-pane { width: 1fr; border: solid $primary; padding: 0 1; }
@@ -1611,6 +1624,8 @@ class DsyncApp(App):
                     yield Button("Renames", id="rename-jobs", compact=True)
                     yield Button("Copies", id="copy-jobs", compact=True)
                     yield Button("Deletions", id="deletion-jobs", compact=True)
+                with Horizontal(id="directory-recovery-actions"):
+                    yield Button("Directory moves", id="directory-move-jobs", compact=True)
         yield Footer()
 
     def on_mount(self) -> None:
@@ -1629,6 +1644,7 @@ class DsyncApp(App):
             self.query_one("#remove-member", Button).disabled = True
             self.query_one("#jobs", Button).disabled = True
             self.query_one("#rename-jobs", Button).disabled = True
+            self.query_one("#directory-move-jobs", Button).disabled = True
             self.query_one("#copy-jobs", Button).disabled = True
             self.query_one("#deletion-jobs", Button).disabled = True
             return
@@ -1651,6 +1667,7 @@ class DsyncApp(App):
                 self.query_one("#remove-member", Button).disabled = True
                 self.query_one("#jobs", Button).disabled = True
                 self.query_one("#rename-jobs", Button).disabled = True
+                self.query_one("#directory-move-jobs", Button).disabled = True
                 self.query_one("#copy-jobs", Button).disabled = True
                 self.query_one("#deletion-jobs", Button).disabled = True
         except (CloneError, sqlite3.Error, OSError) as exc:
@@ -1660,6 +1677,7 @@ class DsyncApp(App):
             self.query_one("#remove-member", Button).disabled = True
             self.query_one("#jobs", Button).disabled = True
             self.query_one("#rename-jobs", Button).disabled = True
+            self.query_one("#directory-move-jobs", Button).disabled = True
             self.query_one("#copy-jobs", Button).disabled = True
             self.query_one("#deletion-jobs", Button).disabled = True
         finally:
@@ -1686,10 +1704,12 @@ class DsyncApp(App):
         pending = [job for job in clone_queue.jobs(registry) if job["name"] == name and job["pending"]]
         renames = [job for job in clone_rename.renames(registry)
                    if job["name"] == name and (job["status"] == "local_pending" or job["pending"] or not job["targets"])]
+        directory_moves = [job for job in clone_directory.directory_renames(registry) if job["name"] == name]
         pending_copies = registry.conn.execute(
             "SELECT COUNT(*) FROM clone_copies WHERE set_id=? AND status='pending'", (registry.get_set(name)["id"],)
         ).fetchone()[0]
         details.append(f"\n{len(pending):,} propagation job(s) pending.\n{len(renames):,} rename job(s) pending."
+                       f"\n{len(directory_moves):,} directory move(s) recorded."
                        f"\n{pending_copies:,} copy job(s) pending.")
         self.query_one("#details", Static).update(details)
         self.query_one("#add-member", Button).disabled = self.comparing
@@ -1697,6 +1717,7 @@ class DsyncApp(App):
         self.query_one("#compare", Button).disabled = self.comparing or len(members) < 2
         self.query_one("#jobs", Button).disabled = self.comparing
         self.query_one("#rename-jobs", Button).disabled = self.comparing
+        self.query_one("#directory-move-jobs", Button).disabled = self.comparing
         self.query_one("#copy-jobs", Button).disabled = self.comparing
         self.query_one("#deletion-jobs", Button).disabled = self.comparing
         self.query_one("#local-move-jobs", Button).disabled = self.comparing
@@ -1714,6 +1735,7 @@ class DsyncApp(App):
             self.query_one("#remove-member", Button).disabled = True
             self.query_one("#jobs", Button).disabled = True
             self.query_one("#rename-jobs", Button).disabled = True
+            self.query_one("#directory-move-jobs", Button).disabled = True
             self.query_one("#copy-jobs", Button).disabled = True
             self.query_one("#deletion-jobs", Button).disabled = True
             return
@@ -1726,6 +1748,7 @@ class DsyncApp(App):
             self.query_one("#remove-member", Button).disabled = True
             self.query_one("#jobs", Button).disabled = True
             self.query_one("#rename-jobs", Button).disabled = True
+            self.query_one("#directory-move-jobs", Button).disabled = True
             self.query_one("#copy-jobs", Button).disabled = True
             self.query_one("#deletion-jobs", Button).disabled = True
         finally:
@@ -1778,6 +1801,12 @@ class DsyncApp(App):
             self.push_screen(RenameJobsScreen(self.registry_path, self.selected_name),
                              lambda _: self.action_refresh_dashboard())
 
+    @on(Button.Pressed, "#directory-move-jobs")
+    def show_directory_move_jobs(self) -> None:
+        if self.selected_name is not None:
+            self.push_screen(DirectoryMoveJobsScreen(self.registry_path, self.selected_name),
+                             lambda _: self.action_refresh_dashboard())
+
     @on(Button.Pressed, "#copy-jobs")
     def show_copy_jobs(self) -> None:
         if self.selected_name is not None:
@@ -1805,6 +1834,7 @@ class DsyncApp(App):
             self.query_one("#remove-member", Button).disabled = True
             self.query_one("#jobs", Button).disabled = True
             self.query_one("#rename-jobs", Button).disabled = True
+            self.query_one("#directory-move-jobs", Button).disabled = True
             self.query_one("#copy-jobs", Button).disabled = True
             self.query_one("#deletion-jobs", Button).disabled = True
             self.query_one("#local-move-jobs", Button).disabled = True

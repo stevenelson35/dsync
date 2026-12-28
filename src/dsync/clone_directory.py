@@ -1,0 +1,396 @@
+"""Journaled rename and move of an identical directory across clone members."""
+
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import stat
+import uuid
+from pathlib import Path, PurePosixPath
+from typing import Callable
+
+from . import clone_queue, clone_rename
+from .clone_compare import _entries, _fingerprint, _member_path
+from .clones import CloneError, CloneRegistry, _check_registry_path
+from .safe_fs import rename_noreplace
+
+
+def _schema(registry: CloneRegistry) -> None:
+    clone_rename._schema(registry)
+    registry.conn.executescript("""
+        CREATE TABLE IF NOT EXISTS clone_directory_renames (
+            id TEXT PRIMARY KEY, set_id TEXT NOT NULL REFERENCES clone_sets(id),
+            source_drive TEXT NOT NULL, source_member TEXT NOT NULL,
+            old_path TEXT NOT NULL, new_path TEXT NOT NULL, manifest TEXT NOT NULL, digest TEXT NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ('local_pending', 'queued'))
+        );
+        CREATE TABLE IF NOT EXISTS clone_directory_rename_targets (
+            id TEXT PRIMARY KEY, rename_id TEXT NOT NULL REFERENCES clone_directory_renames(id),
+            drive_id TEXT NOT NULL, member_path TEXT NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ('pending', 'completed')),
+            UNIQUE(rename_id, drive_id, member_path)
+        );
+    """)
+
+
+def _relative(value: str) -> PurePosixPath:
+    path = clone_rename._relative(value)
+    if not path.parts:
+        raise CloneError("A clone directory operation must select a subdirectory, not its member root.")
+    return path
+
+
+def _destination(path: PurePosixPath, value: str) -> PurePosixPath:
+    result = _relative(value)
+    if result == path:
+        raise CloneError("The new directory path must differ from the current path.")
+    if path in result.parents:
+        raise CloneError("A directory cannot be moved inside itself.")
+    return result
+
+
+def _manifest(root: Path, relative: PurePosixPath, progress: Callable[[], None] | None = None
+              ) -> tuple[str, str, os.stat_result]:
+    directory = root / relative
+    info = directory.stat(follow_symlinks=False)
+    if not stat.S_ISDIR(info.st_mode):
+        raise CloneError(f"Not a regular directory: {relative}")
+    try:
+        (directory / ".dsync").lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        raise CloneError("Clone directory operations cannot include dsync metadata.")
+    lines = []
+    directories = {".": _fingerprint(info)}
+    for item, entry, entry_info in _entries(directory):
+        if any(part.casefold() == ".dsync" for part in PurePosixPath(item).parts):
+            raise CloneError("Clone directory operations cannot include dsync metadata.")
+        if stat.S_ISDIR(entry_info.st_mode):
+            directories[item] = _fingerprint(entry_info)
+            record = ("dir", item)
+        else:
+            parts = PurePosixPath(item).parts
+            with clone_rename._parent(directory, parts[:-1]) as fd:
+                file_info, file_digest = clone_rename._hash_at(fd, parts[-1], progress)
+            if _fingerprint(file_info) != _fingerprint(entry_info):
+                raise CloneError(f"File changed during directory verification: {entry}")
+            record = ("file", item, entry_info.st_size, file_digest)
+        line = json.dumps(record, separators=(",", ":"))
+        lines.append(line)
+        if progress:
+            progress()
+    lines.sort()
+    normalized = "\n".join(lines) + "\n"
+    digest = hashlib.sha256(normalized.encode()).hexdigest()
+    for item, expected in directories.items():
+        path = directory if item == "." else directory / item
+        try:
+            current = path.stat(follow_symlinks=False)
+        except OSError as exc:
+            raise CloneError(f"Directory changed during verification: {path}") from exc
+        if _fingerprint(current) != expected:
+            raise CloneError(f"Directory changed during verification: {path}")
+    after = directory.stat(follow_symlinks=False)
+    if _fingerprint(after) != _fingerprint(info):
+        raise CloneError(f"Directory changed during verification: {directory}")
+    return normalized, digest, info
+
+
+def _validated_manifest(root: Path, path: PurePosixPath, manifest: str, digest: str,
+                        progress: Callable[[], None] | None = None) -> os.stat_result:
+    actual_manifest, actual_digest, info = _manifest(root, path, progress)
+    if actual_manifest != manifest or actual_digest != digest:
+        raise CloneError(f"Directory tree differs from the queued operation: {root / path}")
+    return info
+
+
+def _members(registry: CloneRegistry, rename: sqlite3.Row) -> list[sqlite3.Row]:
+    name = registry.conn.execute("SELECT name FROM clone_sets WHERE id=?", (rename["set_id"],)).fetchone()
+    if name is None:
+        raise CloneError("The clone set for this directory operation no longer exists.")
+    members = registry.members(name["name"])
+    keys = {(member["drive_id"], member["relative_path"]) for member in members}
+    targets = registry.conn.execute(
+        "SELECT drive_id, member_path FROM clone_directory_rename_targets WHERE rename_id=?", (rename["id"],)
+    ).fetchall()
+    source = (rename["source_drive"], rename["source_member"])
+    if len(keys) < 2 or source not in keys or keys - {source} != {
+        (target["drive_id"], target["member_path"]) for target in targets
+    }:
+        raise CloneError("Clone membership changed since the directory operation was queued; review it.")
+    return members
+
+
+def _check_paths(registry: CloneRegistry, rename: sqlite3.Row, members: list[sqlite3.Row],
+                 *, exclude: str | None = None) -> None:
+    old, new = _relative(rename["old_path"]), _relative(rename["new_path"])
+    clone_rename._check_other_sets(registry, rename["set_id"], members, old, new)
+    clone_rename._check_pending(
+        registry, rename["set_id"], members, old, new, exclude_directory=exclude
+    )
+
+
+def inspect_directory_change(registry: CloneRegistry, set_name: str, member_number: int,
+                             old_value: str, new_value: str) -> tuple[sqlite3.Row, Path, os.stat_result]:
+    _schema(registry)
+    old = _relative(old_value)
+    new = _destination(old, new_value)
+    set_id = registry.get_set(set_name)["id"]
+    members = registry.members(set_name)
+    if len(members) < 2 or member_number < 1 or member_number > len(members):
+        raise CloneError("Choose a valid member in a clone set with at least two members.")
+    clone_rename._check_other_sets(registry, set_id, members, old, new)
+    clone_rename._check_pending(registry, set_id, members, old, new)
+    member = members[member_number - 1]
+    root = _member_path(member)
+    for path in (old, new):
+        _check_registry_path(registry, root / path, True)
+    try:
+        root_info = root.stat()
+        with clone_rename._parent(root, old.parts[:-1]) as old_fd:
+            with clone_rename._parent(root, new.parts[:-1]) as new_fd:
+                old_info = clone_rename._stat_at(old_fd, old.name)
+                if old_info is None or not stat.S_ISDIR(old_info.st_mode):
+                    raise CloneError(f"Not a directory: {old}")
+                if clone_rename._stat_at(new_fd, new.name) is not None:
+                    raise CloneError(f"Destination already exists; nothing was overwritten: {new}")
+                clone_rename._check_parent(root, old.parts[:-1], old_fd)
+                clone_rename._check_parent(root, new.parts[:-1], new_fd)
+        if (_member_path(member) != root or
+                _fingerprint(root.stat()) != _fingerprint(root_info)):
+            raise CloneError("Source drive changed while inspecting the directory.")
+        return member, root, old_info
+    except OSError as exc:
+        raise CloneError(f"Cannot inspect clone directory: {exc}") from exc
+
+
+def start_directory_move(registry: CloneRegistry, set_name: str, member_number: int, old_value: str,
+                        new_value: str, progress: Callable[[], None] | None = None, *,
+                        expected_member: tuple[str, str] | None = None,
+                        expected_members: tuple[tuple[str, str, str | None], ...] | None = None,
+                        expected_stat: os.stat_result | None = None) -> str:
+    """Hash the complete selected directory and queue matching trees without changing files."""
+    _schema(registry)
+    old = _relative(old_value)
+    new = _destination(old, new_value)
+    member, root, info = inspect_directory_change(registry, set_name, member_number, old.as_posix(), new.as_posix())
+    members = registry.members(set_name)
+    snapshot = tuple((m["drive_id"], m["relative_path"], m["root"]) for m in members)
+    key = (member["drive_id"], member["relative_path"])
+    if expected_member is not None and key != expected_member:
+        raise CloneError("Clone membership changed since preview; review again.")
+    if expected_members is not None and snapshot != expected_members:
+        raise CloneError("Clone membership or mappings changed since preview; review again.")
+    if expected_stat is not None and _fingerprint(info) != _fingerprint(expected_stat):
+        raise CloneError("The selected directory changed since preview; review again.")
+    manifest, digest, info = _manifest(root, old, progress)
+    rename_id = uuid.uuid4().hex
+    set_id = registry.get_set(set_name)["id"]
+    with registry.conn:
+        registry.conn.execute("BEGIN IMMEDIATE")
+        current = registry.members(set_name)
+        if tuple((m["drive_id"], m["relative_path"], m["root"]) for m in current) != snapshot:
+            raise CloneError("Clone membership or mappings changed during verification; review again.")
+        clone_rename._check_other_sets(registry, set_id, current, old, new)
+        clone_rename._check_pending(registry, set_id, current, old, new)
+        registry.conn.execute(
+            """INSERT INTO clone_directory_renames
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'local_pending')""",
+            (rename_id, set_id, member["drive_id"], member["relative_path"],
+             old.as_posix(), new.as_posix(), manifest, digest),
+        )
+        registry.conn.executemany(
+            "INSERT INTO clone_directory_rename_targets VALUES (?, ?, ?, ?, 'pending')",
+            [(uuid.uuid4().hex, rename_id, m["drive_id"], m["relative_path"])
+             for m in current if (m["drive_id"], m["relative_path"]) != key],
+        )
+    return rename_id
+
+
+def _rename_member(root: Path, old: PurePosixPath, new: PurePosixPath, manifest: str, digest: str,
+                   progress: Callable[[], None] | None = None) -> bool:
+    root_info = root.stat()
+    renamed = False
+    parents_opened = False
+    try:
+        with clone_rename._parent(root, old.parts[:-1]) as old_fd, \
+                clone_rename._parent(root, new.parts[:-1]) as new_fd:
+            parents_opened = True
+            old_info = clone_rename._stat_at(old_fd, old.name)
+            new_info = clone_rename._stat_at(new_fd, new.name)
+            if old_info is not None and new_info is not None:
+                raise CloneError(f"Both directory names exist; nothing was overwritten: {old} and {new}")
+            if old_info is None and new_info is None:
+                return False
+            selected = old if old_info is not None else new
+            info = old_info if old_info is not None else new_info
+            actual_info = _validated_manifest(root, selected, manifest, digest, progress)
+            if _fingerprint(actual_info) != _fingerprint(info):
+                raise CloneError("The directory changed before renaming.")
+            clone_rename._check_parent(root, old.parts[:-1], old_fd)
+            clone_rename._check_parent(root, new.parts[:-1], new_fd)
+            if old_info is not None:
+                rename_noreplace(old_fd, old.name, new.name, destination_fd=new_fd)
+                renamed = True
+            os.fsync(old_fd)
+            if old.parts[:-1] != new.parts[:-1]:
+                os.fsync(new_fd)
+            current_root = root.stat()
+            if (current_root.st_dev, current_root.st_ino) != (root_info.st_dev, root_info.st_ino):
+                raise CloneError("Drive changed during directory rename.")
+            current = clone_rename._stat_at(new_fd, new.name)
+            if current is None:
+                raise CloneError("The renamed directory disappeared.")
+            _validated_manifest(root, new, manifest, digest, progress)
+            clone_rename._check_parent(root, new.parts[:-1], new_fd)
+            return True
+    except FileNotFoundError as exc:
+        if renamed:
+            raise CloneError(
+                f"Directory move may have completed; inspect both names {old} and {new}."
+            ) from exc
+        if parents_opened:
+            raise CloneError(f"Directory contents changed during the move: {exc}") from exc
+        return False
+
+
+def finish_directory_move(registry: CloneRegistry, rename_id: str,
+                          progress: Callable[[], None] | None = None) -> None:
+    rename = _rename(registry, rename_id)
+    with registry.conn:
+        registry.conn.execute("BEGIN IMMEDIATE")
+        rename = registry.conn.execute("SELECT * FROM clone_directory_renames WHERE id=?", (rename["id"],)).fetchone()
+        if rename["status"] == "queued":
+            return
+        member = clone_queue._member(registry, rename["set_id"], rename["source_drive"], rename["source_member"])
+        root = _member_path(member)
+        members = _members(registry, rename)
+        old, new = _relative(rename["old_path"]), _relative(rename["new_path"])
+        _check_paths(registry, rename, members, exclude=rename["id"])
+        for path in (old, new):
+            _check_registry_path(registry, root / path, True)
+        if not _rename_member(root, old, new, rename["manifest"], rename["digest"], progress):
+            raise CloneError("The original directory or a required parent is missing.")
+        if _member_path(member) != root:
+            raise CloneError("The source drive changed; review both directory names.")
+        registry.conn.execute("UPDATE clone_directory_renames SET status='queued' WHERE id=?", (rename["id"],))
+
+
+def _rename(registry: CloneRegistry, rename_id: str) -> sqlite3.Row:
+    _schema(registry)
+    if not re.fullmatch(r"[0-9a-f]{4,32}", rename_id):
+        raise CloneError("Directory operation ID must uniquely identify a job (at least four hexadecimal characters).")
+    rows = registry.conn.execute(
+        "SELECT * FROM clone_directory_renames WHERE id LIKE ?", (rename_id + "%",)
+    ).fetchall()
+    if len(rows) != 1:
+        raise CloneError("Directory operation ID must uniquely identify a job (at least four hexadecimal characters).")
+    return rows[0]
+
+
+def directory_renames(registry: CloneRegistry) -> list[sqlite3.Row]:
+    _schema(registry)
+    return registry.conn.execute(
+        """SELECT r.*, s.name, SUM(t.status='pending') AS pending FROM clone_directory_renames r
+           JOIN clone_sets s ON s.id=r.set_id LEFT JOIN clone_directory_rename_targets t ON t.rename_id=r.id
+           GROUP BY r.id ORDER BY r.rowid"""
+    ).fetchall()
+
+
+def describe_directory_rename(registry: CloneRegistry, rename_id: str) -> sqlite3.Row:
+    rename = _rename(registry, rename_id)
+    return registry.conn.execute(
+        """SELECT r.*, s.name FROM clone_directory_renames r JOIN clone_sets s ON s.id=r.set_id WHERE r.id=?""",
+        (rename["id"],),
+    ).fetchone()
+
+
+def validate_directory_move(registry: CloneRegistry, rename_id: str) -> None:
+    rename = _rename(registry, rename_id)
+    if (rename["status"] == "queued" and registry.conn.execute(
+        """SELECT 1 FROM clone_directory_rename_targets
+           WHERE rename_id=? AND status='pending' LIMIT 1""", (rename["id"],)
+    ).fetchone() is None):
+        return
+    members = _members(registry, rename)
+    _check_paths(registry, rename, members, exclude=rename["id"])
+
+
+def directory_targets(registry: CloneRegistry, rename_id: str) -> list[sqlite3.Row]:
+    rename = _rename(registry, rename_id)
+    return registry.conn.execute(
+        """SELECT t.*, m.drive_name, p.root FROM clone_directory_rename_targets t
+           LEFT JOIN members m ON m.set_id=? AND m.drive_id=t.drive_id AND m.relative_path=t.member_path
+           LEFT JOIN mounts p ON p.drive_id=t.drive_id WHERE t.rename_id=? ORDER BY m.drive_name""",
+        (rename["set_id"], rename["id"]),
+    ).fetchall()
+
+
+def apply_directory_move(registry: CloneRegistry, rename_id: str,
+                         progress: Callable[[str], None] | None = None, *,
+                         heartbeat: Callable[[], None] | None = None) -> int:
+    rename = _rename(registry, rename_id)
+    if rename["status"] != "queued":
+        raise CloneError("Finish the selected directory move before applying target jobs.")
+    members = _members(registry, rename)
+    _check_paths(registry, rename, members, exclude=rename["id"])
+    targets = [row["id"] for row in directory_targets(registry, rename["id"])]
+    old, new = _relative(rename["old_path"]), _relative(rename["new_path"])
+    for target_id in targets:
+        with registry.conn:
+            registry.conn.execute("BEGIN IMMEDIATE")
+            rename = registry.conn.execute(
+                "SELECT * FROM clone_directory_renames WHERE id=?", (rename["id"],)
+            ).fetchone()
+            members = _members(registry, rename)
+            _check_paths(registry, rename, members, exclude=rename["id"])
+            target = registry.conn.execute(
+                "SELECT * FROM clone_directory_rename_targets WHERE id=?", (target_id,)
+            ).fetchone()
+            if target["status"] == "completed":
+                continue
+            member = clone_queue._member(registry, rename["set_id"], target["drive_id"], target["member_path"])
+            try:
+                root = _member_path(member)
+            except CloneError as exc:
+                if progress:
+                    progress(f"Pending {member['drive_name']}: {exc}")
+                continue
+            for path in (old, new):
+                _check_registry_path(registry, root / path, True)
+            if not _rename_member(root, old, new, rename["manifest"], rename["digest"], heartbeat):
+                if progress:
+                    progress(f"Pending {member['drive_name']}: directory or parent is missing.")
+                continue
+            if _member_path(member) != root:
+                raise CloneError("Drive changed during directory move; review both names.")
+            registry.conn.execute(
+                "UPDATE clone_directory_rename_targets SET status='completed' WHERE id=?", (target_id,)
+            )
+        if progress:
+            progress(f"Moved {member['drive_name']}:{old} -> {new}")
+    return registry.conn.execute(
+        "SELECT COUNT(*) FROM clone_directory_rename_targets WHERE rename_id=? AND status='pending'",
+        (rename["id"],),
+    ).fetchone()[0]
+
+
+def cancel_directory_move(registry: CloneRegistry, rename_id: str) -> None:
+    rename = _rename(registry, rename_id)
+    members = _members(registry, rename)
+    if rename["status"] != "local_pending":
+        raise CloneError("Only a move whose source rename is pending can be cancelled.")
+    source = clone_queue._member(registry, rename["set_id"], rename["source_drive"], rename["source_member"])
+    root = _member_path(source)
+    old, new = _relative(rename["old_path"]), _relative(rename["new_path"])
+    with registry.conn:
+        registry.conn.execute("BEGIN IMMEDIATE")
+        _check_paths(registry, rename, members, exclude=rename["id"])
+        if not _rename_member(root, new, old, rename["manifest"], rename["digest"]):
+            raise CloneError("Cannot cancel: inspect both source directory names.")
+        registry.conn.execute(
+            "DELETE FROM clone_directory_rename_targets WHERE rename_id=?", (rename["id"],)
+        )
+        registry.conn.execute("DELETE FROM clone_directory_renames WHERE id=?", (rename["id"],))

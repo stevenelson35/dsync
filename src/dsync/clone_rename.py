@@ -86,16 +86,17 @@ def _check_other_sets(registry: CloneRegistry, set_id: str, members: list[sqlite
                 if member["root"] and other["root"]:
                     absolute = (Path(member["root"]) / member["relative_path"] / path).resolve()
                     other_absolute = (Path(other["root"]) / other["relative_path"]).resolve()
-                    if absolute == other_absolute or other_absolute in absolute.parents:
+                    if absolute == other_absolute or other_absolute in absolute.parents or absolute in other_absolute.parents:
                         raise CloneError("This path also belongs to another clone set; rename is not supported.")
 
 
 def _check_pending(registry: CloneRegistry, set_id: str, members: list[sqlite3.Row],
                    old: PurePosixPath, new: PurePosixPath, *, exclude: str | None = None,
-                   exclude_deletion: str | None = None) -> None:
+                   exclude_deletion: str | None = None, exclude_directory: str | None = None) -> None:
     affected = (old, new)
     for path in affected:
         clone_conflicts.check_pending_deletions(registry, set_id, path.as_posix(), exclude=exclude_deletion)
+        clone_conflicts.check_pending_directory_renames(registry, set_id, path.as_posix(), exclude=exclude_directory)
         for member in members:
             if member["root"]:
                 clone_conflicts.check_pending_local_moves(

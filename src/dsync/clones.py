@@ -125,6 +125,16 @@ class CloneRegistry:
                 (row["id"],),
             ).fetchone():
                 raise CloneError("A pending deletion prevents adding a member; resolve or cancel it first.")
+            if self.conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='clone_directory_renames'"
+            ).fetchone() and self.conn.execute(
+                """SELECT 1 FROM clone_directory_renames r WHERE r.set_id=? AND
+                   (r.status='local_pending' OR EXISTS
+                    (SELECT 1 FROM clone_directory_rename_targets t
+                     WHERE t.rename_id=r.id AND t.status='pending')) LIMIT 1""",
+                (row["id"],),
+            ).fetchone():
+                raise CloneError("A pending directory move prevents adding a member; resolve it first.")
             self.conn.execute(
                 "INSERT INTO members VALUES (?, ?, ?, ?)",
                 (row["id"], info["id"], info["name"], relative.as_posix()),
@@ -176,6 +186,14 @@ class CloneRegistry:
             (set_id, drive_id, relative_path, drive_id, relative_path),
         ).fetchone():
             references.append("rename/move")
+        if "clone_directory_renames" in tables and self.conn.execute(
+            """SELECT 1 FROM clone_directory_renames r WHERE r.set_id=? AND
+               ((r.source_drive=? AND r.source_member=?) OR EXISTS
+                (SELECT 1 FROM clone_directory_rename_targets t
+                 WHERE t.rename_id=r.id AND t.drive_id=? AND t.member_path=?)) LIMIT 1""",
+            (set_id, drive_id, relative_path, drive_id, relative_path),
+        ).fetchone():
+            references.append("directory rename/move")
         if "clone_deletions" in tables and self.conn.execute(
             """SELECT 1 FROM clone_deletions d JOIN clone_deletion_targets t ON t.deletion_id=d.id
                WHERE d.set_id=? AND t.drive_id=? AND t.member_path=? LIMIT 1""",

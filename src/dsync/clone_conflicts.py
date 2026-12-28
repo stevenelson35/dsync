@@ -18,7 +18,7 @@ def source_matches(members: list[sqlite3.Row], paths: tuple[PurePosixPath, ...],
     for member in members:
         if member["root"]:
             root = Path(member["root"]) / member["relative_path"]
-            if any(source == (root / path).resolve() for path in paths):
+            if any(source == (root / path).resolve() or (root / path).resolve() in source.parents for path in paths):
                 return True
     for root in source.parents:
         marker_path = root / ".dsync" / "drive.json"
@@ -31,7 +31,8 @@ def source_matches(members: list[sqlite3.Row], paths: tuple[PurePosixPath, ...],
         relative = PurePosixPath(source.relative_to(root).as_posix())
         for member in members:
             if member["drive_id"] == drive_id and any(
-                relative == PurePosixPath(member["relative_path"]) / path for path in paths
+                relative == PurePosixPath(member["relative_path"]) / path
+                or PurePosixPath(member["relative_path"]) / path in relative.parents for path in paths
             ):
                 return True
     return False
@@ -59,6 +60,48 @@ def check_pending_local_moves(registry: CloneRegistry, path: Path, *, is_directo
             for left, right in ((path, item), (path.resolve(), item.resolve())):
                 if left == right or (is_directory and left in right.parents):
                     raise CloneError("A pending local move references this path; resolve it before continuing.")
+
+
+def check_pending_directory_renames(registry: CloneRegistry, set_id: str, relative: str, source: Path | None = None,
+                                    *, exclude: str | None = None) -> None:
+    """Block work under either path of an unfinished clone-directory operation."""
+    if registry.conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='clone_directory_renames'"
+    ).fetchone() is None:
+        return
+    renames = registry.conn.execute(
+        """SELECT r.* FROM clone_directory_renames r WHERE r.status='local_pending' OR EXISTS
+           (SELECT 1 FROM clone_directory_rename_targets t WHERE t.rename_id=r.id AND t.status='pending')"""
+    ).fetchall()
+    candidates = registry.conn.execute(
+        """SELECT m.drive_id, m.relative_path, p.root FROM members m
+           LEFT JOIN mounts p ON p.drive_id=m.drive_id WHERE m.set_id=?""", (set_id,)
+    ).fetchall()
+    for rename in renames:
+        if rename["id"] == exclude:
+            continue
+        members = registry.conn.execute(
+            """SELECT x.drive_id, x.member_path AS relative_path, p.root FROM
+                 (SELECT source_drive AS drive_id, source_member AS member_path
+                    FROM clone_directory_renames WHERE id=?
+                  UNION SELECT drive_id, member_path FROM clone_directory_rename_targets WHERE rename_id=?) x
+               LEFT JOIN mounts p ON p.drive_id=x.drive_id""", (rename["id"], rename["id"])
+        ).fetchall()
+        paths = (PurePosixPath(rename["old_path"]), PurePosixPath(rename["new_path"]))
+        for candidate in candidates:
+            candidate_path = PurePosixPath(candidate["relative_path"]) / relative
+            for member in members:
+                for path in paths:
+                    affected = PurePosixPath(member["relative_path"]) / path
+                    if candidate["drive_id"] == member["drive_id"] and _intersects(candidate_path, affected):
+                        raise CloneError("A pending directory rename references this path; resolve it first.")
+                    if candidate["root"] and member["root"]:
+                        left = (Path(candidate["root"]) / candidate_path).resolve()
+                        right = (Path(member["root"]) / affected).resolve()
+                        if _intersects(left, right):
+                            raise CloneError("A pending directory rename references this path; resolve it first.")
+        if source is not None and source_matches(members, paths, source):
+            raise CloneError("A pending directory rename references the copy source; resolve it first.")
 
 
 def check_pending_deletions(registry: CloneRegistry, set_id: str, relative: str, source: Path | None = None,
@@ -107,6 +150,7 @@ def check_pending_deletions(registry: CloneRegistry, set_id: str, relative: str,
 def check_pending_renames(registry: CloneRegistry, set_id: str, relative: str, source: Path | None = None) -> None:
     """Reject jobs that would affect a pending rename; recheck inside the write transaction."""
     check_pending_deletions(registry, set_id, relative, source)
+    check_pending_directory_renames(registry, set_id, relative, source)
     if source is not None:
         check_pending_local_moves(registry, source)
     for member in registry.conn.execute(

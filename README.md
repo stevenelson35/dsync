@@ -485,7 +485,16 @@ Applying targets asks for separate confirmation. It checks each file against the
 does not overwrite either name, and leaves missing or offline targets pending. If interrupted before
 the source rename is recorded as complete, review `rename-list` and use `rename-resume <rename-id>`.
 The TUI dashboard's **Renames** button can also review, resume, and apply these jobs with confirmation.
-Pending renames block conflicting copy and propagation jobs. Directory clone renames are not supported.
+Pending renames block conflicting copy and propagation jobs.
+
+To rename or move a directory within a clone member, browse to its parent and select the directory.
+Choose **Clone dir move**, enter the destination path relative to that clone member, and preview before
+confirming. The selected directory tree is hashed and journaled before it is renamed. Parent directories
+must already exist, symlinks and dsync metadata inside the selected tree are rejected, and existing
+destinations are never overwritten. Other members are checked against the recorded tree and moved only
+after separate confirmation. Missing, offline, or different target trees remain pending. Use the dashboard's
+**Directory moves** button to review and resume source moves or apply pending targets. A partially completed
+source move can be resumed from its journal; if a tree changes after a move, inspect both names before retrying.
 
 To move one regular file to a different directory within the same clone member, use paths relative to
 that member. The destination directory must already exist, and its path may not contain symlinks. The first
