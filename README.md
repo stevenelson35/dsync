@@ -329,7 +329,7 @@ be resolved first. Interrupted source and target renames can be resumed under **
 For clone directories, **Quarantine clones** and **Restore clones** use the directory-move journal
 instead. The selected tree is renamed first; separately review and confirm matching trees under
 **Directory moves**. Empty directories are retained. Nothing is deleted, and permanent propagated
-directory deletion is not yet supported.
+directory deletion is available through the CLI.
 
 To permanently delete a quarantined regular file, select it and choose **Delete...**. Review the
 exact path and type `DELETE` to confirm. This removes only the selected copy, with no recycle bin
@@ -375,8 +375,28 @@ deletion. `delete-cancel DELETION_ID` cancels remaining targets without restorin
 all remaining members must be online and have no staging file. While a job is pending, related
 operations and adding members to the set are blocked.
 
-Deletion jobs are not included in clone-set or rename exports. To move one definition between
-computers, first export and import the matching clone set, then run:
+To permanently delete a quarantined directory tree across clone members, use the separate
+directory-deletion journal. Preview and queue it with:
+
+```sh
+uv run dsync clones directory-delete-queue SET MEMBER_NUMBER RELATIVE_QUARANTINE_DIRECTORY
+uv run dsync clones directory-delete-queue SET MEMBER_NUMBER RELATIVE_QUARANTINE_DIRECTORY --queue
+uv run dsync clones directory-delete-list
+uv run dsync clones directory-delete-apply DIRECTORY_DELETION_ID
+```
+
+The CLI requires typing `DELETE` before applying. Every available target must have the exact
+queued tree manifest; changed content, symlinks, special files, mount points, or a recreated
+original name stop deletion of that target. Targets are staged and journaled independently;
+interrupted partial tree removal can be resumed safely. Missing staged directories require
+inspection and explicit resolution with
+`directory-delete-reconcile DIRECTORY_DELETION_ID TARGET_ID`. Remaining unstaged targets can be
+cancelled with `directory-delete-cancel DIRECTORY_DELETION_ID`; completed targets are not restored.
+While the job is pending, conflicting clone operations, member additions, and removal of affected
+members are blocked. Requires Linux or WSL with safe directory-relative deletion support.
+
+File and directory deletion jobs are not included in clone-set or rename exports. To move a
+file-deletion definition between computers, first export and import the matching clone set, then run:
 
 ```sh
 uv run dsync clones delete-export DELETION_ID deletion.json

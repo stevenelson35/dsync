@@ -135,6 +135,18 @@ class CloneRegistry:
                 (row["id"],),
             ).fetchone():
                 raise CloneError("A pending directory move prevents adding a member; resolve it first.")
+            if self.conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='clone_directory_deletions'"
+            ).fetchone() and self.conn.execute(
+                """SELECT 1 FROM clone_directory_deletions d WHERE d.set_id=? AND EXISTS
+                   (SELECT 1 FROM clone_directory_deletion_targets t
+                    WHERE t.deletion_id=d.id AND t.status!='completed')
+                   AND NOT EXISTS
+                   (SELECT 1 FROM clone_directory_deletion_cancellations c WHERE c.deletion_id=d.id)
+                   LIMIT 1""",
+                (row["id"],),
+            ).fetchone():
+                raise CloneError("A pending directory deletion prevents adding a member; resolve or cancel it.")
             self.conn.execute(
                 "INSERT INTO members VALUES (?, ?, ?, ?)",
                 (row["id"], info["id"], info["name"], relative.as_posix()),
@@ -235,6 +247,14 @@ class CloneRegistry:
             (set_id, drive_id, relative_path),
         ).fetchone():
             references.append("deletion")
+        if "clone_directory_deletions" in tables and self.conn.execute(
+            """SELECT 1 FROM clone_directory_deletions d JOIN clone_directory_deletion_targets t
+               ON t.deletion_id=d.id
+               WHERE d.set_id=? AND t.drive_id=? AND t.member_path=? AND t.status!='completed'
+               LIMIT 1""",
+            (set_id, drive_id, relative_path),
+        ).fetchone():
+            references.append("directory deletion")
         if references:
             raise CloneError(
                 f"Existing {', '.join(references)} job history or unfinished work prevents removal. "
@@ -360,6 +380,20 @@ class CloneRegistry:
                 ).fetchall():
                     self.conn.execute("DELETE FROM clone_deletion_cancellations WHERE deletion_id=?", (row["id"],))
                     self.conn.execute("DELETE FROM clone_deletions WHERE id=?", (row["id"],))
+            if "clone_directory_deletion_targets" in tables:
+                self.conn.execute(
+                    "DELETE FROM clone_directory_deletion_targets WHERE drive_id=? AND member_path=?",
+                    (drive_id, relative_path),
+                )
+                for row in self.conn.execute(
+                    """SELECT d.id FROM clone_directory_deletions d WHERE d.set_id=? AND NOT EXISTS
+                       (SELECT 1 FROM clone_directory_deletion_targets t WHERE t.deletion_id=d.id)""",
+                    (set_id,),
+                ).fetchall():
+                    self.conn.execute(
+                        "DELETE FROM clone_directory_deletion_cancellations WHERE deletion_id=?", (row["id"],)
+                    )
+                    self.conn.execute("DELETE FROM clone_directory_deletions WHERE id=?", (row["id"],))
             self.conn.execute(
                 "DELETE FROM members WHERE set_id=? AND drive_id=? AND relative_path=?",
                 (set_id, drive_id, relative_path),

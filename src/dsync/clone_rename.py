@@ -93,10 +93,14 @@ def _check_other_sets(registry: CloneRegistry, set_id: str, members: list[sqlite
 
 def _check_pending(registry: CloneRegistry, set_id: str, members: list[sqlite3.Row],
                    old: PurePosixPath, new: PurePosixPath, *, exclude: str | None = None,
-                   exclude_deletion: str | None = None, exclude_directory: str | None = None) -> None:
+                   exclude_deletion: str | None = None, exclude_directory: str | None = None,
+                   exclude_directory_deletion: str | None = None) -> None:
     affected = (old, new)
     for path in affected:
         clone_conflicts.check_pending_deletions(registry, set_id, path.as_posix(), exclude=exclude_deletion)
+        clone_conflicts.check_pending_directory_deletions(
+            registry, set_id, path.as_posix(), exclude=exclude_directory_deletion
+        )
         clone_conflicts.check_pending_directory_renames(registry, set_id, path.as_posix(), exclude=exclude_directory)
         for member in members:
             if member["root"]:

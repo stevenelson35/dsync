@@ -13,6 +13,7 @@ from . import inventory
 from . import local_moves
 from . import clone_copy
 from . import clone_delete
+from . import clone_directory_delete
 from . import clone_discovery
 from . import clone_queue
 from . import clone_rename
@@ -920,6 +921,156 @@ def clones_delete_import(
             deletion_id = clone_delete.import_deletion(registry, path, accept_cancellation=accept_cancellation)
             _show_deletion(registry, deletion_id)
         typer.echo("Imported deletion; no files were deleted. Review and separately confirm any application.")
+    except (CloneError, sqlite3.Error, OSError) as exc:
+        typer.secho(str(exc), fg="red", err=True)
+        raise typer.Exit(1) from exc
+    finally:
+        registry.close()
+
+
+def _show_directory_deletion(registry: CloneRegistry, deletion_id: str) -> sqlite3.Row:
+    deletion = clone_directory_delete.describe_directory_deletion(registry, deletion_id)
+    size = sum(json.loads(line)[2] for line in deletion["manifest"].splitlines()
+               if line and json.loads(line)[0] == "file")
+    typer.echo(f"Directory deletion {deletion['id']}  {deletion['name']}: {deletion['path']}")
+    typer.echo(f"  Original: {deletion['original_path']}; staged: {deletion['staging_path']}")
+    typer.echo(f"  {size:,} file bytes; tree SHA-256 {deletion['digest']}"
+               f"{' (cancelled)' if deletion['cancelled'] else ''}")
+    for target in clone_directory_delete.directory_deletion_targets(registry, deletion["id"]):
+        typer.echo(f"  Target {target['id']}: {target['drive_name'] or '(missing member)'} "
+                   f"[{target['drive_id'][:8]}]: {target['root'] or '(not mapped)'} / "
+                   f"{target['member_path']} - {target['status']}")
+    return deletion
+
+
+@clones_app.command("directory-delete-queue")
+def clones_directory_delete_queue(
+    name: str,
+    member: int,
+    path: str,
+    queue: Annotated[bool, typer.Option(help="Record the deletion for later review; do not modify files.")] = False,
+) -> None:
+    """Preview or queue permanent deletion of matching quarantined clone directories."""
+    registry = _registry()
+    try:
+        with clone_queue.job_lock(registry):
+            selected, root, info, manifest, digest = clone_directory_delete.inspect_directory_deletion(
+                registry, name, member, path, _rename_heartbeat()
+            )
+            members = registry.members(name)
+            snapshot = tuple((item["drive_id"], item["relative_path"], item["root"]) for item in members)
+            size = sum(json.loads(line)[2] for line in manifest.splitlines()
+                       if line and json.loads(line)[0] == "file")
+            typer.echo(f"Clone set: {name}")
+            typer.echo(f"Selected: {selected['drive_name']} [{selected['drive_id'][:8]}]: {root} / {path}")
+            typer.echo(f"Tree: {size:,} file bytes; SHA-256 {digest}. All members will be queued:")
+            for target in members:
+                typer.echo(f"  {target['drive_name']} [{target['drive_id'][:8]}]: "
+                           f"{target['root'] or '(not mapped)'} / {target['relative_path']}")
+            typer.echo("Queueing changes no files. Applying permanently deletes only exact matching trees "
+                       "and requires separate confirmation.")
+            if not queue:
+                typer.echo("Preview only. Add --queue to record the job.")
+                return
+            deletion_id = clone_directory_delete.queue_directory_deletion(
+                registry, name, member, path, progress=_rename_heartbeat(),
+                expected_member=(selected["drive_id"], selected["relative_path"]),
+                expected_stat=info, expected_manifest=manifest, expected_digest=digest,
+                expected_members=snapshot,
+            )
+            typer.echo(f"Queued directory deletion {deletion_id}; review it with "
+                       "`dsync clones directory-delete-list`.")
+    except (CloneError, sqlite3.Error, OSError) as exc:
+        typer.secho(str(exc), fg="red", err=True)
+        raise typer.Exit(1) from exc
+    finally:
+        registry.close()
+
+
+@clones_app.command("directory-delete-list")
+def clones_directory_delete_list() -> None:
+    """List clone-directory deletion jobs and target states."""
+    registry = _registry()
+    try:
+        for deletion in clone_directory_delete.directory_deletions(registry):
+            _show_directory_deletion(registry, deletion["id"])
+    except (CloneError, sqlite3.Error, OSError) as exc:
+        typer.secho(str(exc), fg="red", err=True)
+        raise typer.Exit(1) from exc
+    finally:
+        registry.close()
+
+
+@clones_app.command("directory-delete-apply")
+def clones_directory_delete_apply(deletion_id: str) -> None:
+    """Confirm and permanently delete available matching quarantined directory trees."""
+    registry = _registry()
+    try:
+        with clone_queue.job_lock(registry):
+            deletion = _show_directory_deletion(registry, deletion_id)
+            if deletion["cancelled"]:
+                raise CloneError("This directory deletion was cancelled.")
+            if not any(target["status"] != "completed"
+                       for target in clone_directory_delete.directory_deletion_targets(registry, deletion["id"])):
+                typer.echo("No pending targets.")
+                return
+            typer.echo("IRREVERSIBLE: matching quarantined directory trees on ALL available targets, including "
+                       "the selected member, will be permanently deleted without a recycle bin.")
+            if typer.prompt("Type DELETE to continue", default="", show_default=False) != "DELETE":
+                typer.echo("No directory trees deleted.")
+                return
+            remaining = clone_directory_delete.apply_directory_deletion(
+                registry, deletion["id"], progress=typer.echo, checkpoint=_rename_heartbeat()
+            )
+            if remaining:
+                typer.secho(f"{remaining} target(s) remain pending; inspect, reconnect or remap and retry.",
+                            fg="yellow", err=True)
+                raise typer.Exit(2)
+            typer.echo("All targets resolved.")
+    except (CloneError, sqlite3.Error, OSError) as exc:
+        typer.secho(str(exc), fg="red", err=True)
+        raise typer.Exit(1) from exc
+    finally:
+        registry.close()
+
+
+@clones_app.command("directory-delete-cancel")
+def clones_directory_delete_cancel(deletion_id: str) -> None:
+    """Cancel remaining unstaged directory-deletion targets."""
+    registry = _registry()
+    try:
+        with clone_queue.job_lock(registry):
+            deletion = _show_directory_deletion(registry, deletion_id)
+            typer.echo("Previously deleted directory trees will not be restored.")
+            if not typer.confirm("Cancel remaining targets?", default=False):
+                typer.echo("Directory deletion job unchanged.")
+                return
+            clone_directory_delete.cancel_directory_deletion(registry, deletion["id"])
+            typer.echo("Remaining targets cancelled; no additional files were changed.")
+    except (CloneError, sqlite3.Error, OSError) as exc:
+        typer.secho(str(exc), fg="red", err=True)
+        raise typer.Exit(1) from exc
+    finally:
+        registry.close()
+
+
+@clones_app.command("directory-delete-reconcile")
+def clones_directory_delete_reconcile(deletion_id: str, target_id: str) -> None:
+    """Record an inspected missing directory-deletion target as resolved."""
+    registry = _registry()
+    try:
+        with clone_queue.job_lock(registry):
+            deletion = _show_directory_deletion(registry, deletion_id)
+            typer.echo("Inspect the target and its original, quarantined, and staged names. "
+                       "This records your resolution, not proof of deletion.")
+            if typer.prompt("Type RECONCILE to record this target as resolved", default="",
+                            show_default=False) != "RECONCILE":
+                typer.echo("Directory deletion job unchanged.")
+                return
+            clone_directory_delete.reconcile_missing_directory_deletion(
+                registry, deletion["id"], target_id
+            )
+            typer.echo("Target recorded as resolved; no files were changed.")
     except (CloneError, sqlite3.Error, OSError) as exc:
         typer.secho(str(exc), fg="red", err=True)
         raise typer.Exit(1) from exc
