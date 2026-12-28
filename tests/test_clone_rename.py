@@ -44,6 +44,39 @@ def test_rename_journals_source_then_applies_after_offline_member_reconnects(ren
     assert all(not (root / "photos" / "old.jpg").exists() for root in roots)
 
 
+@pytest.mark.parametrize("registry_member", [0, 1])
+def test_rename_never_moves_the_active_registry(tmp_path, registry_member):
+    roots = [tmp_path / "a", tmp_path / "b"]
+    for root in roots:
+        root.mkdir()
+        initialize(root, root.name)
+    registry_path = roots[registry_member] / "state.sqlite3"
+    registry = CloneRegistry(registry_path)
+    try:
+        registry.create("Photos")
+        for root in roots:
+            registry.add_member("Photos", root, root)
+        if registry_member == 0:
+            with pytest.raises(CloneError, match="active dsync registry"):
+                clone_rename.start_file_rename(registry, "Photos", 1, "state.sqlite3", "quarantine")
+            (roots[0] / "ordinary").write_text("ordinary")
+            with pytest.raises(CloneError, match="active dsync registry"):
+                clone_rename.inspect_file_rename(registry, "Photos", 1, "ordinary", "state.sqlite3")
+        else:
+            (roots[0] / "state.sqlite3").write_text("ordinary")
+            job_id = clone_rename.start_file_rename(registry, "Photos", 1, "state.sqlite3", "quarantine")
+            clone_rename.finish_file_rename(registry, job_id)
+            with pytest.raises(CloneError, match="active dsync registry"):
+                clone_rename.apply_file_rename(registry, job_id)
+            assert clone_rename.targets(registry, job_id)[0]["status"] == "pending"
+            assert (roots[0] / "quarantine").read_text() == "ordinary"
+        assert registry.get_set("Photos")["name"] == "Photos"
+        assert registry_path.is_file()
+        assert not (roots[registry_member] / "quarantine").exists()
+    finally:
+        registry.close()
+
+
 def test_move_cli_previews_and_requires_separate_propagation_confirmation(rename_environment, tmp_path, monkeypatch):
     registry, roots = rename_environment
     for root in roots:

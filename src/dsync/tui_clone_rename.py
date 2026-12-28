@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from rich.text import Text
-from textual import on, work
+from textual import on
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
@@ -86,26 +86,35 @@ class CloneRenameScreen(ModalScreen[Path | None]):
         width: 90%; max-width: 100; height: auto; max-height: 90%;
         background: $surface; border: solid $primary; padding: 1 2;
     }
-    CloneRenameScreen #clone-rename-preview { height: auto; max-height: 12; overflow-y: auto; }
+    CloneRenameScreen #clone-rename-preview { height: auto; max-height: 8; overflow-y: auto; }
     CloneRenameScreen #clone-rename-actions { height: auto; }
     CloneRenameScreen #clone-rename-actions Button { min-width: 1; margin-right: 1; }
     """
 
-    def __init__(self, registry_path: Path, set_name: str, anchor: RenameAnchor):
+    def __init__(self, registry_path: Path, set_name: str, anchor: RenameAnchor, *,
+                 quarantine_name: str | None = None):
         super().__init__()
         self.registry_path, self.set_name, self.anchor = registry_path, set_name, anchor
+        self.quarantine_name = quarantine_name
         self.preview: CloneRenamePreview | None = None
         self.renaming = False
         self.rename_id: str | None = None
 
     def compose(self) -> ComposeResult:
         with Vertical(id="clone-rename-dialog"):
-            yield Static(Text(f"Clone-file rename: {self.anchor.directory.root / self.anchor.name}"))
-            yield Input(value=self.anchor.name, placeholder="New name", id="clone-rename-name")
-            yield Static("Enter a new name, then preview it.", id="clone-rename-preview")
+            title = "Clone quarantine" if self.quarantine_name is not None else "Clone-file rename"
+            yield Static(Text(f"{title}: {self.anchor.directory.root / self.anchor.name}"))
+            yield Input(value=self.quarantine_name or self.anchor.name, placeholder="New name",
+                        id="clone-rename-name", disabled=self.quarantine_name is not None)
+            yield Static(
+                "No file is deleted. Preview the selected quarantine and separately queued targets."
+                if self.quarantine_name is not None else "Enter a new name, then preview it.",
+                id="clone-rename-preview",
+            )
             with Horizontal(id="clone-rename-actions"):
                 yield Button("Preview", id="clone-rename-preview-button", compact=True)
-                yield Button("Rename", id="clone-rename-confirm", compact=True, disabled=True)
+                yield Button("Quarantine" if self.quarantine_name is not None else "Rename",
+                             id="clone-rename-confirm", compact=True, disabled=True)
                 yield Button("Cancel", id="clone-rename-cancel", compact=True)
 
     @on(Input.Changed, "#clone-rename-name")
@@ -128,7 +137,15 @@ class CloneRenameScreen(ModalScreen[Path | None]):
             self.query_one("#clone-rename-preview", Static).update(Text(str(exc)))
             return
         self.preview = preview
-        self.query_one("#clone-rename-preview", Static).update(Text(preview.description))
+        description = preview.description
+        if self.quarantine_name is not None:
+            destination = str(Path(preview.path).with_name(preview.new_name))
+            description += (
+                f"\nOn each target: {preview.path} -> {destination}\n"
+                "Only matching copies can be quarantined. No file is deleted; "
+                "other members require separate confirmation under Renames."
+            )
+        self.query_one("#clone-rename-preview", Static).update(Text(description))
         self.query_one("#clone-rename-confirm", Button).disabled = False
 
     @on(Button.Pressed, "#clone-rename-confirm")
@@ -136,7 +153,8 @@ class CloneRenameScreen(ModalScreen[Path | None]):
         preview = self.preview
         if preview is None or self.renaming:
             return
-        if self.query_one("#clone-rename-name", Input).value != preview.new_name:
+        if (self.query_one("#clone-rename-name", Input).value != preview.new_name
+                or (self.quarantine_name is not None and preview.new_name != self.quarantine_name)):
             self.preview = None
             self.query_one("#clone-rename-confirm", Button).disabled = True
             self.query_one("#clone-rename-preview", Static).update("The name changed; preview it again.")
@@ -146,9 +164,9 @@ class CloneRenameScreen(ModalScreen[Path | None]):
                          "#clone-rename-cancel"):
             self.query_one(selector).disabled = True
         self.query_one("#clone-rename-preview", Static).update("Verifying source...")
-        self._rename(preview)
+        self.app.run_worker(lambda: self._rename(preview), thread=True, exclusive=True,
+                            group="clone-rename", exit_on_error=False)
 
-    @work(thread=True, exclusive=True, group="clone-rename", exit_on_error=False)
     def _rename(self, preview: CloneRenamePreview) -> None:
         worker = get_current_worker()
         last_report = time.monotonic()
@@ -199,6 +217,8 @@ class CloneRenameScreen(ModalScreen[Path | None]):
         self.preview = None
         for selector in ("#clone-rename-name", "#clone-rename-preview-button", "#clone-rename-cancel"):
             self.query_one(selector).disabled = False
+        if self.quarantine_name is not None:
+            self.query_one("#clone-rename-name", Input).disabled = True
         detail = f" Journaled job {self.rename_id}; review it under Renames." if self.rename_id else ""
         self._status(message + detail)
 

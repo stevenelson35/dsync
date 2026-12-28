@@ -25,7 +25,7 @@ from .tui_bulk_local_transfer import BulkLocalCopyScreen, BulkLocalMoveScreen
 from .tui_clone_copy import CloneCopyScreen
 from .tui_clone_delete import CloneDeleteScreen
 from .tui_clone_move import CloneMoveScreen
-from .tui_clone_quarantine import CloneQuarantineScreen, original_name
+from .tui_clone_quarantine import CloneQuarantineScreen, original_name, quarantine_name
 from .tui_clone_rename import CloneRenameScreen
 from .tui_copy_jobs import CopyJobsScreen
 from .tui_files import DirectoryAnchor, CreateDirectoryScreen, RenameAnchor, RenameScreen, directory_anchor, rename_anchor
@@ -120,6 +120,7 @@ class DirectoryPane(Vertical):
             yield Button("Copy marked", classes="copy-marked", compact=True, disabled=True)
         with Horizontal(classes="pane-controls"):
             yield Button("Clear marks", classes="clear-marks", compact=True, disabled=True)
+            yield Button("Quarantine clones", classes="quarantine-clones", compact=True, disabled=True)
         yield Static("Loading...", classes="directory-status")
         yield OptionList(classes="directory-entries", markup=False)
 
@@ -177,6 +178,7 @@ class DirectoryPane(Vertical):
         self.query_one(".move-local", Button).disabled = True
         self.query_one(".copy-local", Button).disabled = True
         self.query_one(".delete-local", Button).disabled = True
+        self.query_one(".quarantine-clones", Button).disabled = True
         start = self.page * self.PAGE_SIZE
         visible = self.entries[start:start + self.PAGE_SIZE]
         options.add_options([
@@ -329,6 +331,9 @@ class DirectoryPane(Vertical):
         quarantine = self.query_one(".quarantine-entry", Button)
         quarantine.label = "Restore" if original_name(name) is not None else "Quarantine"
         quarantine.disabled = link or directory or self.set_name is None
+        self.query_one(".quarantine-clones", Button).disabled = (
+            link or directory or self.set_name is None or original_name(name) is not None
+        )
         self.query_one(".delete-entry", Button).disabled = (
             link or directory or self.set_name is None or original_name(name) is None
         )
@@ -384,6 +389,26 @@ class DirectoryPane(Vertical):
                 self.load_directory(anchor.directory.root)
 
         self.app.push_screen(screen, renamed)
+
+    @on(Button.Pressed, ".quarantine-clones")
+    def quarantine_clones(self) -> None:
+        if self.current is None or self.selected_entry is None or self.set_name is None:
+            return
+        try:
+            anchor = rename_anchor(self.current, self.selected_entry)
+            name = quarantine_name(anchor)
+            screen = CloneRenameScreen(self.registry_path, self.set_name, anchor, quarantine_name=name)
+        except CloneError as exc:
+            self.query_one(".directory-status", Static).update(Text(str(exc)))
+            return
+
+        def quarantined(path: Path | None) -> None:
+            if path is not None:
+                self.notify("Quarantined locally; review pending targets under Renames.")
+            if path is not None or screen.rename_id is not None:
+                self.load_directory(anchor.directory.root)
+
+        self.app.push_screen(screen, quarantined)
 
     @on(Button.Pressed, ".delete-entry")
     def delete_entry(self) -> None:

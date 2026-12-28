@@ -13,6 +13,13 @@ class CloneError(Exception):
     pass
 
 
+def _check_registry_path(registry: "CloneRegistry", source: Path, is_directory: bool) -> None:
+    db_path = Path(registry.conn.execute("PRAGMA database_list").fetchone()["file"]).resolve()
+    protected = [db_path, *(Path(str(db_path) + suffix) for suffix in ("-wal", "-shm", "-journal", ".jobs.lock"))]
+    if any(source == path or (is_directory and source in path.parents) for path in protected):
+        raise CloneError("Cannot rename the active dsync registry, its lock files, or their parent directories.")
+
+
 class CloneRegistry:
     def __init__(self, path: Path):
         path.parent.mkdir(parents=True, exist_ok=True)

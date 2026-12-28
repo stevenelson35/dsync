@@ -14,7 +14,7 @@ from typing import Callable, Generator
 
 from . import clone_conflicts, clone_copy, clone_queue
 from .clone_compare import _fingerprint, _member_path
-from .clones import CloneError, CloneRegistry
+from .clones import CloneError, CloneRegistry, _check_registry_path
 from .safe_fs import rename_noreplace
 
 
@@ -278,6 +278,8 @@ def _inspect_change(registry: CloneRegistry, name: str, member_number: int, old:
     _check_pending(registry, set_id, members, old, new)
     member = members[member_number - 1]
     root = _member_path(member)
+    _check_registry_path(registry, root / old, False)
+    _check_registry_path(registry, root / new, False)
     root_info = root.stat()
     try:
         with _parent(root, old.parts[:-1]) as old_fd, _parent(root, new.parts[:-1]) as new_fd:
@@ -412,6 +414,8 @@ def finish_file_rename(registry: CloneRegistry, rename_id: str,
         members = registry.members(registry.conn.execute("SELECT name FROM clone_sets WHERE id=?",
                                                          (rename["set_id"],)).fetchone()["name"])
         old, new = _relative(rename["old_path"]), _relative(rename["new_path"])
+        _check_registry_path(registry, root / old, False)
+        _check_registry_path(registry, root / new, False)
         _validate_targets(registry, rename, members)
         _check_other_sets(registry, rename["set_id"], members, old, new)
         _check_pending(registry, rename["set_id"], members, old, new, exclude=rename["id"])
@@ -614,6 +618,8 @@ def apply_file_rename(registry: CloneRegistry, rename_id: str,
                 if progress:
                     progress(f"Pending {member['drive_name']}: {exc}")
                 continue
+            _check_registry_path(registry, root / old, False)
+            _check_registry_path(registry, root / new, False)
             if progress:
                 progress(f"Verifying and renaming {member['drive_name']}:{old}")
             last_report = time.monotonic()

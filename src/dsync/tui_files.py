@@ -17,7 +17,7 @@ from textual.widgets import Button, Input, Static
 from textual.worker import get_current_worker
 
 from . import clone_copy, clone_queue
-from .clones import CloneError, CloneRegistry
+from .clones import CloneError, CloneRegistry, _check_registry_path
 from .inventory import InventoryError, marker
 from .safe_fs import rename_noreplace
 
@@ -121,13 +121,6 @@ def rename_anchor(root: Path, name: str) -> RenameAnchor:
 
 def _intersects(left: Path, right: Path) -> bool:
     return left == right or left in right.parents or right in left.parents
-
-
-def _check_registry_path(registry: CloneRegistry, source: Path, is_directory: bool) -> None:
-    db_path = Path(registry.conn.execute("PRAGMA database_list").fetchone()["file"]).resolve()
-    protected = [db_path, *(Path(str(db_path) + suffix) for suffix in ("-wal", "-shm", "-journal", ".jobs.lock"))]
-    if any(source == path or (is_directory and source in path.parents) for path in protected):
-        raise CloneError("Cannot rename the active dsync registry, its lock files, or their parent directories.")
 
 
 def _check_local_rename(registry: CloneRegistry, source: Path, is_directory: bool) -> None:

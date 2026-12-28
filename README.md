@@ -243,6 +243,13 @@ Pending conflicting jobs block both actions. A filename that is too long to pres
 If the operation is interrupted, check both displayed names before retrying; the quarantine name
 itself retains the original name. This is not deletion or deletion propagation.
 
+For a regular clone file, **Quarantine clones** previews a journaled quarantine using the same
+hidden name on each member. Confirming it quarantines the selected copy and queues the other
+members; review and confirm those targets separately under **Renames**. Only matching contents
+are renamed, existing names are never overwritten, and missing or offline targets remain pending.
+Interrupted source or target renames can be resumed under **Renames**. This is reversible
+preparation, not permanent or propagated deletion; no file is deleted by this action.
+
 To permanently delete a quarantined regular file, select it and choose **Delete...**. Review the
 exact path and type `DELETE` to confirm. This removes only the selected copy, with no recycle bin
 or undo; it does not queue or propagate deletion to other members. The file is first renamed to
