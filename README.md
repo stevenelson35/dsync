@@ -383,7 +383,11 @@ snapshot contains moves; older versions reject those jobs. Imported targets star
 confirmation. Reimporting does not reset local completion. Snapshots do not synchronize automatically;
 keep the live database local and do not operate on the same drives from multiple computers at once.
 
-Bulk application currently covers propagation jobs, not moves, renames, or deletion.
+In **Renames**, **Apply queued targets** previews all queued rename and move jobs with pending
+targets for one confirmation. Source operations that still need recovery are excluded; resume them
+individually first. Only the displayed jobs are applied, and the batch stops on the first error.
+Earlier changes remain, and an interrupted job may have completed some targets. Missing or offline
+targets remain pending for a later retry. Bulk deletion is not supported.
 
 ## Verify
 

@@ -2,6 +2,7 @@
 
 import sqlite3
 import time
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -108,6 +109,50 @@ class ConfirmRenameJobScreen(ModalScreen[bool]):
         self.dismiss(False)
 
 
+class ConfirmBulkRenameScreen(ModalScreen[bool]):
+    BINDINGS = [("escape", "cancel", "Cancel")]
+    DEFAULT_CSS = """
+    ConfirmBulkRenameScreen { align: center middle; }
+    ConfirmBulkRenameScreen #bulk-rename-dialog {
+        width: 90%; max-width: 100; height: 80%; max-height: 28;
+        background: $surface; border: solid $primary; padding: 1 2;
+    }
+    ConfirmBulkRenameScreen #bulk-rename-preview { height: 1fr; }
+    ConfirmBulkRenameScreen #bulk-rename-actions { height: auto; }
+    ConfirmBulkRenameScreen #bulk-rename-actions Button { margin-right: 1; }
+    """
+
+    def __init__(self, previews: tuple[RenamePreview, ...]):
+        super().__init__()
+        self.previews = previews
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="bulk-rename-dialog"):
+            yield Static(Text(f"Review {len(self.previews):,} queued rename or move job(s)"))
+            with VerticalScroll(id="bulk-rename-preview"):
+                yield Static(
+                    "Only pending targets of the jobs shown will be applied. Source renames awaiting "
+                    "recovery are excluded. Existing names are never overwritten; offline or missing "
+                    "targets remain pending. The batch stops at the first error; earlier changes remain."
+                )
+                details = Text()
+                for preview in self.previews:
+                    details.append_text(_describe(preview))
+                    details.append("\n")
+                yield Static(details, id="bulk-rename-details")
+            with Horizontal(id="bulk-rename-actions"):
+                yield Button("Apply targets", id="confirm-bulk-rename", variant="warning")
+                yield Button("Cancel", id="cancel-bulk-rename")
+
+    @on(Button.Pressed, "#confirm-bulk-rename")
+    def confirm(self) -> None:
+        self.dismiss(True)
+
+    @on(Button.Pressed, "#cancel-bulk-rename")
+    def action_cancel(self) -> None:
+        self.dismiss(False)
+
+
 class RenameCancelled(Exception):
     pass
 
@@ -121,8 +166,10 @@ class RenameJobsScreen(Screen):
     }
     RenameJobsScreen #rename-jobs-list, RenameJobsScreen #rename-jobs-detail-scroll { height: 1fr; }
     RenameJobsScreen #rename-jobs-status { height: auto; max-height: 7; overflow-y: auto; }
-    RenameJobsScreen #rename-jobs-actions { height: auto; }
-    RenameJobsScreen #rename-jobs-actions Button { min-width: 1; margin-right: 1; }
+    RenameJobsScreen #rename-jobs-actions, RenameJobsScreen #rename-jobs-bulk-actions { height: auto; }
+    RenameJobsScreen #rename-jobs-actions Button, RenameJobsScreen #rename-jobs-bulk-actions Button {
+        min-width: 1; margin-right: 1;
+    }
     """
 
     def __init__(self, registry_path: Path, set_name: str):
@@ -148,6 +195,8 @@ class RenameJobsScreen(Screen):
                     yield Button("Continue", id="rename-jobs-apply", compact=True, disabled=True)
                     yield Button("Refresh", id="rename-jobs-refresh", compact=True)
                     yield Button("Back", id="rename-jobs-back", compact=True)
+                with Horizontal(id="rename-jobs-bulk-actions"):
+                    yield Button("Apply queued targets", id="rename-jobs-apply-pending", compact=True, disabled=True)
         yield Footer()
 
     def on_mount(self) -> None:
@@ -155,7 +204,9 @@ class RenameJobsScreen(Screen):
 
     def load_jobs(self) -> None:
         self.preview = None
+        self.jobs = []
         self.query_one("#rename-jobs-apply", Button).disabled = True
+        self.query_one("#rename-jobs-apply-pending", Button).disabled = True
         self.query_one("#rename-jobs-list", OptionList).clear_options()
         self.query_one("#rename-jobs-details", Static).update("Loading renames...")
         self._load()
@@ -179,6 +230,9 @@ class RenameJobsScreen(Screen):
 
     def _show_jobs(self, jobs: list[tuple[str, str, str, int]]) -> None:
         self.jobs = jobs
+        self.query_one("#rename-jobs-apply-pending", Button).disabled = not any(
+            status == "queued" and pending for _, _, status, pending in jobs
+        )
         options = self.query_one("#rename-jobs-list", OptionList)
         options.add_options([Option(Text(f"{path} ({status}, {pending} pending) [{job_id[:8]}]"))
                              for job_id, path, status, pending in jobs])
@@ -236,12 +290,103 @@ class RenameJobsScreen(Screen):
         def confirmed(accept: bool) -> None:
             if accept:
                 self.running = True
-                for selector in ("#rename-jobs-list", "#rename-jobs-apply", "#rename-jobs-refresh", "#rename-jobs-back"):
+                for selector in ("#rename-jobs-list", "#rename-jobs-apply", "#rename-jobs-apply-pending",
+                                 "#rename-jobs-refresh", "#rename-jobs-back"):
                     self.query_one(selector).disabled = True
                 self._status("Verifying...")
                 self._apply(preview)
 
         self.app.push_screen(ConfirmRenameJobScreen(preview), confirmed)
+
+    @on(Button.Pressed, "#rename-jobs-apply-pending")
+    def apply_pending(self) -> None:
+        if self.running or not any(status == "queued" and pending for _, _, status, pending in self.jobs):
+            return
+        self.running = True
+        for selector in ("#rename-jobs-list", "#rename-jobs-apply", "#rename-jobs-apply-pending",
+                         "#rename-jobs-refresh", "#rename-jobs-back"):
+            self.query_one(selector).disabled = True
+        self._status("Preparing queued targets for review...")
+        self._prepare_bulk()
+
+    @work(thread=True, exclusive=True, group="rename-job-apply", exit_on_error=False)
+    def _prepare_bulk(self) -> None:
+        worker = get_current_worker()
+        try:
+            registry = CloneRegistry(self.registry_path)
+            try:
+                with clone_queue.job_lock(registry):
+                    previews = []
+                    for job in clone_rename.renames(registry):
+                        if worker.is_cancelled:
+                            return
+                        if job["name"] == self.set_name and job["status"] == "queued" and job["pending"]:
+                            previews.append(_preview(registry, job["id"]))
+            finally:
+                registry.close()
+        except (CloneError, sqlite3.Error, OSError) as exc:
+            if not worker.is_cancelled:
+                self.app.call_from_thread(self._finished, f"Could not prepare jobs: {exc}")
+            return
+        if not worker.is_cancelled:
+            if previews:
+                self.app.call_from_thread(self._confirm_bulk, tuple(previews))
+            else:
+                self.app.call_from_thread(self._finished, "No queued targets.")
+
+    def _confirm_bulk(self, previews: tuple[RenamePreview, ...]) -> None:
+        def confirmed(accept: bool) -> None:
+            if accept:
+                self._status("Preparing reviewed targets...")
+                self._apply_bulk(previews)
+            else:
+                self._finished("No jobs applied.")
+
+        self.app.push_screen(ConfirmBulkRenameScreen(previews), confirmed)
+
+    @work(thread=True, exclusive=True, group="rename-job-apply", exit_on_error=False)
+    def _apply_bulk(self, previews: tuple[RenamePreview, ...]) -> None:
+        worker = get_current_worker()
+        messages: deque[str] = deque(maxlen=4)
+        finished = pending_jobs = pending_targets = 0
+        current: RenamePreview | None = None
+
+        def progress(message: str) -> None:
+            if worker.is_cancelled:
+                raise RenameCancelled()
+            messages.append(message)
+            self.app.call_from_thread(self._status, "\n".join(messages))
+
+        try:
+            registry = CloneRegistry(self.registry_path)
+            try:
+                with clone_queue.job_lock(registry):
+                    for current in previews:
+                        if worker.is_cancelled:
+                            raise RenameCancelled()
+                        if _preview(registry, current.id) != current:
+                            raise CloneError("Rename or mappings changed since preview; refresh and review again.")
+                    for current in previews:
+                        if _preview(registry, current.id) != current:
+                            raise CloneError("Rename or mappings changed since preview; refresh and review again.")
+                        progress(f"Job {finished + 1}/{len(previews)}: {current.old} -> {current.new}")
+                        remaining = clone_rename.apply_file_rename(registry, current.id, progress=progress)
+                        finished += 1
+                        pending_jobs += bool(remaining)
+                        pending_targets += remaining
+            finally:
+                registry.close()
+            result = (f"Processed {finished}/{len(previews)} job(s); "
+                      f"{pending_jobs} job(s) have {pending_targets} pending target(s).")
+        except RenameCancelled:
+            return
+        except (CloneError, sqlite3.Error, OSError) as exc:
+            job = f" at {current.old} [{current.id}]" if current is not None else ""
+            result = (f"Stopped after {finished}/{len(previews)} job(s){job}: {exc}. "
+                      f"Earlier jobs have {pending_targets} pending target(s). "
+                      "The current job may be partially applied; review remaining jobs.")
+        if not worker.is_cancelled:
+            self.app.call_from_thread(self._finished, "\n".join([*messages, result]))
 
     @work(thread=True, exclusive=True, group="rename-job-apply", exit_on_error=False)
     def _apply(self, preview: RenamePreview) -> None:

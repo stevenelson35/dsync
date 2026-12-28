@@ -9,7 +9,7 @@ from dsync.inventory import initialize
 from dsync.tui import DsyncApp
 from dsync.tui_jobs import ConfirmApplyScreen, ConfirmBulkApplyScreen, ConfirmCancelJobScreen, JobsScreen
 from dsync.tui_copy_jobs import ConfirmCopyResumeScreen, CopyJobsScreen
-from dsync.tui_rename_jobs import ConfirmRenameJobScreen, RenameJobsScreen
+from dsync.tui_rename_jobs import ConfirmBulkRenameScreen, ConfirmRenameJobScreen, RenameJobsScreen
 
 
 @pytest.fixture
@@ -489,6 +489,211 @@ async def confirm_rename_job(app, pilot):
     await pilot.pause()
 
 
+@pytest.fixture
+def queued_renames(rename_job):
+    registry_path, roots, first = rename_job
+    registry = CloneRegistry(registry_path)
+    clone_rename.finish_file_rename(registry, first)
+    for root in roots:
+        (root / "destination").mkdir()
+        (root / "second.jpg").write_bytes(b"second")
+        (root / "recover.jpg").write_bytes(b"recover")
+    second = clone_rename.start_file_move(registry, "Photos", 1, "second.jpg", "destination/second.jpg")
+    clone_rename.finish_file_rename(registry, second)
+    recovery = clone_rename.start_file_rename(registry, "Photos", 1, "recover.jpg", "recovered.jpg")
+    registry.close()
+    return registry_path, roots, first, second, recovery
+
+
+async def open_bulk_renames(app, pilot):
+    await pilot.click("#rename-jobs-apply-pending")
+    await app.workers.wait_for_complete()
+    await pilot.pause()
+    assert isinstance(app.screen, ConfirmBulkRenameScreen)
+
+
+async def confirm_bulk_renames(app, pilot):
+    await pilot.click("#confirm-bulk-rename")
+    await app.workers.wait_for_complete()
+    await pilot.pause()
+    await app.workers.wait_for_complete()
+    await pilot.pause()
+
+
+@pytest.mark.parametrize("size", [(80, 24), (120, 40)])
+def test_bulk_renames_review_exact_jobs_and_exclude_source_recovery(queued_renames, size):
+    registry_path, roots, first, second, recovery = queued_renames
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=size) as pilot:
+            await open_rename_jobs(app, pilot)
+            await open_bulk_renames(app, pilot)
+            assert [preview.id for preview in app.screen.previews] == [first, second]
+            details = str(app.screen.query_one("#bulk-rename-details", Static).content)
+            assert all(value in details for value in (first, second, "old.jpg", "destination/second.jpg", str(roots[1])))
+            assert recovery not in details
+            await pilot.press("escape")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert (roots[1] / "old.jpg").exists()
+            await open_bulk_renames(app, pilot)
+            for root in roots:
+                (root / "later.jpg").write_bytes(b"later")
+            registry = CloneRegistry(registry_path)
+            later = clone_rename.start_file_rename(registry, "Photos", 1, "later.jpg", "later-new.jpg")
+            clone_rename.finish_file_rename(registry, later)
+            registry.close()
+            await confirm_bulk_renames(app, pilot)
+            assert "Processed 2/2" in str(app.screen.query_one("#rename-jobs-status", Static).content)
+            for root in roots[1:]:
+                assert (root / "new.jpg").read_bytes() == b"photo data"
+                assert (root / "destination" / "second.jpg").read_bytes() == b"second"
+                assert (root / "later.jpg").exists()
+                assert not (root / "later-new.jpg").exists()
+            assert (roots[0] / "recover.jpg").exists()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("change", ["mapping", "second-job"])
+def test_bulk_renames_recheck_all_jobs_before_applying(queued_renames, tmp_path, change):
+    registry_path, roots, _, second, _ = queued_renames
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await open_rename_jobs(app, pilot)
+            await open_bulk_renames(app, pilot)
+            registry = CloneRegistry(registry_path)
+            if change == "mapping":
+                roots[1].rename(tmp_path / "remounted")
+                registry.map_drive(tmp_path / "remounted")
+            else:
+                with registry.conn:
+                    registry.conn.execute("UPDATE clone_file_renames SET digest=? WHERE id=?", ("0" * 64, second))
+            registry.close()
+            await confirm_bulk_renames(app, pilot)
+            status = str(app.screen.query_one("#rename-jobs-status", Static).content)
+            assert "Stopped after 0/2" in status and "changed since preview" in status
+            assert (roots[2] / "old.jpg").exists()
+            assert (roots[2] / "second.jpg").exists()
+
+    asyncio.run(exercise())
+
+
+def test_bulk_renames_stop_at_conflict_and_preserve_earlier_progress(queued_renames):
+    registry_path, roots, first, second, _ = queued_renames
+    (roots[1] / "destination" / "second.jpg").write_bytes(b"keep")
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await open_rename_jobs(app, pilot)
+            await open_bulk_renames(app, pilot)
+            await confirm_bulk_renames(app, pilot)
+            status = str(app.screen.query_one("#rename-jobs-status", Static).content)
+            assert "Stopped after 1/2" in status and "may be partially applied" in status
+            assert (roots[1] / "new.jpg").exists() and (roots[2] / "new.jpg").exists()
+            assert (roots[1] / "second.jpg").read_bytes() == b"second"
+            assert (roots[1] / "destination" / "second.jpg").read_bytes() == b"keep"
+            assert (roots[2] / "second.jpg").exists()
+
+    asyncio.run(exercise())
+    registry = CloneRegistry(registry_path)
+    assert all(t["status"] == "completed" for t in clone_rename.targets(registry, first))
+    assert all(t["status"] == "pending" for t in clone_rename.targets(registry, second))
+    registry.close()
+
+
+def test_bulk_renames_recheck_remaining_jobs_during_batch(queued_renames, monkeypatch):
+    registry_path, roots, first, second, _ = queued_renames
+    apply = clone_rename.apply_file_rename
+
+    def change_next(registry, rename_id, progress=None):
+        remaining = apply(registry, rename_id, progress)
+        if rename_id == first:
+            with registry.conn:
+                registry.conn.execute("UPDATE clone_file_renames SET digest=? WHERE id=?", ("0" * 64, second))
+        return remaining
+
+    monkeypatch.setattr(clone_rename, "apply_file_rename", change_next)
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await open_rename_jobs(app, pilot)
+            await open_bulk_renames(app, pilot)
+            await confirm_bulk_renames(app, pilot)
+            status = str(app.screen.query_one("#rename-jobs-status", Static).content)
+            assert "Stopped after 1/2" in status and "changed since preview" in status
+            assert (roots[1] / "new.jpg").exists()
+            assert (roots[1] / "second.jpg").exists()
+            assert not (roots[1] / "destination" / "second.jpg").exists()
+
+    asyncio.run(exercise())
+
+
+def test_bulk_renames_resume_after_partial_job(queued_renames, monkeypatch):
+    registry_path, roots, first, second, _ = queued_renames
+    rename_one = clone_rename._rename_one
+
+    def interrupt(root, old, *args, **kwargs):
+        if root == roots[2] and str(old) == "second.jpg":
+            raise OSError("simulated interruption")
+        return rename_one(root, old, *args, **kwargs)
+
+    monkeypatch.setattr(clone_rename, "_rename_one", interrupt)
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await open_rename_jobs(app, pilot)
+            await open_bulk_renames(app, pilot)
+            await confirm_bulk_renames(app, pilot)
+            status = str(app.screen.query_one("#rename-jobs-status", Static).content)
+            assert "Stopped after 1/2" in status and "may be partially applied" in status
+            registry = CloneRegistry(registry_path)
+            try:
+                assert all(t["status"] == "completed" for t in clone_rename.targets(registry, first))
+                assert [t["status"] for t in clone_rename.targets(registry, second)] == ["completed", "pending"]
+            finally:
+                registry.close()
+            monkeypatch.setattr(clone_rename, "_rename_one", rename_one)
+            await open_bulk_renames(app, pilot)
+            assert [preview.id for preview in app.screen.previews] == [second]
+            await confirm_bulk_renames(app, pilot)
+            assert (roots[2] / "destination" / "second.jpg").read_bytes() == b"second"
+            assert not (roots[2] / "second.jpg").exists()
+
+    asyncio.run(exercise())
+
+
+def test_bulk_renames_leave_offline_targets_pending_and_retry(queued_renames, tmp_path):
+    registry_path, roots, _, _, _ = queued_renames
+    roots[2].rename(tmp_path / "offline")
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await open_rename_jobs(app, pilot)
+            await open_bulk_renames(app, pilot)
+            await confirm_bulk_renames(app, pilot)
+            assert "2 job(s) have 2 pending target(s)" in str(
+                app.screen.query_one("#rename-jobs-status", Static).content
+            )
+            (tmp_path / "offline").rename(roots[2])
+            await open_bulk_renames(app, pilot)
+            await confirm_bulk_renames(app, pilot)
+            assert "0 job(s) have 0 pending target(s)" in str(
+                app.screen.query_one("#rename-jobs-status", Static).content
+            )
+            assert (roots[2] / "new.jpg").exists()
+            assert (roots[2] / "destination" / "second.jpg").exists()
+
+    asyncio.run(exercise())
+
+
 def test_rename_jobs_resume_and_confirm_offline_targets(rename_job, tmp_path):
     registry_path, roots, rename_id = rename_job
 
@@ -497,6 +702,7 @@ def test_rename_jobs_resume_and_confirm_offline_targets(rename_job, tmp_path):
         async with app.run_test(size=(120, 40)) as pilot:
             await open_rename_jobs(app, pilot)
             assert app.screen.preview.status == "local_pending"
+            assert app.screen.query_one("#rename-jobs-apply-pending").disabled
             await pilot.click("#rename-jobs-apply")
             assert isinstance(app.screen, ConfirmRenameJobScreen)
             await pilot.press("escape")
