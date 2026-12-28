@@ -263,20 +263,22 @@ and earlier copies, and unmarks successful copies. Inspect any reported
 partial or completed destination before retrying. Like local bulk moves, this batch creates no
 clone job and is not journaled or resumable.
 
-For a regular file or empty directory outside clone sets, **Local delete...** previews permanent
-deletion and requires typing `DELETE`. It does not recursively delete directories, use a recycle bin,
-or create a clone job. The entry is first renamed to the displayed hidden staging name, and files
-are verified before unlinking. If interrupted or a failure occurs, check the original and staging
-paths; the entry may still exist under the staging name, or deletion may already have completed.
-Clone paths, the registry, pending copy sources, and directory paths that cannot be checked safely
-remain protected. Avoid changing files or directories during deletion.
+For a regular file or directory tree outside clone sets, **Local delete...** previews permanent
+deletion and requires typing `DELETE`. It has no recycle bin or undo and creates no clone job.
+Before staging, the entire tree is checked; symlinks, special files, mount points, and `.dsync`
+metadata are refused. A tree changed after preview must be reviewed again. The entry is renamed
+to the displayed hidden staging name, then its contents are unlinked
+without following links. If interrupted or a failure occurs, inspect the original and staging paths;
+the staged tree may be intact, partly deleted, or fully removed. Clone paths, the registry, pending
+copy sources, and directory paths that cannot be checked safely remain protected. Avoid changing
+files or directories during deletion.
 
-For several unrelated local files or empty directories, use **Mark** and **Delete marked** to
+For several unrelated local files or directory trees, use **Mark** and **Delete marked** to
 review every original and staging path, then type `DELETE` to confirm permanent deletion. The
 entire selection is checked before confirmation and again before deletion starts, and each entry
-is rechecked before it is deleted. Nonempty directories are refused; deletion is not recursive.
-The batch stops at the first error without undoing earlier deletions. Successfully deleted entries
-are unmarked; inspect the reported original and staging paths for a failed entry before retrying.
+is rechecked before it is deleted. The batch stops at the first error without undoing earlier
+deletions. Successfully deleted entries are unmarked; inspect the reported original and staging
+paths for a failed entry before retrying, since a staged directory tree may be partly deleted.
 This local-only batch creates no clone job and is not journaled or resumable.
 
 For a regular file in the selected clone set, **Quarantine** previews and renames only that

@@ -2,7 +2,6 @@
 
 import os
 import sqlite3
-import stat
 import time
 import uuid
 from pathlib import Path
@@ -18,10 +17,11 @@ from textual.worker import get_current_worker
 from . import clone_copy, clone_queue
 from .clones import CloneError, CloneRegistry
 from .tui_files import RenameAnchor
-from .tui_local_delete import _empty_directory, _validate, delete_local
+from .tui_local_delete import _validate, delete_local
 
 
-def _validate_batch(registry_path: Path, entries: tuple[tuple[RenameAnchor, str], ...]) -> None:
+def _validate_batch(registry_path: Path, entries: tuple[tuple[RenameAnchor, str], ...]
+                    ) -> tuple[tuple[str, str] | None, ...]:
     if not entries or len({(anchor.directory, anchor.name) for anchor, _ in entries}) != len(entries):
         raise CloneError("Choose distinct entries to delete.")
     if any(anchor.directory != entries[0][0].directory for anchor, _ in entries):
@@ -35,20 +35,13 @@ def _validate_batch(registry_path: Path, entries: tuple[tuple[RenameAnchor, str]
     try:
         with clone_queue.job_lock(registry):
             clone_copy._schema(registry)
+            previews = []
             for anchor, stage in entries:
                 try:
-                    _validate(registry, anchor, stage)
-                    if stat.S_ISDIR(anchor.mode):
-                        fd = os.open(anchor.directory.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-                        try:
-                            info = os.fstat(fd)
-                            if (info.st_dev, info.st_ino) != (anchor.directory.device, anchor.directory.inode):
-                                raise CloneError("The containing directory changed since preview.")
-                            _empty_directory(fd, anchor.name, anchor)
-                        finally:
-                            os.close(fd)
+                    previews.append(_validate(registry, anchor, stage))
                 except (CloneError, OSError, RuntimeError) as exc:
                     raise CloneError(f"{anchor.directory.root / anchor.name}: {exc}") from exc
+            return tuple(previews)
     finally:
         registry.close()
 
@@ -75,16 +68,18 @@ class BulkLocalDeleteScreen(ModalScreen[bool]):
         self.valid = False
         self.running = False
         self.started = False
+        self.previews: tuple[tuple[str, str] | None, ...] = ()
 
     def compose(self) -> ComposeResult:
         with Vertical(id="bulk-local-delete-dialog"):
             yield Static(Text(f"Permanently delete {len(self.entries):,} marked local entry/entries"))
             with VerticalScroll(id="bulk-local-delete-details-scroll"):
                 yield Static(
-                    "IRREVERSIBLE: Only these local files and empty directories are deleted. "
+                    "IRREVERSIBLE: These local files and directory trees are permanently deleted. "
                     "There is no recycle bin, undo, clone job, or batch resume. "
                     "The batch stops at the first error; earlier deletions remain. "
-                    "After interruption, check each original and staging path."
+                    "After interruption or failure, inspect each original and staging path; a staged tree "
+                    "may be only partly deleted."
                 )
                 details = Text()
                 for anchor, stage in self.entries:
@@ -106,16 +101,17 @@ class BulkLocalDeleteScreen(ModalScreen[bool]):
     def _prepare(self) -> None:
         worker = get_current_worker()
         try:
-            _validate_batch(self.registry_path, self.entries)
+            previews = _validate_batch(self.registry_path, self.entries)
         except (CloneError, sqlite3.Error, OSError) as exc:
             if not worker.is_cancelled:
                 self.app.call_from_thread(self._preview_error, str(exc))
             return
         if not worker.is_cancelled:
-            self.app.call_from_thread(self._ready)
+            self.app.call_from_thread(self._ready, previews)
 
-    def _ready(self) -> None:
+    def _ready(self, previews: tuple[tuple[str, str] | None, ...]) -> None:
         self.valid = True
+        self.previews = previews
         self._status("Ready to delete; confirmation is required.")
         self.confirmation_changed()
 
@@ -155,14 +151,20 @@ class BulkLocalDeleteScreen(ModalScreen[bool]):
                 last_report = now
 
         try:
-            _validate_batch(self.registry_path, self.entries)
-            for current, stage in self.entries:
+            if _validate_batch(self.registry_path, self.entries) != self.previews:
+                raise CloneError("A selected directory tree changed since preview; review the batch again.")
+            for (current, stage), preview in zip(self.entries, self.previews):
                 if worker.is_cancelled:
                     return
                 self.app.call_from_thread(
                     self._status, f"Deleting {len(self.completed) + 1}/{len(self.entries)}: {current.name}"
                 )
-                delete_local(self.registry_path, current, stage, progress)
+                if preview is None:
+                    delete_local(self.registry_path, current, stage, progress)
+                else:
+                    delete_local(
+                        self.registry_path, current, stage, progress, expected_manifest=preview
+                    )
                 self.completed.append(current.name)
         except (CloneError, sqlite3.Error, OSError) as exc:
             if not worker.is_cancelled:
