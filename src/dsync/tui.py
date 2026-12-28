@@ -339,7 +339,9 @@ class DirectoryPane(Vertical):
             for name in screen.completed:
                 self.marked.pop(name, None)
             if success:
-                self.notify(f"Renamed {len(screen.completed):,} files; review queued targets under Renames.")
+                label = "directories" if screen.clone_directory_mode else "files"
+                section = "Directory moves" if screen.clone_directory_mode else "Renames"
+                self.notify(f"Renamed {len(screen.completed):,} {label}; review queued targets under {section}.")
             if screen.started:
                 self.load_directory(screen.sources[0].directory.root)
 

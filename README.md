@@ -197,7 +197,9 @@ For several regular files in one clone member, **Rename clone marks** previews a
 suffix for every marked file and journals each selected-source rename. Other members are not
 renamed until separately reviewed and confirmed under **Renames**. The batch stops at the first
 error without undoing earlier renames; if the current source rename was journaled but interrupted,
-review and resume it under **Renames**. Directories are not supported by this batch action.
+review and resume it under **Renames**. Marked directories can also be renamed this way, in a
+directory-only batch. Their journaled target moves require separate confirmation under
+**Directory moves**; mixed file and directory batches are refused.
 
 For paths outside clone sets, **Local move >** previews and moves one file or directory
 to the directory open in the other pane. It never overwrites a destination and does not create clone

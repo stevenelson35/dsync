@@ -2807,6 +2807,134 @@ def test_bulk_clone_rename_queues_each_file_for_separate_target_confirmation(bro
         registry.close()
 
 
+def test_bulk_clone_rename_queues_directories_for_separate_confirmation(browser_move_environment):
+    from dsync import clone_directory
+
+    registry_path, roots = browser_move_environment
+    for root in roots:
+        for name in ("one", "two"):
+            (root / name).mkdir()
+            (root / name / "photo").write_text(name)
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.click("#browse")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            pane = list(app.screen.query(DirectoryPane))[0]
+            for name in ("one", "two"):
+                pane.query_one(".directory-entries").highlighted = next(
+                    i for i, entry in enumerate(pane.entries) if entry[0] == name
+                )
+                await pilot.pause()
+                await pilot.click(pane.query_one(".mark-entry"))
+                await pilot.pause(0.25)
+            assert set(pane.marked) == {"one", "two"}
+            await pilot.click(pane.query_one(".rename-marked-clones"))
+            screen = app.screen
+            assert isinstance(screen, BulkCloneRenameScreen)
+            assert screen.clone_directory_mode
+            screen.query_one("#bulk-rename-prefix", Input).value = "new-"
+            await pilot.click("#bulk-local-rename-preview")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert not screen.query_one("#bulk-local-rename-confirm").disabled
+            assert "new-one" in str(screen.query_one("#bulk-local-rename-details", Static).content)
+            assert (roots[0] / "one").exists()
+            await pilot.click("#bulk-local-rename-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert (roots[0] / "new-one" / "photo").read_text() == "one"
+            assert (roots[0] / "new-two" / "photo").read_text() == "two"
+            assert (roots[1] / "one").exists() and (roots[1] / "two").exists()
+
+    asyncio.run(exercise())
+    registry = CloneRegistry(registry_path)
+    try:
+        jobs = clone_directory.directory_renames(registry)
+        assert len(jobs) == 2 and all(job["pending"] == 1 for job in jobs)
+        for job in jobs:
+            assert clone_directory.apply_directory_move(registry, job["id"]) == 0
+        assert (roots[1] / "new-one" / "photo").read_text() == "one"
+        assert (roots[1] / "new-two" / "photo").read_text() == "two"
+    finally:
+        registry.close()
+
+
+def test_bulk_clone_rename_refuses_mixed_file_and_directory(browser_move_environment):
+    from dsync.tui_bulk_clone_rename import _preview_all
+
+    registry_path, roots = browser_move_environment
+    (roots[0] / "folder").mkdir()
+    registry = CloneRegistry(registry_path)
+    try:
+        sources = (rename_anchor(roots[0], "photo.jpg"), rename_anchor(roots[0], "folder"))
+        with pytest.raises(CloneError, match="not a mixture"):
+            _preview_all(registry, "Photos", sources, "new-", "")
+    finally:
+        registry.close()
+
+
+def test_bulk_clone_directory_rename_reports_interrupted_job(browser_move_environment, monkeypatch):
+    from dsync import clone_directory
+
+    registry_path, roots = browser_move_environment
+    for root in roots:
+        for name in ("one", "two"):
+            (root / name).mkdir()
+            (root / name / "photo").write_text(name)
+    finish = clone_directory.finish_directory_move
+    calls = 0
+
+    def interrupt_second(registry, job_id, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise CloneError("simulated interruption")
+        return finish(registry, job_id, **kwargs)
+
+    monkeypatch.setattr(clone_directory, "finish_directory_move", interrupt_second)
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.click("#browse")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            pane = list(app.screen.query(DirectoryPane))[0]
+            for name in ("one", "two"):
+                pane.query_one(".directory-entries").highlighted = next(
+                    i for i, entry in enumerate(pane.entries) if entry[0] == name
+                )
+                await pilot.pause()
+                await pilot.click(pane.query_one(".mark-entry"))
+                await pilot.pause(0.25)
+            await pilot.click(pane.query_one(".rename-marked-clones"))
+            app.screen.query_one("#bulk-rename-prefix", Input).value = "new-"
+            await pilot.click("#bulk-local-rename-preview")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await pilot.click("#bulk-local-rename-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            status = str(app.screen.query_one("#bulk-local-rename-status", Static).content)
+            assert "Renamed 1/2" in status and "Directory moves" in status
+            assert (roots[0] / "new-one" / "photo").read_text() == "one"
+            assert (roots[0] / "two" / "photo").read_text() == "two"
+            assert (roots[1] / "one").exists() and (roots[1] / "two").exists()
+
+    asyncio.run(exercise())
+    registry = CloneRegistry(registry_path)
+    try:
+        pending = [job for job in clone_directory.directory_renames(registry) if job["status"] == "local_pending"]
+        assert len(pending) == 1
+        finish(registry, pending[0]["id"])
+        assert (roots[0] / "new-two" / "photo").read_text() == "two"
+    finally:
+        registry.close()
+
+
 def test_bulk_clone_rename_reports_interrupted_journal(browser_move_environment, monkeypatch):
     registry_path, roots = browser_move_environment
     for root in roots:
