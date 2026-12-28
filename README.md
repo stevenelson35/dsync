@@ -302,10 +302,23 @@ deletion. `delete-cancel DELETION_ID` cancels remaining targets without restorin
 all remaining members must be online and have no staging file. While a job is pending, related
 operations and adding members to the set are blocked.
 
-Deletion jobs currently live only in this computer's local registry; they are not included in
-clone-set or rename exports. Do not copy the live registry between machines. Use Linux or WSL
-with atomic no-replace rename and directory-fsync support, and avoid changing files or remounting
-drives while the job runs.
+Deletion jobs are not included in clone-set or rename exports. To move one definition between
+computers, first export and import the matching clone set, then run:
+
+```sh
+uv run dsync clones delete-export DELETION_ID deletion.json
+uv run dsync clones delete-import deletion.json
+```
+
+Newly imported jobs record targets as pending and do not trust completion from another computer;
+reimporting an existing job preserves its local state. Missing files therefore remain pending even if deleted elsewhere; inspect
+them rather than assuming the job can prove deletion. Imported jobs still need confirmation.
+An export containing a cancellation requires `--accept-cancellation` on import after review;
+remaining local members must be mapped and accessible with no staging files. A cancelled job
+cannot be reactivated by importing an older active export. Exports require matching current
+membership; export a job before changing membership. Do not copy the live registry between
+machines. Use Linux or WSL with atomic no-replace rename and directory-fsync support, and avoid
+changing files or remounting drives while the job runs.
 
 To copy a regular file into a clone, select it in one pane, open the destination directory in the
 other pane, and choose **Copy to other pane**. The destination must be inside a member of the

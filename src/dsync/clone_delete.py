@@ -1,5 +1,6 @@
 """Journaled deletion of explicitly quarantined clone files."""
 
+import json
 import os
 import re
 import sqlite3
@@ -210,42 +211,156 @@ def targets(registry: CloneRegistry, deletion_id: str) -> list[sqlite3.Row]:
     ).fetchall()
 
 
+def _check_cancel_safe(registry: CloneRegistry, deletion: sqlite3.Row) -> int:
+    _members(registry, deletion)
+    rows = registry.conn.execute(
+        "SELECT * FROM clone_deletion_targets WHERE deletion_id=? AND status!='completed'", (deletion["id"],)
+    ).fetchall()
+    if any(row["status"] != "pending" for row in rows):
+        raise CloneError("A target is staged; resolve it before cancelling the deletion.")
+    path, _, staged = _paths(deletion)
+    for target in rows:
+        member = clone_queue._member(registry, deletion["set_id"], target["drive_id"], target["member_path"])
+        root = _member_path(member)
+        root_info = root.stat()
+        with clone_rename._parent(root, path.parts[:-1]) as fd:
+            if clone_rename._stat_at(fd, staged.name) is not None:
+                raise CloneError("A staging file exists; resolve it before cancelling the deletion.")
+            clone_rename._check_parent(root, path.parts[:-1], fd)
+            current_root = _member_path(member)
+            current_info = current_root.stat()
+            if current_root != root or (root_info.st_dev, root_info.st_ino) != (
+                current_info.st_dev, current_info.st_ino
+            ):
+                raise CloneError("The drive changed during cancellation; review again.")
+    return len(rows)
+
+
 def cancel_deletion(registry: CloneRegistry, deletion_id: str) -> None:
     """Cancel remaining targets only after verifying no staged files are left behind."""
     deletion = _deletion(registry, deletion_id)
     with registry.conn:
         registry.conn.execute("BEGIN IMMEDIATE")
         deletion = registry.conn.execute("SELECT * FROM clone_deletions WHERE id=?", (deletion["id"],)).fetchone()
-        _members(registry, deletion)
         if registry.conn.execute(
             "SELECT 1 FROM clone_deletion_cancellations WHERE deletion_id=?", (deletion["id"],)
         ).fetchone():
             return
-        rows = registry.conn.execute(
-            "SELECT * FROM clone_deletion_targets WHERE deletion_id=? AND status!='completed'", (deletion["id"],)
-        ).fetchall()
-        if not rows:
+        if not _check_cancel_safe(registry, deletion):
             raise CloneError("This deletion has no remaining targets to cancel.")
-        if any(row["status"] != "pending" for row in rows):
-            raise CloneError("A target is staged; resolve it before cancelling the deletion.")
-        path, _, staged = _paths(deletion)
-        for target in rows:
-            member = clone_queue._member(registry, deletion["set_id"], target["drive_id"], target["member_path"])
-            root = _member_path(member)
-            root_info = root.stat()
-            with clone_rename._parent(root, path.parts[:-1]) as fd:
-                if clone_rename._stat_at(fd, staged.name) is not None:
-                    raise CloneError("A staging file exists; resolve it before cancelling the deletion.")
-                clone_rename._check_parent(root, path.parts[:-1], fd)
-                current_root = _member_path(member)
-                current_info = current_root.stat()
-                if current_root != root or (root_info.st_dev, root_info.st_ino) != (
-                    current_info.st_dev, current_info.st_ino
-                ):
-                    raise CloneError("The drive changed during cancellation; review again.")
         registry.conn.execute(
             "INSERT INTO clone_deletion_cancellations (deletion_id) VALUES (?)", (deletion["id"],)
         )
+
+
+def export_deletion(registry: CloneRegistry, deletion_id: str, path: Path) -> None:
+    """Export one definition and cancellation state, never local target completion."""
+    deletion = _deletion(registry, deletion_id)
+    with registry.conn:
+        registry.conn.execute("BEGIN")
+        _members(registry, deletion)
+        job = {key: deletion[key] for key in ("id", "set_id", "path", "original_path", "staging_path",
+                                               "size", "digest")}
+        job["cancelled"] = bool(registry.conn.execute(
+            "SELECT 1 FROM clone_deletion_cancellations WHERE deletion_id=?", (deletion["id"],)
+        ).fetchone())
+        job["targets"] = [dict(target) for target in registry.conn.execute(
+            """SELECT id, drive_id, member_path FROM clone_deletion_targets
+               WHERE deletion_id=? ORDER BY id""", (deletion["id"],)
+        )]
+    with path.expanduser().open("x", encoding="utf-8") as stream:
+        json.dump({"version": 1, "deletion": job}, stream, indent=2)
+        stream.write("\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def import_deletion(registry: CloneRegistry, path: Path, *, accept_cancellation: bool = False) -> str:
+    """Import one reviewed definition without trusting remote target completion."""
+    _schema(registry)
+    try:
+        data = json.loads(path.expanduser().read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise CloneError(f"Cannot read deletion export {path}: {exc}") from exc
+    if not isinstance(data, dict) or data.get("version") != 1 or not isinstance(data.get("deletion"), dict):
+        raise CloneError("Invalid or unsupported deletion export.")
+    job = data["deletion"]
+    values = tuple(job.get(key) for key in ("id", "set_id", "path", "original_path", "staging_path",
+                                            "size", "digest"))
+    deletion_id, set_id, relative, original, staged, size, digest = values
+    if not isinstance(deletion_id, str) or not re.fullmatch(r"[0-9a-f]{32}", deletion_id):
+        raise CloneError("Invalid deletion ID in export.")
+    if not all(isinstance(value, str) and value for value in (set_id, relative, original, staged)):
+        raise CloneError("Invalid set or path in deletion export.")
+    if type(size) is not int or size < 0 or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise CloneError("Invalid size or digest in deletion export.")
+    if type(job.get("cancelled")) is not bool:
+        raise CloneError("Invalid cancellation state in deletion export.")
+    cancelled = job["cancelled"]
+    if cancelled and not accept_cancellation:
+        raise CloneError("This export contains a cancellation; review it and explicitly accept cancellation.")
+    old, original_path, staging_path = (clone_rename._relative(value) for value in (relative, original, staged))
+    expected_original = original_name(old.name)
+    if (expected_original is None or old.as_posix() != relative or original_path.as_posix() != original
+            or staging_path.as_posix() != staged or original_path != old.with_name(expected_original)
+            or staging_path != old.with_name(f".dsync-delete-{deletion_id}")):
+        raise CloneError("Invalid quarantine, original, or staging path in deletion export.")
+    target_data = job.get("targets")
+    if not isinstance(target_data, list) or len(target_data) < 2:
+        raise CloneError("Invalid targets in deletion export.")
+    entries = []
+    for target in target_data:
+        if not isinstance(target, dict):
+            raise CloneError("Invalid target in deletion export.")
+        target_id, drive_id, member_path = (target.get(key) for key in ("id", "drive_id", "member_path"))
+        if not isinstance(target_id, str) or not re.fullmatch(r"[0-9a-f]{32}", target_id):
+            raise CloneError("Invalid target ID in deletion export.")
+        if not all(isinstance(value, str) and value for value in (drive_id, member_path)):
+            raise CloneError("Invalid target member in deletion export.")
+        entries.append((target_id, deletion_id, drive_id, member_path))
+    try:
+        with registry.conn:
+            registry.conn.execute("BEGIN IMMEDIATE")
+            set_row = registry.conn.execute("SELECT name FROM clone_sets WHERE id=?", (set_id,)).fetchone()
+            if set_row is None:
+                raise CloneError("Import the matching clone set before this deletion.")
+            members = registry.members(set_row["name"])
+            expected = {(member["drive_id"], member["relative_path"]) for member in members}
+            actual = {(entry[2], entry[3]) for entry in entries}
+            if len(expected) < 2 or expected != actual or len(actual) != len(entries):
+                raise CloneError("Deletion targets do not match the local clone set.")
+            existing = registry.conn.execute("SELECT * FROM clone_deletions WHERE id=?", (deletion_id,)).fetchone()
+            if existing:
+                saved = registry.conn.execute(
+                    "SELECT id, deletion_id, drive_id, member_path FROM clone_deletion_targets WHERE deletion_id=?",
+                    (deletion_id,),
+                ).fetchall()
+                if tuple(existing) != values or {tuple(row) for row in saved} != set(entries):
+                    raise CloneError("The deletion conflicts with local history.")
+            else:
+                if not cancelled:
+                    clone_rename._check_other_sets(registry, set_id, members, old, staging_path)
+                    clone_rename._check_other_sets(registry, set_id, members, old, original_path)
+                    clone_rename._check_pending(registry, set_id, members, old, staging_path)
+                    clone_rename._check_pending(registry, set_id, members, old, original_path)
+                registry.conn.execute("INSERT INTO clone_deletions VALUES (?, ?, ?, ?, ?, ?, ?)", values)
+                registry.conn.executemany(
+                    "INSERT INTO clone_deletion_targets VALUES (?, ?, ?, ?, 'pending')", entries
+                )
+            locally_cancelled = registry.conn.execute(
+                "SELECT 1 FROM clone_deletion_cancellations WHERE deletion_id=?", (deletion_id,)
+            ).fetchone()
+            if locally_cancelled and not cancelled:
+                raise CloneError("This deletion was cancelled locally; refusing a stale active export.")
+            if cancelled and not locally_cancelled:
+                deletion = registry.conn.execute(
+                    "SELECT * FROM clone_deletions WHERE id=?", (deletion_id,)
+                ).fetchone()
+                _check_cancel_safe(registry, deletion)
+                registry.conn.execute("INSERT INTO clone_deletion_cancellations VALUES (?)", (deletion_id,))
+    except sqlite3.IntegrityError as exc:
+        raise CloneError(f"Invalid or duplicate deletion in export: {exc}") from exc
+    return deletion_id
 
 
 def reconcile_missing(registry: CloneRegistry, deletion_id: str, target_id: str) -> None:

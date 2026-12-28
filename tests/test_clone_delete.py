@@ -278,3 +278,95 @@ def test_stopping_during_post_rename_verification_leaves_resumable_staging(delet
     assert (roots[0] / stage).read_bytes() == b"photo data"
     assert clone_delete.targets(registry, job)[0]["status"] == "pending"
     assert clone_delete.apply_deletion(registry, job) == 0
+
+
+def test_portable_deletion_import_does_not_trust_remote_completion(deletion_environment, tmp_path):
+    registry, roots, name = deletion_environment
+    job = clone_delete.queue_deletion(registry, "Photos", 1, name)
+    set_export, job_export = tmp_path / "sets.json", tmp_path / "deletion.json"
+    registry.export_file(set_export)
+    assert clone_delete.apply_deletion(registry, job) == 0
+    clone_delete.export_deletion(registry, job, job_export)
+    remote = CloneRegistry(tmp_path / "remote.sqlite3")
+    try:
+        remote.import_file(set_export)
+        for root in roots:
+            remote.map_drive(root)
+        assert clone_delete.import_deletion(remote, job_export) == job
+        assert [row["status"] for row in clone_delete.targets(remote, job)] == ["pending"] * 3
+        assert clone_delete.apply_deletion(remote, job) == 3
+        assert clone_delete.import_deletion(remote, job_export) == job
+        assert all(not (root / name).exists() for root in roots)
+    finally:
+        remote.close()
+
+
+def test_portable_cancellation_requires_acceptance_and_rejects_staging(deletion_environment, tmp_path):
+    registry, roots, name = deletion_environment
+    job = clone_delete.queue_deletion(registry, "Photos", 1, name)
+    set_export = tmp_path / "sets.json"
+    active_export, cancelled_export = tmp_path / "active.json", tmp_path / "cancelled.json"
+    registry.export_file(set_export)
+    clone_delete.export_deletion(registry, job, active_export)
+    remote = CloneRegistry(tmp_path / "remote.sqlite3")
+    try:
+        remote.import_file(set_export)
+        for root in roots:
+            remote.map_drive(root)
+        clone_delete.import_deletion(remote, active_export)
+        clone_delete.cancel_deletion(registry, job)
+        clone_delete.export_deletion(registry, job, cancelled_export)
+        with pytest.raises(CloneError, match="explicitly accept"):
+            clone_delete.import_deletion(remote, cancelled_export)
+        stage = clone_delete.describe_deletion(remote, job)["staging_path"]
+        (roots[0] / name).rename(roots[0] / stage)
+        with pytest.raises(CloneError, match="staging file exists"):
+            clone_delete.import_deletion(remote, cancelled_export, accept_cancellation=True)
+        assert not clone_delete.describe_deletion(remote, job)["cancelled"]
+        (roots[0] / stage).rename(roots[0] / name)
+        clone_delete.import_deletion(remote, cancelled_export, accept_cancellation=True)
+        assert clone_delete.describe_deletion(remote, job)["cancelled"]
+        with pytest.raises(CloneError, match="stale active export"):
+            clone_delete.import_deletion(remote, active_export)
+        assert all((root / name).exists() for root in roots)
+    finally:
+        remote.close()
+
+
+def test_portable_deletion_rejects_modified_paths(deletion_environment, tmp_path):
+    import json
+
+    registry, roots, name = deletion_environment
+    job = clone_delete.queue_deletion(registry, "Photos", 1, name)
+    path = tmp_path / "deletion.json"
+    clone_delete.export_deletion(registry, job, path)
+    data = json.loads(path.read_text())
+    data["deletion"]["staging_path"] = "other"
+    path.write_text(json.dumps(data))
+    with pytest.raises(CloneError, match="Invalid quarantine, original, or staging"):
+        clone_delete.import_deletion(registry, path)
+    assert all((root / name).exists() for root in roots)
+
+
+def test_portable_deletion_cli_requires_accepting_cancellation(deletion_environment, tmp_path, monkeypatch):
+    registry, roots, name = deletion_environment
+    job = clone_delete.queue_deletion(registry, "Photos", 1, name)
+    clone_delete.cancel_deletion(registry, job)
+    set_export, job_export = tmp_path / "sets.json", tmp_path / "deletion.json"
+    registry.export_file(set_export)
+    runner = CliRunner()
+    monkeypatch.setattr("dsync.cli._registry", lambda: CloneRegistry(tmp_path / "state.sqlite3"))
+    exported = runner.invoke(app, ["clones", "delete-export", job, str(job_export)])
+    assert exported.exit_code == 0, exported.output
+    remote = CloneRegistry(tmp_path / "remote.sqlite3")
+    remote.import_file(set_export)
+    for root in roots:
+        remote.map_drive(root)
+    remote.close()
+    monkeypatch.setattr("dsync.cli._registry", lambda: CloneRegistry(tmp_path / "remote.sqlite3"))
+    declined = runner.invoke(app, ["clones", "delete-import", str(job_export)])
+    assert declined.exit_code == 1 and "explicitly accept" in declined.output
+    accepted = runner.invoke(app, ["clones", "delete-import", str(job_export), "--accept-cancellation"])
+    assert accepted.exit_code == 0, accepted.output
+    assert "no files were deleted" in accepted.output
+    assert all((root / name).exists() for root in roots)
