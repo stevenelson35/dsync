@@ -4,7 +4,7 @@ import sqlite3
 from pathlib import Path
 
 from rich.text import Text
-from textual import on, work
+from textual import on
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
@@ -131,11 +131,11 @@ class RemoveMemberScreen(ModalScreen[bool]):
                 self.query_one("#cancel-remove-member", Button).disabled = True
                 self.query_one(OptionList).disabled = True
                 self.query_one("#remove-member-status", Static).update("Removing records...")
-                self._remove(member)
+                self.app.run_worker(lambda: self._remove(member), thread=True,
+                                    group="remove-member", exit_on_error=False)
 
         self.app.push_screen(ConfirmRemoveMemberScreen(self.set_name, member), confirmed)
 
-    @work(thread=True, exit_on_error=False)
     def _remove(self, member: Member) -> None:
         try:
             registry = CloneRegistry(self.registry_path)

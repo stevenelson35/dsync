@@ -1,4 +1,5 @@
 import asyncio
+import threading
 
 import pytest
 from textual.widgets import Input, OptionList, Static
@@ -116,6 +117,45 @@ def test_tui_removes_offline_member_only_after_confirmation(tmp_path, size):
 
     asyncio.run(exercise())
     assert (offline / "photos" / "keep.txt").read_text() == "keep"
+
+
+def test_member_removal_worker_completes_when_screen_closes(tmp_path, monkeypatch):
+    root = tmp_path / "drive"
+    root.mkdir()
+    initialize(root, "Drive")
+    registry_path = tmp_path / "state.sqlite3"
+    registry = CloneRegistry(registry_path)
+    registry.create("Photos")
+    registry.add_member("Photos", root, root)
+    registry.close()
+    started, release = threading.Event(), threading.Event()
+    remove = CloneRegistry.remove_member
+
+    def blocked_remove(self, *args, **kwargs):
+        started.set()
+        if not release.wait(5):
+            raise RuntimeError("Timed out waiting to release removal")
+        return remove(self, *args, **kwargs)
+
+    monkeypatch.setattr(CloneRegistry, "remove_member", blocked_remove)
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.click("#remove-member")
+            await pilot.click("#review-remove-member")
+            await pilot.click("#confirm-remove-member")
+            try:
+                assert await asyncio.to_thread(started.wait, 5)
+                workers = list(app.workers)
+                assert workers
+            finally:
+                release.set()
+            await app.workers.wait_for_complete(workers)
+            await pilot.pause()
+            assert "No members configured" in str(app.query_one("#details", Static).content)
+
+    asyncio.run(exercise())
 
 
 def test_tui_explains_when_job_history_blocks_member_removal(tmp_path):

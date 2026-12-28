@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Callable
 
 from rich.text import Text
-from textual import on, work
+from textual import on
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
@@ -215,9 +215,8 @@ class LocalDeleteScreen(ModalScreen[bool]):
         for selector in ("#local-delete-confirmation", "#local-delete-confirm", "#local-delete-cancel"):
             self.query_one(selector).disabled = True
         self.query_one("#local-delete-status", Static).update("Verifying before deletion...")
-        self._delete()
+        self.app.run_worker(self._delete, thread=True, exclusive=True, group="local-delete", exit_on_error=False)
 
-    @work(thread=True, exclusive=True, group="local-delete", exit_on_error=False)
     def _delete(self) -> None:
         worker = get_current_worker()
         last_report = time.monotonic()

@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Callable
 
 from rich.text import Text
-from textual import on, work
+from textual import on
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
@@ -196,9 +196,8 @@ class LocalCopyScreen(ModalScreen[bool]):
         self.query_one("#local-copy-confirm", Button).disabled = True
         self.query_one("#local-copy-cancel", Button).disabled = True
         self.query_one("#local-copy-status", Static).update("Copying and verifying...")
-        self._copy()
+        self.app.run_worker(self._copy, thread=True, exclusive=True, group="local-copy", exit_on_error=False)
 
-    @work(thread=True, exclusive=True, group="local-copy", exit_on_error=False)
     def _copy(self) -> None:
         worker = get_current_worker()
         last_report = 0.0

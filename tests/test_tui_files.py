@@ -2,6 +2,7 @@ import asyncio
 import errno
 import os
 import tempfile
+import threading
 from pathlib import Path
 
 import pytest
@@ -668,6 +669,58 @@ def test_browser_local_delete_requires_confirmation(tmp_path, monkeypatch, size,
             await pilot.pause()
             assert not entry.exists()
             assert not any(item[0] == "entry" for item in left.entries)
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("operation", ["copy", "delete"])
+def test_local_operation_worker_completes_when_screen_closes(tmp_path, monkeypatch, operation):
+    source, target = tmp_path / "source", tmp_path / "target"
+    source.mkdir()
+    target.mkdir()
+    (source / "entry").write_text("contents")
+    monkeypatch.setenv("HOME", str(source))
+    started, release = threading.Event(), threading.Event()
+    real_operation = copy_local if operation == "copy" else delete_local
+
+    def blocked_operation(*args, **kwargs):
+        started.set()
+        if not release.wait(5):
+            raise RuntimeError("Timed out waiting to release local operation")
+        return real_operation(*args, **kwargs)
+
+    monkeypatch.setattr(f"dsync.tui_local_{operation}.{operation}_local", blocked_operation)
+
+    async def exercise():
+        app = DsyncApp(tmp_path / "state.sqlite3")
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.click("#browse")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            left, right = list(app.screen.query(DirectoryPane))
+            right.query_one(".directory-path", Input).value = str(target)
+            await pilot.click(right.query_one(".open"))
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            left.query_one(".directory-entries").highlighted = next(
+                i for i, item in enumerate(left.entries) if item[0] == "entry"
+            )
+            await pilot.pause()
+            await pilot.click(left.query_one(f".{operation}-local"))
+            if operation == "delete":
+                app.screen.query_one("#local-delete-confirmation", Input).value = "DELETE"
+                await pilot.pause()
+            await pilot.click(f"#local-{operation}-confirm")
+            try:
+                assert await asyncio.to_thread(started.wait, 5)
+                workers = list(app.workers)
+                assert workers
+            finally:
+                release.set()
+            await app.workers.wait_for_complete(workers)
+            await pilot.pause()
+            assert (source / "entry").exists() == (operation == "copy")
+            assert (target / "entry").exists() == (operation == "copy")
 
     asyncio.run(exercise())
 
