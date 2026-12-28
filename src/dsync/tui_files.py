@@ -1,7 +1,5 @@
 """Safe, confirmed directory creation for the file browser."""
 
-import ctypes
-import errno
 import os
 import sqlite3
 import stat
@@ -21,6 +19,7 @@ from textual.worker import get_current_worker
 from . import clone_copy, clone_queue
 from .clones import CloneError, CloneRegistry
 from .inventory import InventoryError, marker
+from .safe_fs import rename_noreplace
 
 
 @dataclass(frozen=True)
@@ -181,12 +180,6 @@ def rename_local(registry_path: Path, anchor: RenameAnchor, new_name: str) -> Pa
     if (sys.platform != "linux" or not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_DIRECTORY")
             or os.open not in os.supports_dir_fd or os.stat not in os.supports_dir_fd):
         raise CloneError("Safe renaming requires Linux or WSL.")
-    libc = ctypes.CDLL(None, use_errno=True)
-    renameat2 = getattr(libc, "renameat2", None)
-    if renameat2 is None:
-        raise CloneError("Safe no-replace renaming is unavailable on this system.")
-    renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
-    renameat2.restype = ctypes.c_int
     source = anchor.directory.root / anchor.name
     renamed = False
     fd = -1
@@ -207,11 +200,7 @@ def rename_local(registry_path: Path, anchor: RenameAnchor, new_name: str) -> Pa
                     expected = (anchor.device, anchor.inode, anchor.mode, anchor.size, anchor.mtime_ns, anchor.ctime_ns)
                     if current != expected:
                         raise CloneError("The selected entry changed since the preview.")
-                    if renameat2(fd, os.fsencode(anchor.name), fd, os.fsencode(new_name), 1) != 0:
-                        number = ctypes.get_errno()
-                        if number == errno.EEXIST:
-                            raise CloneError(f"Destination already exists; nothing was overwritten: {new_name}")
-                        raise OSError(number, os.strerror(number))
+                    rename_noreplace(fd, anchor.name, new_name)
                     renamed = True
                     result = os.stat(new_name, dir_fd=fd, follow_symlinks=False)
                     if (result.st_dev, result.st_ino) != (anchor.device, anchor.inode):
