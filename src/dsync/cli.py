@@ -405,9 +405,18 @@ def clones_rename_file(
     try:
         with clone_queue.job_lock(registry):
             selected, root, info = clone_rename.inspect_file_rename(registry, name, member, path, new_name)
+            members = registry.members(name)
+            member_snapshot = tuple((m["drive_id"], m["relative_path"], m["root"]) for m in members)
             typer.echo(f"Clone set: {name}")
             typer.echo(f"Source: {selected['drive_name']} [{selected['drive_id'][:8]}]: {root} / {path}")
             typer.echo(f"New name: {new_name} ({info.st_size:,} bytes)")
+            typer.echo("Other members to queue:")
+            for target in members:
+                if (target["drive_id"], target["relative_path"]) != (
+                    selected["drive_id"], selected["relative_path"]
+                ):
+                    typer.echo(f"  {target['drive_name']} [{target['drive_id'][:8]}]: "
+                               f"{target['root'] or '(not mapped)'} / {target['relative_path']}")
             typer.echo("The selected copy will be renamed without overwriting; other members require confirmation.")
             if not apply:
                 typer.echo("Preview only. Add --apply to rename the selected copy.")
@@ -416,6 +425,7 @@ def clones_rename_file(
             rename_id = clone_rename.start_file_rename(
                 registry, name, member, path, new_name, progress=_rename_heartbeat(),
                 expected_member=(selected["drive_id"], selected["relative_path"]), expected_stat=info,
+                expected_members=member_snapshot,
             )
             typer.echo(f"Journaled rename {rename_id}; use `dsync clones rename-resume {rename_id}` if interrupted.")
             clone_rename.finish_file_rename(registry, rename_id, progress=_rename_heartbeat())

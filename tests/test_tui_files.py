@@ -3,10 +3,11 @@ import asyncio
 import pytest
 from textual.widgets import Input, Static
 
-from dsync import clone_copy, clone_queue
+from dsync import clone_copy, clone_queue, clone_rename
 from dsync.clones import CloneError, CloneRegistry
 from dsync.inventory import initialize
 from dsync.tui import BrowserScreen, DirectoryPane, DsyncApp
+from dsync.tui_clone_rename import CloneRenameScreen
 from dsync.tui_files import create_directory, directory_anchor, directory_parts, rename_anchor, rename_local
 
 
@@ -124,6 +125,136 @@ def test_local_rename_file_and_directory_never_replaces_existing(tmp_path):
     (folder / "child").write_text("contents")
     assert rename_local(registry_path, rename_anchor(tmp_path, "folder"), "renamed") == tmp_path / "renamed"
     assert (tmp_path / "renamed" / "child").read_text() == "contents"
+
+
+def test_browser_clone_rename_previews_then_queues_targets(tmp_path):
+    registry_path = tmp_path / "state.sqlite3"
+    registry = CloneRegistry(registry_path)
+    registry.create("Photos")
+    roots = [tmp_path / "a", tmp_path / "b"]
+    for root in roots:
+        root.mkdir()
+        initialize(root, root.name)
+        registry.add_member("Photos", root, root)
+        (root / "old.jpg").write_bytes(b"photo data")
+    registry.close()
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.click("#browse")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            pane = list(app.screen.query(DirectoryPane))[1]
+            index = next(i for i, entry in enumerate(pane.entries) if entry[0] == "old.jpg")
+            pane.query_one(".directory-entries").highlighted = index
+            await pilot.pause()
+            await pilot.click(pane.query_one(".clone-rename-entry"))
+            assert isinstance(app.screen, CloneRenameScreen)
+            app.screen.query_one("#clone-rename-name", Input).value = "new.jpg"
+            await pilot.click("#clone-rename-preview-button")
+            assert "later confirmation" in str(app.screen.query_one("#clone-rename-preview", Static).content)
+            assert (roots[0] / "old.jpg").exists()
+            await pilot.press("escape")
+            assert (roots[0] / "old.jpg").exists()
+            await pilot.pause(0.25)
+            await pilot.click(pane.query_one(".clone-rename-entry"))
+            app.screen.query_one("#clone-rename-name", Input).value = "new.jpg"
+            await pilot.click("#clone-rename-preview-button")
+            await pilot.click("#clone-rename-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert (roots[0] / "new.jpg").read_bytes() == b"photo data"
+            assert (roots[1] / "old.jpg").exists()
+            assert not (roots[1] / "new.jpg").exists()
+
+    asyncio.run(exercise())
+    registry = CloneRegistry(registry_path)
+    assert clone_rename.renames(registry)[0]["status"] == "queued"
+    assert clone_rename.targets(registry, clone_rename.renames(registry)[0]["id"])[0]["status"] == "pending"
+    registry.close()
+
+
+def test_browser_clone_rename_refuses_changed_membership(tmp_path):
+    registry_path = tmp_path / "state.sqlite3"
+    registry = CloneRegistry(registry_path)
+    registry.create("Photos")
+    roots = [tmp_path / "a", tmp_path / "b", tmp_path / "c"]
+    for root in roots:
+        root.mkdir()
+        initialize(root, root.name)
+        (root / "old.jpg").write_bytes(b"photo data")
+    for root in roots[:2]:
+        registry.add_member("Photos", root, root)
+    registry.close()
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.click("#browse")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            pane = list(app.screen.query(DirectoryPane))[1]
+            index = next(i for i, entry in enumerate(pane.entries) if entry[0] == "old.jpg")
+            pane.query_one(".directory-entries").highlighted = index
+            await pilot.pause()
+            await pilot.click(pane.query_one(".clone-rename-entry"))
+            app.screen.query_one("#clone-rename-name", Input).value = "new.jpg"
+            await pilot.click("#clone-rename-preview-button")
+            changed = CloneRegistry(registry_path)
+            changed.add_member("Photos", roots[2], roots[2])
+            changed.close()
+            await pilot.click("#clone-rename-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert "changed" in str(app.screen.query_one("#clone-rename-preview", Static).content)
+            assert (roots[0] / "old.jpg").exists()
+            assert not (roots[0] / "new.jpg").exists()
+
+    asyncio.run(exercise())
+
+
+def test_browser_clone_rename_reports_journal_when_source_rename_fails(tmp_path, monkeypatch):
+    registry_path = tmp_path / "state.sqlite3"
+    registry = CloneRegistry(registry_path)
+    registry.create("Photos")
+    roots = [tmp_path / "a", tmp_path / "b"]
+    for root in roots:
+        root.mkdir()
+        initialize(root, root.name)
+        registry.add_member("Photos", root, root)
+        (root / "old.jpg").write_bytes(b"photo data")
+    registry.close()
+
+    def interrupt(*args, **kwargs):
+        raise CloneError("simulated failure")
+
+    monkeypatch.setattr(clone_rename, "finish_file_rename", interrupt)
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.click("#browse")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            pane = list(app.screen.query(DirectoryPane))[1]
+            index = next(i for i, entry in enumerate(pane.entries) if entry[0] == "old.jpg")
+            pane.query_one(".directory-entries").highlighted = index
+            await pilot.pause()
+            await pilot.click(pane.query_one(".clone-rename-entry"))
+            app.screen.query_one("#clone-rename-name", Input).value = "new.jpg"
+            await pilot.click("#clone-rename-preview-button")
+            await pilot.click("#clone-rename-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            message = str(app.screen.query_one("#clone-rename-preview", Static).content)
+            assert "simulated failure" in message and "Journaled job" in message
+            assert (roots[0] / "old.jpg").exists()
+
+    asyncio.run(exercise())
+    registry = CloneRegistry(registry_path)
+    assert clone_rename.renames(registry)[0]["status"] == "local_pending"
+    registry.close()
 
 
 def test_local_rename_rejects_symlink_changed_source_and_changed_parent(tmp_path):

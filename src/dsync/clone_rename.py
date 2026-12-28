@@ -264,7 +264,8 @@ def inspect_file_rename(registry: CloneRegistry, name: str, member_number: int, 
 def start_file_rename(registry: CloneRegistry, name: str, member_number: int, path: str, new_name: str,
                       progress: Callable[[], None] | None = None, *,
                       expected_member: tuple[str, str] | None = None,
-                      expected_stat: os.stat_result | None = None) -> str:
+                      expected_stat: os.stat_result | None = None,
+                      expected_members: tuple[tuple[str, str, str | None], ...] | None = None) -> str:
     """Persist the rename and pending target definitions before changing any file."""
     member, root, inspected = inspect_file_rename(registry, name, member_number, path, new_name)
     if expected_member and (member["drive_id"], member["relative_path"]) != expected_member:
@@ -273,6 +274,10 @@ def start_file_rename(registry: CloneRegistry, name: str, member_number: int, pa
         raise CloneError("The selected file changed since the rename preview; preview it again.")
     set_id = registry.get_set(name)["id"]
     members = registry.members(name)
+    if expected_members is not None and tuple(
+        (m["drive_id"], m["relative_path"], m["root"]) for m in members
+    ) != expected_members:
+        raise CloneError("Clone membership or mappings changed since the rename preview; preview it again.")
     old, new = _relative(path), _new_path(_relative(path), new_name)
     root_info = root.stat()
     try:
@@ -290,15 +295,19 @@ def start_file_rename(registry: CloneRegistry, name: str, member_number: int, pa
     except OSError as exc:
         raise CloneError(f"Cannot verify source file: {exc}") from exc
     rename_id = uuid.uuid4().hex
-    expected_members = {(m["drive_id"], m["relative_path"]) for m in members}
+    expected_keys = {(m["drive_id"], m["relative_path"]) for m in members}
     source_key = (member["drive_id"], member["relative_path"])
-    if len(expected_members) < 2 or source_key not in expected_members:
+    if len(expected_keys) < 2 or source_key not in expected_keys:
         raise CloneError("Clone membership changed during preview; compare again.")
     with registry.conn:
         registry.conn.execute("BEGIN IMMEDIATE")
         current_members = registry.members(name)
-        if {(m["drive_id"], m["relative_path"]) for m in current_members} != expected_members:
+        if {(m["drive_id"], m["relative_path"]) for m in current_members} != expected_keys:
             raise CloneError("Clone membership changed during preview; compare again.")
+        if expected_members is not None and tuple(
+            (m["drive_id"], m["relative_path"], m["root"]) for m in current_members
+        ) != expected_members:
+            raise CloneError("Clone membership or mappings changed since the rename preview; preview it again.")
         if next(m["root"] for m in current_members if (m["drive_id"], m["relative_path"]) == source_key) != member["root"]:
             raise CloneError("Source drive mapping changed during preview; compare again.")
         _check_other_sets(registry, set_id, current_members, old, new)

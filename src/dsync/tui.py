@@ -19,6 +19,7 @@ from . import clone_queue, clone_rename
 from .clone_compare import Comparison, _member_path, compare_set
 from .clones import CloneError, CloneRegistry
 from .inventory import InventoryError
+from .tui_clone_rename import CloneRenameScreen
 from .tui_files import CreateDirectoryScreen, RenameScreen, directory_anchor, rename_anchor
 from .tui_jobs import JobsScreen
 from .tui_rename_jobs import RenameJobsScreen
@@ -27,11 +28,12 @@ from .tui_rename_jobs import RenameJobsScreen
 class DirectoryPane(Vertical):
     PAGE_SIZE = 250
 
-    def __init__(self, title: str, initial: Path, registry_path: Path):
+    def __init__(self, title: str, initial: Path, registry_path: Path, set_name: str | None):
         super().__init__(classes="directory-pane")
         self.title = title
         self.initial = initial
         self.registry_path = registry_path
+        self.set_name = set_name
         self.current: Path | None = None
         self.entries: list[tuple[str, bool, bool]] = []
         self.page = 0
@@ -48,6 +50,7 @@ class DirectoryPane(Vertical):
         with Horizontal(classes="pane-controls"):
             yield Button("New dir", classes="new-directory", compact=True)
             yield Button("Rename", classes="rename-entry", compact=True, disabled=True)
+            yield Button("Clone rename", classes="clone-rename-entry", compact=True, disabled=True)
         yield Static("Loading...", classes="directory-status")
         yield OptionList(classes="directory-entries", markup=False)
 
@@ -93,6 +96,7 @@ class DirectoryPane(Vertical):
         options.clear_options()
         self.selected_entry = None
         self.query_one(".rename-entry", Button).disabled = True
+        self.query_one(".clone-rename-entry", Button).disabled = True
         start = self.page * self.PAGE_SIZE
         visible = self.entries[start:start + self.PAGE_SIZE]
         options.add_options([
@@ -159,9 +163,10 @@ class DirectoryPane(Vertical):
         index = int(event.option.id)
         if index >= len(self.entries):
             return
-        name, _, link = self.entries[index]
+        name, directory, link = self.entries[index]
         self.selected_entry = None if link else name
         self.query_one(".rename-entry", Button).disabled = link
+        self.query_one(".clone-rename-entry", Button).disabled = link or directory or self.set_name is None
 
     @on(Button.Pressed, ".rename-entry")
     def rename_entry(self) -> None:
@@ -180,6 +185,23 @@ class DirectoryPane(Vertical):
 
         self.app.push_screen(RenameScreen(self.registry_path, anchor), renamed)
 
+    @on(Button.Pressed, ".clone-rename-entry")
+    def clone_rename_entry(self) -> None:
+        if self.current is None or self.selected_entry is None or self.set_name is None:
+            return
+        try:
+            anchor = rename_anchor(self.current, self.selected_entry)
+        except CloneError as exc:
+            self.query_one(".directory-status", Static).update(Text(str(exc)))
+            return
+
+        def renamed(path: Path | None) -> None:
+            if path is not None:
+                self.notify(f"Renamed to {path}; review pending targets under Renames.")
+                self.load_directory(anchor.directory.root)
+
+        self.app.push_screen(CloneRenameScreen(self.registry_path, self.set_name, anchor), renamed)
+
     @on(OptionList.OptionSelected)
     def select_entry(self, event: OptionList.OptionSelected) -> None:
         if self.current is None or event.option.id is None:
@@ -196,19 +218,20 @@ class DirectoryPane(Vertical):
 class BrowserScreen(Screen):
     BINDINGS = [("escape", "app.pop_screen", "Dashboard")]
 
-    def __init__(self, left: Path, right: Path, registry_path: Path):
+    def __init__(self, left: Path, right: Path, registry_path: Path, set_name: str | None):
         super().__init__()
         self.left = left
         self.right = right
         self.registry_path = registry_path
+        self.set_name = set_name
 
     def compose(self) -> ComposeResult:
         yield Header()
-        yield Static("File browser. Changes are local; clone-member renames are not yet supported.",
+        yield Static("File browser. Clone rename queues other members for later confirmation.",
                      id="browser-title")
         with Horizontal(id="browser-panes"):
-            yield DirectoryPane("Left", self.left, self.registry_path)
-            yield DirectoryPane("Right", self.right, self.registry_path)
+            yield DirectoryPane("Left", self.left, self.registry_path, self.set_name)
+            yield DirectoryPane("Right", self.right, self.registry_path, self.set_name)
         yield Footer()
 
 
@@ -752,7 +775,7 @@ class DsyncApp(App):
 
     @on(Button.Pressed, "#browse")
     def browse(self) -> None:
-        self.push_screen(BrowserScreen(Path.home(), self.browse_root, self.registry_path))
+        self.push_screen(BrowserScreen(Path.home(), self.browse_root, self.registry_path, self.selected_name))
 
     @on(Button.Pressed, "#new-set")
     def create_set(self) -> None:

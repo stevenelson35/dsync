@@ -296,6 +296,23 @@ def test_rename_rejects_changed_member_since_preview(rename_environment):
     assert clone_rename.renames(registry) == []
 
 
+def test_rename_rejects_changed_target_mapping_since_preview(rename_environment, tmp_path):
+    registry, roots = rename_environment
+    member, _, info = clone_rename.inspect_file_rename(registry, "Photos", 1, "old.jpg", "new.jpg")
+    snapshot = tuple((m["drive_id"], m["relative_path"], m["root"]) for m in registry.members("Photos"))
+    moved = tmp_path / "remounted"
+    roots[1].rename(moved)
+    registry.map_drive(moved)
+    with pytest.raises(CloneError, match="mappings changed"):
+        clone_rename.start_file_rename(
+            registry, "Photos", 1, "old.jpg", "new.jpg",
+            expected_member=(member["drive_id"], member["relative_path"]), expected_stat=info,
+            expected_members=snapshot,
+        )
+    assert clone_rename.renames(registry) == []
+    assert (roots[0] / "photos" / "old.jpg").exists()
+
+
 def test_rename_cli_previews_and_confirms_each_phase(rename_environment, tmp_path, monkeypatch):
     registry, roots = rename_environment
     monkeypatch.setattr("dsync.cli._registry", lambda: CloneRegistry(tmp_path / "state.sqlite3"))

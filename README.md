@@ -149,7 +149,9 @@ in the selected location; they are not automatically queued for other clones. Ex
 destinations are not replaced, and interruption or failure can leave newly created parent directories.
 The browser can also rename regular files and directories outside clone sets after preview and
 confirmation. It does not overwrite existing destinations, follow symlinks, or rename paths used by
-pending copies. Renaming clone members and their parents is blocked; directory renames are also
+pending copies. Use **Clone rename** for a regular file in the selected clone set; it previews and
+renames that copy, then queues other members for separate confirmation under **Renames**.
+The local **Rename** action blocks clone members and their parents; directory renames are also
 blocked while clone drives are unavailable or unmapped. The active local registry and its parent
 directories cannot be renamed. Safe renaming requires Linux or WSL and
 filesystem support for atomic no-replace renames and directory fsync. Avoid changing files or
@@ -279,8 +281,7 @@ Import clone-set definitions first. Imported targets start pending, and applying
 confirmation. Reimporting does not reset local completion. Snapshots do not synchronize automatically;
 keep the live database local and do not operate on the same drives from multiple computers at once.
 
-Starting clone-file renames from the browser, moving, and bulk operations are not implemented in the
-TUI yet.
+Moving and bulk operations are not implemented in the TUI yet.
 
 ## Verify
 
