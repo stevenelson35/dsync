@@ -404,7 +404,7 @@ class DirectoryPane(Vertical):
         self.query_one(".copy-to-other", Button).disabled = link or directory or self.set_name is None
         self.query_one(".move-to-other", Button).disabled = link or directory or self.set_name is None
         self.query_one(".move-local", Button).disabled = link
-        self.query_one(".copy-local", Button).disabled = link or directory
+        self.query_one(".copy-local", Button).disabled = link
         self.query_one(".delete-local", Button).disabled = link
         self._mark_controls()
         quarantine = self.query_one(".quarantine-entry", Button)

@@ -487,12 +487,47 @@ def test_local_copy_rejects_symlink_aliases_to_clone_members(browser_copy_enviro
         copy_local(registry_path, rename_anchor(source, "photo.jpg"), directory_anchor(alias / "nested"))
 
 
+def test_local_directory_copy_verifies_tree_and_refuses_symlinks(tmp_path):
+    source, target = tmp_path / "source", tmp_path / "target"
+    (source / "entry" / "nested").mkdir(parents=True)
+    target.mkdir()
+    (source / "entry" / "nested" / "photo.jpg").write_bytes(b"photo")
+    result = copy_local(
+        tmp_path / "state.sqlite3", rename_anchor(source, "entry"), directory_anchor(target)
+    )
+    assert result == target / "entry"
+    assert (source / "entry" / "nested" / "photo.jpg").read_bytes() == b"photo"
+    assert (target / "entry" / "nested" / "photo.jpg").read_bytes() == b"photo"
+
+    (target / "existing").mkdir()
+    (target / "existing" / "keep").write_text("keep")
+    (source / "existing").mkdir()
+    with pytest.raises(CloneError, match="already exists"):
+        copy_local(
+            tmp_path / "state.sqlite3", rename_anchor(source, "existing"), directory_anchor(target)
+        )
+    assert (target / "existing" / "keep").read_text() == "keep"
+
+    (source / "unsafe").mkdir()
+    (source / "unsafe" / "link").symlink_to(source / "entry" / "nested" / "photo.jpg")
+    with pytest.raises(CloneError, match="symlink"):
+        copy_local(
+            tmp_path / "state.sqlite3", rename_anchor(source, "unsafe"), directory_anchor(target)
+        )
+    assert not (target / "unsafe").exists()
+
+
 @pytest.mark.parametrize("size", [(80, 24), (120, 40)])
-def test_browser_local_copy_without_clone_set_requires_confirmation(tmp_path, monkeypatch, size):
+@pytest.mark.parametrize("kind", ["file", "directory"])
+def test_browser_local_copy_without_clone_set_requires_confirmation(tmp_path, monkeypatch, size, kind):
     source, target = tmp_path / "source", tmp_path / "target"
     source.mkdir()
     target.mkdir()
-    (source / "entry").write_text("contents")
+    if kind == "file":
+        (source / "entry").write_text("contents")
+    else:
+        (source / "entry" / "nested").mkdir(parents=True)
+        (source / "entry" / "nested" / "photo.jpg").write_bytes(b"photo")
     monkeypatch.setenv("HOME", str(source))
 
     async def exercise():
@@ -513,14 +548,22 @@ def test_browser_local_copy_without_clone_set_requires_confirmation(tmp_path, mo
             await pilot.pause()
             await pilot.click(left.query_one(".copy-local"))
             assert isinstance(app.screen, LocalCopyScreen)
+            await app.workers.wait_for_complete()
+            await pilot.pause()
             assert str(target / "entry") in str(app.screen.query_one("#local-copy-details", Static).content)
             await pilot.press("escape")
             assert not (target / "entry").exists()
             await pilot.click(left.query_one(".copy-local"))
+            await app.workers.wait_for_complete()
+            await pilot.pause()
             await pilot.click("#local-copy-confirm")
             await app.workers.wait_for_complete()
             await pilot.pause()
-            assert (source / "entry").read_text() == (target / "entry").read_text() == "contents"
+            if kind == "file":
+                assert (source / "entry").read_text() == (target / "entry").read_text() == "contents"
+            else:
+                assert (source / "entry" / "nested" / "photo.jpg").read_bytes() == b"photo"
+                assert (target / "entry" / "nested" / "photo.jpg").read_bytes() == b"photo"
             assert any(entry[0] == "entry" for entry in right.entries)
 
     asyncio.run(exercise())

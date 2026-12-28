@@ -244,18 +244,20 @@ initially. Review and confirm other members separately under **Directory moves**
 moves remain completed if a later one fails; an interrupted current move can be resumed under
 **Directory moves**.
 
-For a regular file outside clone sets, **Local copy >** previews and copies it to the
-other pane, including across filesystems. It retains the source, verifies the copied bytes, never
-overwrites a destination, and creates no clone job. Directories and symlinks are not supported.
-It creates the destination with the source's ordinary permission bits filtered by the process umask;
-timestamps and other metadata are not preserved. An interrupted or failed copy may leave a hidden
-`.dsync-local-copy-*.partial` file or a completed destination. Check the reported paths before
-retrying; partial copies are not automatically resumed or deleted.
+For a file or directory outside clone sets, **Local copy >** previews and copies it to the
+other pane, including across filesystems. It retains the source, never overwrites a destination,
+and creates no clone job. Directory copies include only regular files and directories; symlinks,
+special files, and `.dsync` metadata are refused. Contents are verified before publishing the
+destination. Nested files and directories use ordinary permission bits filtered by the process umask;
+the top-level copied directory remains private (`0700`). Timestamps and other metadata are not
+preserved. An interrupted or failed copy may leave a hidden
+`.dsync-local-copy-*.partial` file or directory, or a completed destination. Check the reported
+paths before retrying; partial copies are not automatically resumed or deleted.
 
 For several regular files outside clone sets, use **Mark** and **Copy marked** to review and
-confirm copies into the other pane, including across filesystems. Directories cannot be copied;
-unmark them before starting. All marked entries are checked before confirmation and again before
-copying begins; each file is checked and verified individually. The batch stops at the first
+confirm copies into the other pane, including across filesystems. This batch accepts regular files
+only; copy directories individually with **Local copy >**. All marked entries are checked before
+confirmation and again before copying begins; each file is checked and verified individually. The batch stops at the first
 error, retains sources and earlier copies, and unmarks successful copies. Inspect any reported
 partial or completed destination before retrying. Like local bulk moves, this batch creates no
 clone job and is not journaled or resumable.
