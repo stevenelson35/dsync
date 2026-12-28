@@ -2,6 +2,7 @@
 
 import os
 import sqlite3
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -81,6 +82,10 @@ class CloneCopyCancelled(Exception):
     pass
 
 
+class CloneCopyPaused(Exception):
+    pass
+
+
 class CloneCopyScreen(ModalScreen[bool]):
     BINDINGS = [("escape", "cancel", "Cancel")]
     DEFAULT_CSS = """
@@ -102,6 +107,7 @@ class CloneCopyScreen(ModalScreen[bool]):
         self.preview: CloneCopyPreview | None = None
         self.copy_id: str | None = None
         self.copying = False
+        self.pause_requested = threading.Event()
 
     def compose(self) -> ComposeResult:
         with Vertical(id="clone-copy-dialog"):
@@ -111,6 +117,7 @@ class CloneCopyScreen(ModalScreen[bool]):
             yield Static("", id="clone-copy-status")
             with Horizontal(id="clone-copy-actions"):
                 yield Button("Copy and queue", id="clone-copy-confirm", variant="warning", disabled=True)
+                yield Button("Pause", id="clone-copy-pause", disabled=True)
                 yield Button("Cancel", id="clone-copy-cancel")
 
     def on_mount(self) -> None:
@@ -133,6 +140,7 @@ class CloneCopyScreen(ModalScreen[bool]):
         self.copying = True
         self.query_one("#clone-copy-confirm", Button).disabled = True
         self.query_one("#clone-copy-cancel", Button).disabled = True
+        self.query_one("#clone-copy-pause", Button).disabled = False
         self._status("Verifying source...")
         self._copy(self.preview)
 
@@ -144,12 +152,16 @@ class CloneCopyScreen(ModalScreen[bool]):
         def report(message: str) -> None:
             if worker.is_cancelled:
                 raise CloneCopyCancelled()
+            if self.pause_requested.is_set():
+                raise CloneCopyPaused()
             self.app.call_from_thread(self._status, message)
 
         def heartbeat() -> None:
             nonlocal last_report
             if worker.is_cancelled:
                 raise CloneCopyCancelled()
+            if self.pause_requested.is_set():
+                raise CloneCopyPaused()
             now = time.monotonic()
             if now - last_report >= 5:
                 report("Still verifying the source file...")
@@ -178,6 +190,12 @@ class CloneCopyScreen(ModalScreen[bool]):
                 registry.close()
         except CloneCopyCancelled:
             return
+        except CloneCopyPaused:
+            if not worker.is_cancelled:
+                message = ("Paused; the copy may be partial, complete, or already queued."
+                           if self.copy_id else "Paused before a copy job was recorded; no file was copied.")
+                self.app.call_from_thread(self._failed, message)
+            return
         except (CloneError, sqlite3.Error, OSError) as exc:
             if not worker.is_cancelled:
                 self.app.call_from_thread(self._failed, str(exc))
@@ -191,10 +209,18 @@ class CloneCopyScreen(ModalScreen[bool]):
     def _failed(self, message: str) -> None:
         self.copying = False
         self.preview = None
+        self.query_one("#clone-copy-pause", Button).disabled = True
         self.query_one("#clone-copy-cancel", Button).disabled = False
-        detail = (f" Journaled copy {self.copy_id}; review it under Copies or use "
-                  f"`dsync clones copy-resume {self.copy_id}`.") if self.copy_id else ""
+        detail = (f" Journaled copy {self.copy_id}; review it under Copies and Jobs. If pending, "
+                  f"resume under Copies or use `dsync clones copy-resume {self.copy_id}`.") if self.copy_id else ""
         self._status(message + detail)
+
+    @on(Button.Pressed, "#clone-copy-pause")
+    def pause(self) -> None:
+        if self.copying and not self.query_one("#clone-copy-pause", Button).disabled:
+            self.pause_requested.set()
+            self.query_one("#clone-copy-pause", Button).disabled = True
+            self._status("Pause requested; stopping at a safe checkpoint...")
 
     @on(Button.Pressed, "#clone-copy-cancel")
     def action_cancel(self) -> None:

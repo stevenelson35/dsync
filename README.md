@@ -384,7 +384,8 @@ other pane, and choose **Copy to other pane**. The destination must be inside a 
 selected clone set. Review and confirm the copy; the source remains in place and propagation is
 queued for separate confirmation under **Jobs**. Interrupted copies can be reviewed and resumed
 under **Copies** on the dashboard. Resuming shows the current destination mapping and members for
-review. Different destination files are not overwritten.
+review. **Pause** stops the copy at a safe checkpoint; review **Copies** and **Jobs** before resuming.
+Different destination files are not overwritten.
 
 For several regular files, mark them and choose **Copy clone marks**. The batch reviews each source,
 destination, and clone member, then journals each confirmed copy independently. Target propagation
