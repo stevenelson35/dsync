@@ -370,3 +370,25 @@ def test_portable_deletion_cli_requires_accepting_cancellation(deletion_environm
     assert accepted.exit_code == 0, accepted.output
     assert "no files were deleted" in accepted.output
     assert all((root / name).exists() for root in roots)
+
+
+def test_reconcile_missing_pending_target_requires_all_names_absent(deletion_environment):
+    registry, roots, name = deletion_environment
+    job = clone_delete.queue_deletion(registry, "Photos", 1, name)
+    target = clone_delete.targets(registry, job)[0]["id"]
+    with pytest.raises(CloneError, match="still exists"):
+        clone_delete.reconcile_missing(registry, job, target)
+    (roots[0] / name).unlink()
+    clone_delete.reconcile_missing(registry, job, target)
+    assert clone_delete.targets(registry, job)[0]["status"] == "completed"
+    assert clone_delete.apply_deletion(registry, job) == 0
+
+
+def test_reconcile_rejects_cancelled_job(deletion_environment):
+    registry, roots, name = deletion_environment
+    job = clone_delete.queue_deletion(registry, "Photos", 1, name)
+    target = clone_delete.targets(registry, job)[0]["id"]
+    clone_delete.cancel_deletion(registry, job)
+    (roots[0] / name).unlink()
+    with pytest.raises(CloneError, match="cancelled"):
+        clone_delete.reconcile_missing(registry, job, target)

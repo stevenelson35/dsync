@@ -114,11 +114,11 @@ class ConfirmDeletionScreen(ModalScreen[str | None]):
                     )
                 else:
                     yield Static(
-                        "A missing staged file may have been deleted or moved. Inspect the target and all "
+                        "A missing file may have been deleted or moved. Inspect the target and all "
                         "three names before recording your resolution; this does not prove deletion."
                     )
             if self.operation == "reconcile":
-                yield Input(placeholder="Staged target ID", id="deletion-target")
+                yield Input(placeholder="Pending or staged target ID", id="deletion-target")
             yield Input(placeholder=f"Type {verb}", id="deletion-confirmation")
             with Horizontal(id="deletion-confirm-actions"):
                 yield Button("Confirm", id="deletion-confirm", variant="error", compact=True, disabled=True)
@@ -130,7 +130,8 @@ class ConfirmDeletionScreen(ModalScreen[str | None]):
         valid = self.query_one("#deletion-confirmation", Input).value == verb
         if self.operation == "reconcile":
             target_id = self.query_one("#deletion-target", Input).value
-            matches = [t for t in self.preview.targets if t.status == "staged" and t.id.startswith(target_id)]
+            matches = [t for t in self.preview.targets if t.status in ("pending", "staged")
+                       and t.id.startswith(target_id)]
             valid = valid and len(target_id) >= 4 and len(matches) == 1
         self.query_one("#deletion-confirm", Button).disabled = not valid
 
@@ -268,7 +269,7 @@ class DeletionJobsScreen(Screen):
         self.query_one("#deletion-apply", Button).disabled = not pending
         self.query_one("#deletion-cancel", Button).disabled = not pending
         self.query_one("#deletion-reconcile", Button).disabled = (
-            preview.cancelled or not any(t.status == "staged" for t in preview.targets)
+            preview.cancelled or not any(t.status in ("pending", "staged") for t in preview.targets)
         )
 
     @on(Button.Pressed, "#deletion-apply")

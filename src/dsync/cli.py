@@ -766,12 +766,12 @@ def clones_delete_cancel(deletion_id: str) -> None:
 
 @clones_app.command("delete-reconcile")
 def clones_delete_reconcile(deletion_id: str, target_id: str) -> None:
-    """Record an inspected missing staged file as resolved, without deleting anything."""
+    """Record an inspected missing target as resolved, without deleting anything."""
     registry = _registry()
     try:
         with clone_queue.job_lock(registry):
             deletion = _show_deletion(registry, deletion_id)
-            typer.echo("A missing staged file may have been deleted or moved elsewhere. Inspect the "
+            typer.echo("A missing file may have been deleted or moved elsewhere. Inspect the "
                        "target and all three names above; this records your resolution, not proof of deletion.")
             if typer.prompt("Type RECONCILE to record this target as resolved", default="",
                             show_default=False) != "RECONCILE":

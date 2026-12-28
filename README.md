@@ -297,7 +297,7 @@ Different contents, recreated original names, and conflicting jobs stop the oper
 Unavailable or missing copies remain pending. A target is journaled as staged before unlink;
 after interruption, review the target states and all displayed names before retrying. If a staged
 file is missing, its outcome is uncertain: inspect it and use `delete-reconcile DELETION_ID
-TARGET_ID` only after deciding to record that target as resolved. This does not prove or perform
+TARGET_ID` only after deciding to record that pending or staged target as resolved. This does not prove or perform
 deletion. `delete-cancel DELETION_ID` cancels remaining targets without restoring earlier deletions;
 all remaining members must be online and have no staging file. While a job is pending, related
 operations and adding members to the set are blocked.

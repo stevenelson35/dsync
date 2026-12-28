@@ -364,21 +364,25 @@ def import_deletion(registry: CloneRegistry, path: Path, *, accept_cancellation:
 
 
 def reconcile_missing(registry: CloneRegistry, deletion_id: str, target_id: str) -> None:
-    """Record an inspected missing staged file as resolved without deleting anything."""
+    """Record an inspected missing target as resolved without deleting anything."""
     deletion = _deletion(registry, deletion_id)
     if not re.fullmatch(r"[0-9a-f]{4,32}", target_id):
         raise CloneError("Target ID must uniquely identify a target (at least four hexadecimal characters).")
     with registry.conn:
         registry.conn.execute("BEGIN IMMEDIATE")
         deletion = registry.conn.execute("SELECT * FROM clone_deletions WHERE id=?", (deletion["id"],)).fetchone()
+        if registry.conn.execute(
+            "SELECT 1 FROM clone_deletion_cancellations WHERE deletion_id=?", (deletion["id"],)
+        ).fetchone():
+            raise CloneError("This deletion was cancelled.")
         members = _members(registry, deletion)
         _check_conflicts(registry, deletion, members)
         rows = registry.conn.execute(
             "SELECT * FROM clone_deletion_targets WHERE deletion_id=? AND id LIKE ?",
             (deletion["id"], target_id + "%"),
         ).fetchall()
-        if len(rows) != 1 or rows[0]["status"] != "staged":
-            raise CloneError("Target must uniquely identify a staged deletion requiring reconciliation.")
+        if len(rows) != 1 or rows[0]["status"] not in ("pending", "staged"):
+            raise CloneError("Target must uniquely identify a pending or staged deletion requiring reconciliation.")
         target = rows[0]
         member = clone_queue._member(registry, deletion["set_id"], target["drive_id"], target["member_path"])
         root = _member_path(member)
