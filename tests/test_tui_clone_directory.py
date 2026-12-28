@@ -4,17 +4,117 @@ import threading
 import pytest
 from textual.widgets import Input, Static
 
-from dsync import clone_directory
+from dsync import clone_directory, clone_queue
 from dsync.clones import CloneRegistry
 from dsync.clone_quarantine import original_name
 from dsync.inventory import initialize
 from dsync.tui import BrowserScreen, DirectoryPane, DsyncApp
 from dsync.tui_clone_directory import (
     CloneDirectoryMoveScreen,
+    CloneDirectoryQueueScreen,
     ConfirmBulkDirectoryMoveScreen,
     ConfirmDirectoryMoveJobScreen,
     DirectoryMoveJobsScreen,
 )
+
+
+@pytest.mark.parametrize("size", [(80, 24), (120, 40)])
+def test_browser_queue_tree_requires_confirmation_and_preserves_targets(tmp_path, size):
+    registry_path = tmp_path / "state.sqlite3"
+    registry = CloneRegistry(registry_path)
+    registry.create("Photos")
+    roots = [tmp_path / name for name in ("a", "b")]
+    for root in roots:
+        root.mkdir()
+        initialize(root, root.name)
+        registry.add_member("Photos", root, root)
+    (roots[0] / "event" / "raw").mkdir(parents=True)
+    (roots[0] / "event" / "photo.jpg").write_bytes(b"photo")
+    (roots[0] / "event" / "raw" / "image").write_bytes(b"raw")
+    registry.close()
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=size) as pilot:
+            await pilot.click("#browse")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            pane = list(app.screen.query(DirectoryPane))[1]
+            pane.query_one(".directory-entries").highlighted = next(
+                i for i, entry in enumerate(pane.entries) if entry[0] == "event"
+            )
+            await pilot.pause()
+            await pilot.click(pane.query_one(".queue-clone-tree"))
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert isinstance(app.screen, CloneDirectoryQueueScreen)
+            details = str(app.screen.query_one("#tree-queue-details", Static).content)
+            assert "event/photo.jpg" in details and "event/raw/image" in details
+            assert "Target extras are left in place" in details
+            await pilot.press("escape")
+            assert not (roots[1] / "event").exists()
+            await pilot.pause(0.25)
+            await pilot.click(pane.query_one(".queue-clone-tree"))
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await pilot.click("#tree-queue-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert isinstance(app.screen, BrowserScreen)
+            assert not (roots[1] / "event").exists()
+
+    asyncio.run(exercise())
+    registry = CloneRegistry(registry_path)
+    try:
+        jobs = clone_queue.jobs(registry)
+        assert {job["path"] for job in jobs} == {"event/photo.jpg", "event/raw/image"}
+        for job in jobs:
+            assert clone_queue.apply_job(registry, job["id"]) == 0
+        assert (roots[1] / "event" / "raw" / "image").read_bytes() == b"raw"
+    finally:
+        registry.close()
+
+
+def test_browser_queue_tree_rechecks_source_before_queueing(tmp_path):
+    registry_path = tmp_path / "state.sqlite3"
+    registry = CloneRegistry(registry_path)
+    registry.create("Photos")
+    roots = [tmp_path / name for name in ("a", "b")]
+    for root in roots:
+        root.mkdir()
+        initialize(root, root.name)
+        registry.add_member("Photos", root, root)
+    (roots[0] / "event").mkdir()
+    (roots[0] / "event" / "photo").write_text("before")
+    registry.close()
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.click("#browse")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            pane = list(app.screen.query(DirectoryPane))[1]
+            pane.query_one(".directory-entries").highlighted = next(
+                i for i, entry in enumerate(pane.entries) if entry[0] == "event"
+            )
+            await pilot.pause()
+            await pilot.click(pane.query_one(".queue-clone-tree"))
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            (roots[0] / "event" / "photo").write_text("after")
+            await pilot.click("#tree-queue-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert "changed" in str(app.screen.query_one("#tree-queue-status", Static).content)
+            assert not (roots[1] / "event").exists()
+
+    asyncio.run(exercise())
+    registry = CloneRegistry(registry_path)
+    try:
+        assert not clone_queue.jobs(registry)
+    finally:
+        registry.close()
 
 
 @pytest.mark.parametrize("size", [(80, 24), (120, 40)])

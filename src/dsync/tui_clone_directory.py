@@ -1,5 +1,6 @@
 """Preview, apply, and recover journaled clone-directory moves."""
 
+import json
 import os
 import sqlite3
 import stat
@@ -7,7 +8,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import Literal
+from typing import Callable, Literal
 
 from rich.text import Text
 from textual import on, work
@@ -90,6 +91,181 @@ def _preview(registry: CloneRegistry, set_name: str, anchor: RenameAnchor,
         number, (selected["drive_id"], selected["relative_path"]), snapshot,
         old_path, destination, info, description, root / destination,
     )
+
+
+@dataclass(frozen=True)
+class TreePropagationPreview:
+    member_number: int
+    member_key: tuple[str, str]
+    members: tuple[tuple[str, str, str | None], ...]
+    path: str
+    manifest: str
+    digest: str
+    files: tuple[str, ...]
+    description: str
+
+
+def _preview_tree(registry: CloneRegistry, set_name: str, anchor: RenameAnchor,
+                  progress: Callable[[], None] | None = None) -> TreePropagationPreview:
+    number, member, path = _source_member(registry, set_name, anchor)
+    members = registry.members(set_name)
+    snapshot = tuple((m["drive_id"], m["relative_path"], m["root"]) for m in members)
+    selected, root, manifest, digest, info = clone_directory.inspect_tree_propagation(
+        registry, set_name, number, path, progress
+    )
+    expected = (anchor.device, anchor.inode, anchor.mode, anchor.size, anchor.mtime_ns, anchor.ctime_ns)
+    actual = (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    key = (member["drive_id"], member["relative_path"])
+    if key != (selected["drive_id"], selected["relative_path"]) or root / path != anchor.directory.root / anchor.name:
+        raise CloneError("Clone membership or mappings changed; review again.")
+    if expected != actual:
+        raise CloneError("The selected directory changed since selection.")
+    if snapshot != tuple((m["drive_id"], m["relative_path"], m["root"]) for m in registry.members(set_name)):
+        raise CloneError("Clone membership or mappings changed during verification; review again.")
+    files = tuple(
+        (PurePosixPath(path) / record[1]).as_posix()
+        for record in (json.loads(line) for line in manifest.splitlines() if line)
+        if record[0] == "file"
+    )
+    targets = [
+        f"  {m['drive_name']} [{m['drive_id'][:8]}]: {m['root'] or '(not mapped)'} / {m['relative_path']}"
+        for m in members if (m["drive_id"], m["relative_path"]) != key
+    ]
+    description = (
+        f"Source tree: {root / path}\n{len(files):,} files; tree SHA-256: {digest}\n\n"
+        "Files to queue:\n" + "\n".join(f"  {item}" for item in files) +
+        "\n\nTargets for separate confirmation under Jobs:\n" + "\n".join(targets) +
+        "\n\nQueueing changes no files. Target extras are left in place; different files are not overwritten. "
+        "Empty directories cannot be preserved by file jobs and are refused."
+    )
+    return TreePropagationPreview(number, key, snapshot, path, manifest, digest, files, description)
+
+
+class CloneDirectoryQueueScreen(ModalScreen[int]):
+    BINDINGS = [("escape", "cancel", "Cancel")]
+    DEFAULT_CSS = """
+    CloneDirectoryQueueScreen { align: center middle; }
+    CloneDirectoryQueueScreen #tree-queue-dialog {
+        width: 90%; max-width: 100; height: 80%; max-height: 28;
+        background: $surface; border: solid $primary; padding: 1 2;
+    }
+    CloneDirectoryQueueScreen #tree-queue-scroll { height: 1fr; }
+    CloneDirectoryQueueScreen #tree-queue-status { height: auto; max-height: 5; overflow-y: auto; }
+    CloneDirectoryQueueScreen #tree-queue-actions { height: auto; }
+    CloneDirectoryQueueScreen #tree-queue-actions Button { min-width: 1; margin-right: 1; }
+    """
+
+    def __init__(self, registry_path: Path, set_name: str, anchor: RenameAnchor):
+        super().__init__()
+        self.registry_path, self.set_name, self.anchor = registry_path, set_name, anchor
+        self.preview: TreePropagationPreview | None = None
+        self.running = False
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="tree-queue-dialog"):
+            yield Static("Review clone tree propagation")
+            with VerticalScroll(id="tree-queue-scroll"):
+                yield Static("Verifying the source tree...", id="tree-queue-details")
+            yield Static("", id="tree-queue-status")
+            with Horizontal(id="tree-queue-actions"):
+                yield Button("Queue files", id="tree-queue-confirm", variant="warning", compact=True, disabled=True)
+                yield Button("Cancel", id="tree-queue-cancel", compact=True)
+
+    def on_mount(self) -> None:
+        self._prepare()
+
+    @work(thread=True, exclusive=True, group="tree-queue-preview", exit_on_error=False)
+    def _prepare(self) -> None:
+        worker = get_current_worker()
+
+        def checkpoint() -> None:
+            if worker.is_cancelled:
+                raise DirectoryMoveCancelled()
+
+        try:
+            registry = CloneRegistry(self.registry_path)
+            try:
+                with clone_queue.job_lock(registry):
+                    preview = _preview_tree(registry, self.set_name, self.anchor, checkpoint)
+            finally:
+                registry.close()
+        except DirectoryMoveCancelled:
+            return
+        except (CloneError, sqlite3.Error, OSError) as exc:
+            if not worker.is_cancelled:
+                self.app.call_from_thread(self._error, str(exc))
+            return
+        if not worker.is_cancelled:
+            self.app.call_from_thread(self._ready, preview)
+
+    def _ready(self, preview: TreePropagationPreview) -> None:
+        self.preview = preview
+        self.query_one("#tree-queue-details", Static).update(Text(preview.description))
+        self.query_one("#tree-queue-confirm", Button).disabled = False
+
+    def _error(self, message: str) -> None:
+        self.running = False
+        self.preview = None
+        self.query_one("#tree-queue-confirm", Button).disabled = True
+        self.query_one("#tree-queue-cancel", Button).disabled = False
+        self.query_one("#tree-queue-status", Static).update(Text(message))
+
+    @on(Button.Pressed, "#tree-queue-confirm")
+    def confirm(self) -> None:
+        if self.running or self.preview is None:
+            return
+        self.running = True
+        self.query_one("#tree-queue-confirm", Button).disabled = True
+        self.query_one("#tree-queue-cancel", Button).disabled = True
+        self.query_one("#tree-queue-status", Static).update("Rechecking the tree before queueing...")
+        self._queue(self.preview)
+
+    @work(thread=True, exclusive=True, group="tree-queue", exit_on_error=False)
+    def _queue(self, preview: TreePropagationPreview) -> None:
+        worker = get_current_worker()
+        last_report = time.monotonic()
+
+        def checkpoint() -> None:
+            nonlocal last_report
+            if worker.is_cancelled:
+                raise DirectoryMoveCancelled()
+            now = time.monotonic()
+            if now - last_report >= 5:
+                self.app.call_from_thread(
+                    self._queue_status, "Still verifying the tree; no target files have been changed..."
+                )
+                last_report = now
+
+        try:
+            registry = CloneRegistry(self.registry_path)
+            try:
+                with clone_queue.job_lock(registry):
+                    fresh = _preview_tree(registry, self.set_name, self.anchor, checkpoint)
+                    if fresh != preview:
+                        raise CloneError("The tree or clone members changed; review again.")
+                    jobs = clone_directory.queue_tree_propagation(
+                        registry, self.set_name, preview.member_number, preview.path, checkpoint,
+                        expected_manifest=preview.manifest, expected_digest=preview.digest,
+                        expected_member=preview.member_key, expected_members=preview.members,
+                    )
+            finally:
+                registry.close()
+        except DirectoryMoveCancelled:
+            return
+        except (CloneError, sqlite3.Error, OSError) as exc:
+            if not worker.is_cancelled:
+                self.app.call_from_thread(self._error, str(exc))
+            return
+        if not worker.is_cancelled:
+            self.app.call_from_thread(self.dismiss, len(jobs))
+
+    def _queue_status(self, message: str) -> None:
+        self.query_one("#tree-queue-status", Static).update(Text(message))
+
+    @on(Button.Pressed, "#tree-queue-cancel")
+    def action_cancel(self) -> None:
+        if not self.running:
+            self.dismiss(0)
 
 
 class DirectoryMoveCancelled(Exception):

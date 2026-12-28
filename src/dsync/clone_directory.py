@@ -106,6 +106,97 @@ def _validated_manifest(root: Path, path: PurePosixPath, manifest: str, digest: 
     return info
 
 
+def inspect_tree_propagation(registry: CloneRegistry, set_name: str, member_number: int, relative_path: str,
+                             progress: Callable[[], None] | None = None
+                             ) -> tuple[sqlite3.Row, Path, str, str, os.stat_result]:
+    """Verify an existing clone tree that can be represented by regular-file jobs."""
+    _schema(registry)
+    relative = _relative(relative_path)
+    members = registry.members(set_name)
+    if len(members) < 2 or not 1 <= member_number <= len(members):
+        raise CloneError("Choose a valid member in a clone set with at least two members.")
+    set_id = registry.get_set(set_name)["id"]
+    clone_rename._check_other_sets(registry, set_id, members, relative, relative)
+    clone_rename._check_pending(registry, set_id, members, relative, relative)
+    member = members[member_number - 1]
+    root = _member_path(member)
+    _check_registry_path(registry, root / relative, True)
+    root_info = root.stat()
+    with clone_rename._parent(root, relative.parts[:-1]) as parent_fd:
+        before = clone_rename._stat_at(parent_fd, relative.name)
+        if before is None or not stat.S_ISDIR(before.st_mode):
+            raise CloneError(f"Not a directory: {relative}")
+        manifest, digest, info = _manifest(root, relative, progress)
+        if _fingerprint(info) != _fingerprint(before):
+            raise CloneError("The selected directory changed during verification.")
+        clone_rename._check_parent(root, relative.parts[:-1], parent_fd)
+    current_root = _member_path(member)
+    current_root_info = current_root.stat()
+    if current_root != root or (root_info.st_dev, root_info.st_ino) != (
+        current_root_info.st_dev, current_root_info.st_ino
+    ):
+        raise CloneError("The source drive changed during directory verification.")
+
+    records = [json.loads(line) for line in manifest.splitlines() if line]
+    files = [PurePosixPath(record[1]) for record in records if record[0] == "file"]
+    directories = [PurePosixPath(record[1]) for record in records if record[0] == "dir"]
+    ancestors = {parent for file in files for parent in file.parents}
+    if not files or any(directory not in ancestors for directory in directories):
+        raise CloneError(
+            "Directory propagation through file jobs cannot preserve empty directories; "
+            "nothing was queued."
+        )
+    return member, root, manifest, digest, info
+
+
+def queue_tree_propagation(registry: CloneRegistry, set_name: str, member_number: int, relative_path: str,
+                           progress: Callable[[], None] | None = None, *,
+                           expected_manifest: str, expected_digest: str,
+                           expected_member: tuple[str, str],
+                           expected_members: tuple[tuple[str, str, str | None], ...]) -> list[str]:
+    """Atomically queue reviewed tree files; never create or modify target files."""
+    relative = _relative(relative_path)
+    member, root, manifest, digest, _ = inspect_tree_propagation(
+        registry, set_name, member_number, relative_path, progress
+    )
+    if (member["drive_id"], member["relative_path"]) != expected_member:
+        raise CloneError("Clone membership changed since preview; review again.")
+    if (manifest, digest) != (expected_manifest, expected_digest):
+        raise CloneError("The directory tree changed since preview; review again.")
+    records = [json.loads(line) for line in manifest.splitlines() if line]
+    jobs = [(uuid.uuid4().hex, relative / record[1], record[2], record[3])
+            for record in records if record[0] == "file"]
+    set_id = registry.get_set(set_name)["id"]
+    root_info = root.stat()
+    with registry.conn:
+        registry.conn.execute("BEGIN IMMEDIATE")
+        members = registry.members(set_name)
+        if tuple((m["drive_id"], m["relative_path"], m["root"]) for m in members) != expected_members:
+            raise CloneError("Clone membership or mappings changed since preview; review again.")
+        if _member_path(member) != root:
+            raise CloneError("The source drive changed since preview; review again.")
+        clone_rename._check_other_sets(registry, set_id, members, relative, relative)
+        clone_rename._check_pending(registry, set_id, members, relative, relative)
+        with clone_rename._parent(root, relative.parts[:-1]) as parent_fd:
+            before = clone_rename._stat_at(parent_fd, relative.name)
+            verified = _validated_manifest(root, relative, manifest, digest, progress)
+            if before is None or _fingerprint(before) != _fingerprint(verified):
+                raise CloneError("The directory changed during final verification.")
+            clone_rename._check_parent(root, relative.parts[:-1], parent_fd)
+            current_root = _member_path(member)
+            current_root_info = current_root.stat()
+            if current_root != root or (root_info.st_dev, root_info.st_ino) != (
+                current_root_info.st_dev, current_root_info.st_ino
+            ):
+                raise CloneError("The source drive changed during final verification.")
+        for job_id, path, size, file_digest in jobs:
+            if progress:
+                progress()
+            clone_queue._insert_job(registry, job_id, set_id, member["drive_id"], member["relative_path"],
+                                    path.as_posix(), size, file_digest)
+    return [job_id for job_id, _, _, _ in jobs]
+
+
 def _members(registry: CloneRegistry, rename: sqlite3.Row) -> list[sqlite3.Row]:
     name = registry.conn.execute("SELECT name FROM clone_sets WHERE id=?", (rename["set_id"],)).fetchone()
     if name is None:

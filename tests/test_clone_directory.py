@@ -2,7 +2,7 @@ import os
 
 import pytest
 
-from dsync import clone_directory, clone_rename
+from dsync import clone_directory, clone_queue, clone_rename
 from dsync.clones import CloneError, CloneRegistry
 from dsync.inventory import initialize
 
@@ -148,3 +148,75 @@ def test_directory_manifest_rejects_symlinks_and_metadata(directory_environment,
     (roots[0] / "photos" / "event" / ".dsync").mkdir()
     with pytest.raises(CloneError, match="metadata"):
         clone_directory.start_directory_move(registry, "Photos", 1, "event", "archive")
+
+
+def _queue_tree(registry, expected=None):
+    member, _, manifest, digest, _ = clone_directory.inspect_tree_propagation(registry, "Photos", 1, "event")
+    members = tuple((m["drive_id"], m["relative_path"], m["root"]) for m in registry.members("Photos"))
+    if expected is not None:
+        manifest, digest = expected
+    return clone_directory.queue_tree_propagation(
+        registry, "Photos", 1, "event", expected_manifest=manifest, expected_digest=digest,
+        expected_member=(member["drive_id"], member["relative_path"]), expected_members=members,
+    )
+
+
+def test_queue_tree_uses_separately_confirmed_file_jobs(directory_environment):
+    registry, roots = directory_environment
+    (roots[1] / "photos" / "event" / "extra").write_text("keep")
+    (roots[1] / "photos" / "event" / "photo.jpg").unlink()
+    (roots[1] / "photos" / "event" / "raw" / "camera.bin").unlink()
+    jobs = _queue_tree(registry)
+    assert len(jobs) == 2
+    assert not (roots[1] / "photos" / "event" / "photo.jpg").exists()
+    for job in jobs:
+        assert clone_queue.apply_job(registry, job) == 0
+    assert (roots[1] / "photos" / "event" / "photo.jpg").read_bytes() == b"photo data"
+    assert (roots[1] / "photos" / "event" / "extra").read_text() == "keep"
+
+
+def test_queue_tree_preserves_conflicting_files_and_offline_targets(directory_environment):
+    registry, roots = directory_environment
+    (roots[1] / "photos" / "event" / "photo.jpg").write_bytes(b"keep")
+    jobs = _queue_tree(registry)
+    photo = next(job for job in jobs if clone_queue.describe_job(registry, job)["path"] == "event/photo.jpg")
+    (roots[2] / "photos").rename(roots[2] / "offline")
+    with pytest.raises(CloneError, match="different contents"):
+        clone_queue.apply_job(registry, photo)
+    assert (roots[1] / "photos" / "event" / "photo.jpg").read_bytes() == b"keep"
+    (roots[1] / "photos" / "event" / "photo.jpg").unlink()
+    assert clone_queue.apply_job(registry, photo) == 1
+    (roots[2] / "offline").rename(roots[2] / "photos")
+    assert clone_queue.apply_job(registry, photo) == 0
+
+
+def test_queue_tree_rejects_empty_directories_and_changed_contents(directory_environment):
+    registry, roots = directory_environment
+    source = roots[0] / "photos" / "event"
+    (source / "empty").mkdir()
+    with pytest.raises(CloneError, match="empty directories"):
+        clone_directory.inspect_tree_propagation(registry, "Photos", 1, "event")
+    (source / "empty").rmdir()
+    _, _, manifest, digest, _ = clone_directory.inspect_tree_propagation(registry, "Photos", 1, "event")
+    (source / "photo.jpg").write_bytes(b"changed")
+    with pytest.raises(CloneError, match="changed since preview"):
+        _queue_tree(registry, (manifest, digest))
+    assert not clone_queue.jobs(registry)
+
+
+def test_queue_tree_rolls_back_all_jobs_if_one_insert_fails(directory_environment, monkeypatch):
+    registry, _ = directory_environment
+    insert = clone_queue._insert_job
+    calls = 0
+
+    def fail_second(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise CloneError("simulated failure")
+        return insert(*args, **kwargs)
+
+    monkeypatch.setattr(clone_queue, "_insert_job", fail_second)
+    with pytest.raises(CloneError, match="simulated failure"):
+        _queue_tree(registry)
+    assert not clone_queue.jobs(registry)

@@ -251,6 +251,12 @@ moves remain completed if a later one fails; an interrupted current move can be 
 **Directory moves**. **Pause** stops at a safe checkpoint; review any journaled current move there,
 then select remaining directories again.
 
+For an existing directory inside a clone member, **Queue tree** verifies the tree and previews each
+regular file, then queues all files atomically for separate confirmation under **Jobs**. This does
+not copy into the selected member, overwrite different files, or delete extras on targets. File jobs
+cannot preserve empty directories, so trees containing empty directories are refused. Copying an
+outside directory into a clone member is not yet supported.
+
 For a file or directory outside clone sets, **Local copy >** previews and copies it to the
 other pane, including across filesystems. It retains the source, never overwrites a destination,
 and creates no clone job. Directory copies include only regular files and directories; symlinks,
