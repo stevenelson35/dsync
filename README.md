@@ -379,7 +379,9 @@ review. Different destination files are not overwritten.
 For several regular files, mark them and choose **Copy clone marks**. The batch reviews each source,
 destination, and clone member, then journals each confirmed copy independently. Target propagation
 still requires separate confirmation under **Jobs**. The batch stops at the first error; earlier copies
-remain and an interrupted copy can be resumed under **Copies**. Directories are not supported.
+remain and an interrupted copy can be resumed under **Copies**. **Pause** stops at a safe checkpoint;
+review any interrupted copy under **Copies**, then select remaining files again. Directories are not
+supported.
 
 To move a regular file, select it in one pane, open a directory in the same clone member in the other,
 and choose **Move to other pane**. Review and confirm the move; the selected file is moved, not copied,

@@ -6,13 +6,13 @@ from pathlib import Path
 
 from rich.text import Text
 from textual import work
-from textual.widgets import Static
+from textual.widgets import Button, Static
 from textual.worker import get_current_worker
 
 from . import clone_copy, clone_queue
 from .clone_compare import _fingerprint
 from .clones import CloneError, CloneRegistry
-from .tui_bulk_local_transfer import BulkLocalTransferScreen, BulkTransferStopped
+from .tui_bulk_local_transfer import BulkLocalTransferScreen, BulkTransferPaused, BulkTransferStopped
 from .tui_clone_copy import CloneCopyPreview, _preview
 from .tui_files import DirectoryAnchor, RenameAnchor
 
@@ -94,6 +94,11 @@ class BulkCloneCopyScreen(BulkLocalTransferScreen):
         self.query_one("#bulk-local-copy-details", Static).update(details)
         self._ready()
 
+    def confirm(self) -> None:
+        super().confirm()
+        if self.running:
+            self.query_one("#bulk-local-copy-pause", Button).disabled = False
+
     def _transfer(self) -> None:
         worker = get_current_worker()
         current: RenameAnchor | None = None
@@ -103,6 +108,8 @@ class BulkCloneCopyScreen(BulkLocalTransferScreen):
             nonlocal last_report
             if worker.is_cancelled:
                 raise BulkTransferStopped()
+            if self.pause_requested.is_set():
+                raise BulkTransferPaused()
             now = time.monotonic()
             if now - last_report >= 5:
                 self.app.call_from_thread(self._status, "Still verifying the current file...")
@@ -132,15 +139,29 @@ class BulkCloneCopyScreen(BulkLocalTransferScreen):
                             progress=checkpoint, expected_member=preview.member_key, expected_stat=preview.info,
                             expected_members=preview.members,
                         )
-                        clone_copy.finish_copy(
-                            registry, self.current_job, progress=report, expected_members=preview.members,
-                            expected_directory=(self.destination.device, self.destination.inode),
-                        )
+                        try:
+                            clone_copy.finish_copy(
+                                registry, self.current_job, progress=report, expected_members=preview.members,
+                                expected_directory=(self.destination.device, self.destination.inode),
+                            )
+                        except BulkTransferPaused:
+                            if clone_copy.describe_copy(registry, self.current_job)["status"] == "queued":
+                                self.completed.append(current.name)
+                                self.current_job = None
+                            raise
                         self.completed.append(current.name)
                         self.current_job = None
             finally:
                 registry.close()
         except BulkTransferStopped:
+            return
+        except BulkTransferPaused:
+            if not worker.is_cancelled:
+                recovery = (f" Copy {self.current_job} is journaled; review it under Copies."
+                            if self.current_job else "")
+                self.app.call_from_thread(
+                    self._failed, f"Paused after {len(self.completed)}/{len(self.sources)} copies.{recovery}"
+                )
             return
         except (CloneError, sqlite3.Error, OSError) as exc:
             if not worker.is_cancelled:

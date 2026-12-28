@@ -323,6 +323,61 @@ def test_bulk_clone_copy_reports_interrupted_copy_job(browser_copy_environment, 
         registry.close()
 
 
+@pytest.mark.parametrize("pause_after_queue", [False, True])
+def test_bulk_clone_copy_pause_preserves_recovery(browser_copy_environment, monkeypatch, pause_after_queue):
+    registry_path, source, roots = browser_copy_environment
+    (source / "second.jpg").write_bytes(b"second")
+    finish = clone_copy.finish_copy
+    entered, release = threading.Event(), threading.Event()
+
+    def gated_finish(registry, copy_id, *args, **kwargs):
+        progress = kwargs["progress"]
+
+        def gated_progress(message):
+            if not entered.is_set() and (not pause_after_queue or message.startswith("Verified the copy")):
+                entered.set()
+                if not release.wait(10):
+                    raise TimeoutError("Pause test timed out")
+            progress(message)
+
+        kwargs["progress"] = gated_progress
+        return finish(registry, copy_id, *args, **kwargs)
+
+    monkeypatch.setattr(clone_copy, "finish_copy", gated_finish)
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await open_marked_clone_copy(app, pilot)
+            await pilot.click("#bulk-local-copy-confirm")
+            try:
+                assert await asyncio.to_thread(entered.wait, 5)
+                await pilot.click("#bulk-local-copy-pause")
+            finally:
+                release.set()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            status = str(app.screen.query_one("#bulk-local-copy-status", Static).content)
+            if pause_after_queue:
+                assert "Paused after 1/2" in status and "journaled" not in status
+            else:
+                assert "Paused after 0/2" in status and "journaled" in status and "Copies" in status
+            assert not (roots[0] / "second.jpg").exists()
+
+    asyncio.run(exercise())
+    registry = CloneRegistry(registry_path)
+    try:
+        copies = clone_copy.copies(registry)
+        assert len(copies) == 1
+        assert copies[0]["status"] == ("queued" if pause_after_queue else "pending")
+        if not pause_after_queue:
+            finish(registry, copies[0]["id"])
+        assert (roots[0] / "photo.jpg").read_bytes() == b"photo data"
+        assert len(clone_queue.jobs(registry)) == 1
+    finally:
+        registry.close()
+
+
 def test_browser_copy_reports_journal_and_supports_resume(browser_copy_environment, monkeypatch):
     registry_path, source_dir, roots = browser_copy_environment
     finish = clone_copy.finish_copy
