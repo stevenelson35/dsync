@@ -1,5 +1,7 @@
 import asyncio
+import threading
 
+import pytest
 from textual.widgets import Input, Static
 
 from dsync import clone_directory
@@ -8,6 +10,7 @@ from dsync.inventory import initialize
 from dsync.tui import BrowserScreen, DirectoryPane, DsyncApp
 from dsync.tui_clone_directory import (
     CloneDirectoryMoveScreen,
+    ConfirmBulkDirectoryMoveScreen,
     ConfirmDirectoryMoveJobScreen,
     DirectoryMoveJobsScreen,
 )
@@ -85,3 +88,207 @@ def test_browser_directory_move_and_dashboard_target_recovery(tmp_path):
         assert jobs[0]["pending"] == 0
     finally:
         registry.close()
+
+
+@pytest.mark.parametrize("size", [(80, 24), (120, 40)])
+def test_directory_move_batch_targets_and_sources_require_separate_confirmation(tmp_path, size):
+    registry_path = tmp_path / "state.sqlite3"
+    registry = CloneRegistry(registry_path)
+    registry.create("Photos")
+    roots = [tmp_path / name for name in ("a", "b")]
+    for root in roots:
+        root.mkdir()
+        for name in ("one", "two", "three"):
+            (root / name).mkdir()
+            (root / name / "photo").write_text(name)
+        initialize(root, root.name)
+        registry.add_member("Photos", root, root)
+    for name in ("one", "two"):
+        job = clone_directory.start_directory_move(registry, "Photos", 1, name, f"new-{name}")
+        clone_directory.finish_directory_move(registry, job)
+    clone_directory.start_directory_move(registry, "Photos", 1, "three", "new-three")
+    registry.close()
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=size) as pilot:
+            await pilot.click("#directory-move-jobs")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert isinstance(app.screen, DirectoryMoveJobsScreen)
+            await pilot.click("#directory-move-jobs-apply-targets")
+            assert isinstance(app.screen, ConfirmBulkDirectoryMoveScreen)
+            assert {job.old for job in app.screen.jobs} == {"one", "two"}
+            await pilot.press("escape")
+            assert (roots[1] / "one").exists() and (roots[1] / "two").exists()
+            await pilot.click("#directory-move-jobs-apply-targets")
+            await pilot.click("#bulk-directory-move-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert (roots[1] / "new-one" / "photo").read_text() == "one"
+            assert (roots[1] / "new-two" / "photo").read_text() == "two"
+            assert (roots[0] / "three").exists() and (roots[1] / "three").exists()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await pilot.click("#directory-move-jobs-resume-sources")
+            assert isinstance(app.screen, ConfirmBulkDirectoryMoveScreen)
+            assert [job.old for job in app.screen.jobs] == ["three"]
+            await pilot.click("#bulk-directory-move-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert (roots[0] / "new-three" / "photo").read_text() == "three"
+            assert (roots[1] / "three" / "photo").read_text() == "three"
+
+    asyncio.run(exercise())
+
+
+def test_directory_move_batch_refuses_jobs_added_after_preview(tmp_path):
+    registry_path = tmp_path / "state.sqlite3"
+    registry = CloneRegistry(registry_path)
+    registry.create("Photos")
+    roots = [tmp_path / name for name in ("a", "b")]
+    for root in roots:
+        root.mkdir()
+        for name in ("one", "two"):
+            (root / name).mkdir()
+            (root / name / "photo").write_text(name)
+        initialize(root, root.name)
+        registry.add_member("Photos", root, root)
+    job = clone_directory.start_directory_move(registry, "Photos", 1, "one", "new-one")
+    clone_directory.finish_directory_move(registry, job)
+    registry.close()
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.click("#directory-move-jobs")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await pilot.click("#directory-move-jobs-apply-targets")
+            registry = CloneRegistry(registry_path)
+            try:
+                new_job = clone_directory.start_directory_move(registry, "Photos", 1, "two", "new-two")
+                clone_directory.finish_directory_move(registry, new_job)
+            finally:
+                registry.close()
+            await pilot.click("#bulk-directory-move-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            status = str(app.screen.query_one("#directory-move-jobs-status", Static).content)
+            assert "pending job list changed" in status
+            assert (roots[1] / "one").exists() and (roots[1] / "two").exists()
+            assert not (roots[1] / "new-one").exists()
+
+    asyncio.run(exercise())
+
+
+def test_directory_move_batch_pause_keeps_pending_jobs_resumable(tmp_path, monkeypatch):
+    registry_path = tmp_path / "state.sqlite3"
+    registry = CloneRegistry(registry_path)
+    registry.create("Photos")
+    roots = [tmp_path / name for name in ("a", "b")]
+    for root in roots:
+        root.mkdir()
+        (root / "event").mkdir()
+        (root / "event" / "photo").write_text("photo")
+        initialize(root, root.name)
+        registry.add_member("Photos", root, root)
+    job = clone_directory.start_directory_move(registry, "Photos", 1, "event", "new-event")
+    clone_directory.finish_directory_move(registry, job)
+    registry.close()
+    started, release = threading.Event(), threading.Event()
+    apply = clone_directory.apply_directory_move
+
+    def blocked_apply(registry, rename_id, progress=None, *, heartbeat=None):
+        started.set()
+        if not release.wait(5):
+            raise RuntimeError("Test timed out waiting to release directory move.")
+        if heartbeat:
+            heartbeat()
+        return apply(registry, rename_id, progress, heartbeat=heartbeat)
+
+    monkeypatch.setattr(clone_directory, "apply_directory_move", blocked_apply)
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.click("#directory-move-jobs")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await pilot.click("#directory-move-jobs-apply-targets")
+            await pilot.click("#bulk-directory-move-confirm")
+            try:
+                assert await asyncio.to_thread(started.wait, 5)
+                await pilot.click("#directory-move-jobs-pause")
+            finally:
+                release.set()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert "Paused after 0/1" in str(app.screen.query_one("#directory-move-jobs-status", Static).content)
+            assert (roots[1] / "event" / "photo").read_text() == "photo"
+            monkeypatch.setattr(clone_directory, "apply_directory_move", apply)
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await pilot.click("#directory-move-jobs-apply-targets")
+            await pilot.click("#bulk-directory-move-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert (roots[1] / "new-event" / "photo").read_text() == "photo"
+
+    asyncio.run(exercise())
+
+
+def test_directory_move_pause_after_rename_recovers_journal(tmp_path, monkeypatch):
+    registry_path = tmp_path / "state.sqlite3"
+    registry = CloneRegistry(registry_path)
+    registry.create("Photos")
+    roots = [tmp_path / name for name in ("a", "b")]
+    for root in roots:
+        root.mkdir()
+        (root / "event").mkdir()
+        (root / "event" / "photo").write_text("photo")
+        initialize(root, root.name)
+        registry.add_member("Photos", root, root)
+    job = clone_directory.start_directory_move(registry, "Photos", 1, "event", "new-event")
+    clone_directory.finish_directory_move(registry, job)
+    registry.close()
+    rename = clone_directory.rename_noreplace
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.click("#directory-move-jobs")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            screen = app.screen
+
+            def pause_after_rename(*args, **kwargs):
+                rename(*args, **kwargs)
+                screen.pause_requested.set()
+
+            monkeypatch.setattr(clone_directory, "rename_noreplace", pause_after_rename)
+            await pilot.click("#directory-move-jobs-apply-targets")
+            await pilot.click("#bulk-directory-move-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert "Paused after 0/1" in str(screen.query_one("#directory-move-jobs-status", Static).content)
+            assert (roots[1] / "new-event" / "photo").read_text() == "photo"
+            registry = CloneRegistry(registry_path)
+            try:
+                assert clone_directory.directory_renames(registry)[0]["pending"] == 1
+            finally:
+                registry.close()
+            monkeypatch.setattr(clone_directory, "rename_noreplace", rename)
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await pilot.click("#directory-move-jobs-apply-targets")
+            await pilot.click("#bulk-directory-move-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            registry = CloneRegistry(registry_path)
+            try:
+                assert clone_directory.directory_renames(registry)[0]["pending"] == 0
+            finally:
+                registry.close()
+
+    asyncio.run(exercise())

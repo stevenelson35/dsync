@@ -509,6 +509,10 @@ destinations are never overwritten. Other members are checked against the record
 after separate confirmation. Missing, offline, or different target trees remain pending. Use the dashboard's
 **Directory moves** button to review and resume source moves or apply pending targets. A partially completed
 source move can be resumed from its journal; if a tree changes after a move, inspect both names before retrying.
+The screen also offers separately confirmed batches for pending sources and queued targets. It rechecks
+the reviewed job list before starting, stops on the first error, and leaves offline targets pending.
+**Pause** requests a stop at a safe checkpoint; the current move may need recovery and its two paths
+should be inspected before resuming.
 
 To move one regular file to a different directory within the same clone member, use paths relative to
 that member. The destination directory must already exist, and its path may not contain symlinks. The first

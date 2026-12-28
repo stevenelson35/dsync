@@ -3,9 +3,11 @@
 import os
 import sqlite3
 import stat
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 
 from rich.text import Text
 from textual import on, work
@@ -84,6 +86,10 @@ def _preview(registry: CloneRegistry, set_name: str, anchor: RenameAnchor,
 
 
 class DirectoryMoveCancelled(Exception):
+    pass
+
+
+class DirectoryMovePaused(Exception):
     pass
 
 
@@ -301,6 +307,57 @@ class ConfirmDirectoryMoveJobScreen(ModalScreen[bool]):
         self.dismiss(False)
 
 
+class ConfirmBulkDirectoryMoveScreen(ModalScreen[bool]):
+    BINDINGS = [("escape", "cancel", "Cancel")]
+    DEFAULT_CSS = """
+    ConfirmBulkDirectoryMoveScreen { align: center middle; }
+    ConfirmBulkDirectoryMoveScreen #bulk-directory-move-dialog {
+        width: 90%; max-width: 100; height: 80%; max-height: 28;
+        background: $surface; border: solid $primary; padding: 1 2;
+    }
+    ConfirmBulkDirectoryMoveScreen #bulk-directory-move-details { height: 1fr; }
+    ConfirmBulkDirectoryMoveScreen #bulk-directory-move-actions { height: auto; }
+    ConfirmBulkDirectoryMoveScreen #bulk-directory-move-actions Button { margin-right: 1; }
+    """
+
+    def __init__(self, jobs: tuple[DirectoryMoveJob, ...], mode: Literal["sources", "targets"]):
+        super().__init__()
+        self.jobs, self.mode = jobs, mode
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="bulk-directory-move-dialog"):
+            yield Static(Text(f"Review {len(self.jobs):,} directory move job(s)"))
+            with VerticalScroll(id="bulk-directory-move-details"):
+                yield Static(
+                    "Only the displayed source moves will be resumed. Targets require separate confirmation. "
+                    if self.mode == "sources" else
+                    "Only pending targets of these queued moves will be applied; pending sources are excluded. "
+                )
+                yield Static(
+                    "Existing destinations are never overwritten. Offline or missing targets remain pending. "
+                    "The batch stops at the first error; earlier moves remain."
+                )
+                details = Text()
+                for job in self.jobs:
+                    details.append_text(_describe_job(job))
+                    details.append("\n\n")
+                yield Static(details)
+            with Horizontal(id="bulk-directory-move-actions"):
+                yield Button(
+                    "Resume sources" if self.mode == "sources" else "Apply targets",
+                    id="bulk-directory-move-confirm", variant="warning",
+                )
+                yield Button("Cancel", id="bulk-directory-move-cancel")
+
+    @on(Button.Pressed, "#bulk-directory-move-confirm")
+    def confirm(self) -> None:
+        self.dismiss(True)
+
+    @on(Button.Pressed, "#bulk-directory-move-cancel")
+    def action_cancel(self) -> None:
+        self.dismiss(False)
+
+
 class DirectoryMoveJobsScreen(Screen):
     BINDINGS = [("escape", "back", "Dashboard")]
     DEFAULT_CSS = """
@@ -313,7 +370,11 @@ class DirectoryMoveJobsScreen(Screen):
     DirectoryMoveJobsScreen #directory-move-jobs-detail-scroll { height: 1fr; }
     DirectoryMoveJobsScreen #directory-move-jobs-status { height: auto; max-height: 6; overflow-y: auto; }
     DirectoryMoveJobsScreen #directory-move-jobs-actions { height: auto; }
-    DirectoryMoveJobsScreen #directory-move-jobs-actions Button { min-width: 1; margin-right: 1; }
+    DirectoryMoveJobsScreen #directory-move-jobs-bulk-actions { height: auto; }
+    DirectoryMoveJobsScreen #directory-move-jobs-pause-actions { height: auto; }
+    DirectoryMoveJobsScreen #directory-move-jobs-actions Button,
+    DirectoryMoveJobsScreen #directory-move-jobs-bulk-actions Button,
+    DirectoryMoveJobsScreen #directory-move-jobs-pause-actions Button { min-width: 1; margin-right: 1; }
     """
 
     def __init__(self, registry_path: Path, set_name: str):
@@ -323,6 +384,7 @@ class DirectoryMoveJobsScreen(Screen):
         self.preview: DirectoryMoveJob | None = None
         self.selected_id: str | None = None
         self.running = False
+        self.pause_requested = threading.Event()
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -339,6 +401,11 @@ class DirectoryMoveJobsScreen(Screen):
                     yield Button("Continue", id="directory-move-jobs-apply", compact=True, disabled=True)
                     yield Button("Refresh", id="directory-move-jobs-refresh", compact=True)
                     yield Button("Back", id="directory-move-jobs-back", compact=True)
+                with Horizontal(id="directory-move-jobs-bulk-actions"):
+                    yield Button("Resume sources", id="directory-move-jobs-resume-sources", compact=True, disabled=True)
+                    yield Button("Apply targets", id="directory-move-jobs-apply-targets", compact=True, disabled=True)
+                with Horizontal(id="directory-move-jobs-pause-actions"):
+                    yield Button("Pause", id="directory-move-jobs-pause", compact=True, disabled=True)
         yield Footer()
 
     def on_mount(self) -> None:
@@ -348,6 +415,8 @@ class DirectoryMoveJobsScreen(Screen):
         self.preview = None
         self.jobs = []
         self.query_one("#directory-move-jobs-apply", Button).disabled = True
+        self.query_one("#directory-move-jobs-resume-sources", Button).disabled = True
+        self.query_one("#directory-move-jobs-apply-targets", Button).disabled = True
         self.query_one("#directory-move-jobs-list", OptionList).clear_options()
         self.query_one("#directory-move-jobs-details", Static).update("Loading directory moves...")
         self._load()
@@ -374,6 +443,12 @@ class DirectoryMoveJobsScreen(Screen):
 
     def _show_jobs(self, jobs: list[DirectoryMoveJob]) -> None:
         self.jobs = jobs
+        self.query_one("#directory-move-jobs-resume-sources", Button).disabled = not any(
+            job.status == "local_pending" for job in jobs
+        )
+        self.query_one("#directory-move-jobs-apply-targets", Button).disabled = not any(
+            job.status == "queued" and job.pending for job in jobs
+        )
         options = self.query_one("#directory-move-jobs-list", OptionList)
         options.add_options([
             Option(Text(f"{job.old} ({job.status}, {job.pending} pending) [{job.id[:8]}]"))
@@ -408,14 +483,120 @@ class DirectoryMoveJobsScreen(Screen):
 
         def confirmed(accept: bool) -> None:
             if accept:
-                self.running = True
-                for selector in ("#directory-move-jobs-list", "#directory-move-jobs-apply",
-                                 "#directory-move-jobs-refresh", "#directory-move-jobs-back"):
-                    self.query_one(selector).disabled = True
+                self._start()
                 self._status("Verifying...")
                 self._apply(job)
 
         self.app.push_screen(ConfirmDirectoryMoveJobScreen(job), confirmed)
+
+    def _start(self) -> None:
+        self.running = True
+        self.pause_requested.clear()
+        for selector in ("#directory-move-jobs-list", "#directory-move-jobs-apply",
+                         "#directory-move-jobs-refresh", "#directory-move-jobs-back",
+                         "#directory-move-jobs-resume-sources", "#directory-move-jobs-apply-targets"):
+            self.query_one(selector).disabled = True
+        self.query_one("#directory-move-jobs-pause", Button).disabled = False
+
+    @on(Button.Pressed, "#directory-move-jobs-pause")
+    def pause(self) -> None:
+        if self.running:
+            self.pause_requested.set()
+            self.query_one("#directory-move-jobs-pause", Button).disabled = True
+            self._status("Pause requested; stopping at a safe checkpoint...")
+
+    @on(Button.Pressed, "#directory-move-jobs-resume-sources")
+    def resume_sources(self) -> None:
+        self._confirm_batch("sources")
+
+    @on(Button.Pressed, "#directory-move-jobs-apply-targets")
+    def apply_targets(self) -> None:
+        self._confirm_batch("targets")
+
+    def _confirm_batch(self, mode: Literal["sources", "targets"]) -> None:
+        if self.running:
+            return
+        selected = tuple(
+            job for job in self.jobs
+            if (job.status == "local_pending" if mode == "sources" else job.status == "queued" and job.pending > 0)
+        )
+        if not selected:
+            return
+
+        def confirmed(accept: bool) -> None:
+            if accept:
+                self._start()
+                self._status("Rechecking directory move jobs...")
+                self._apply_batch(selected, mode)
+
+        self.app.push_screen(ConfirmBulkDirectoryMoveScreen(selected, mode), confirmed)
+
+    @work(thread=True, exclusive=True, group="directory-move-jobs-apply", exit_on_error=False)
+    def _apply_batch(self, jobs: tuple[DirectoryMoveJob, ...], mode: Literal["sources", "targets"]) -> None:
+        worker = get_current_worker()
+        completed = 0
+        current: DirectoryMoveJob | None = None
+        last_report = time.monotonic()
+
+        def heartbeat() -> None:
+            nonlocal last_report
+            if worker.is_cancelled:
+                raise DirectoryMoveCancelled()
+            if self.pause_requested.is_set():
+                raise DirectoryMovePaused()
+            now = time.monotonic()
+            if now - last_report >= 5:
+                self.app.call_from_thread(self._status, "Still verifying the current directory tree...")
+                last_report = now
+
+        try:
+            registry = CloneRegistry(self.registry_path)
+            try:
+                with clone_queue.job_lock(registry):
+                    rows = clone_directory.directory_renames(registry)
+                    selected_ids = [
+                        row["id"] for row in rows if row["name"] == self.set_name and
+                        (row["status"] == "local_pending" if mode == "sources" else
+                         row["status"] == "queued" and row["pending"] > 0)
+                    ]
+                    if selected_ids != [job.id for job in jobs]:
+                        raise CloneError("The pending job list changed; refresh and review again.")
+                    if tuple(_job_preview(registry, job.id) for job in jobs) != jobs:
+                        raise CloneError("A directory move or mapping changed; refresh and review again.")
+                    pending = 0
+                    for current in jobs:
+                        heartbeat()
+                        if _job_preview(registry, current.id) != current:
+                            raise CloneError("A directory move or mapping changed; refresh and review again.")
+                        self.app.call_from_thread(
+                            self._status, f"Processing {completed + 1}/{len(jobs)}: {current.old}"
+                        )
+                        if mode == "sources":
+                            clone_directory.finish_directory_move(registry, current.id, progress=heartbeat)
+                        else:
+                            pending += clone_directory.apply_directory_move(
+                                registry, current.id, heartbeat=heartbeat
+                            )
+                        completed += 1
+                result = (
+                    f"Resumed {completed} source move(s); targets require separate confirmation."
+                    if mode == "sources" else
+                    f"Processed {completed} move(s); {pending} target(s) remain pending."
+                )
+            finally:
+                registry.close()
+        except DirectoryMoveCancelled:
+            return
+        except DirectoryMovePaused:
+            result = (
+                f"Paused after {completed}/{len(jobs)} move(s); the current move may need recovery. "
+                "Review both names before resuming."
+            )
+        except (CloneError, sqlite3.Error, OSError) as exc:
+            location = f" at {current.old}" if current is not None else " before processing any jobs"
+            result = f"Processed {completed}/{len(jobs)}; stopped{location}: {exc}. Review both names."
+        if not worker.is_cancelled:
+            self.app.call_from_thread(self._finished, result)
 
     @work(thread=True, exclusive=True, group="directory-move-jobs-apply", exit_on_error=False)
     def _apply(self, job: DirectoryMoveJob) -> None:
@@ -426,6 +607,8 @@ class DirectoryMoveJobsScreen(Screen):
             nonlocal last_report
             if worker.is_cancelled:
                 raise DirectoryMoveCancelled()
+            if self.pause_requested.is_set():
+                raise DirectoryMovePaused()
             now = time.monotonic()
             if now - last_report >= 5:
                 self.app.call_from_thread(self._status, "Still verifying the directory tree...")
@@ -452,6 +635,8 @@ class DirectoryMoveJobsScreen(Screen):
                 registry.close()
         except DirectoryMoveCancelled:
             return
+        except DirectoryMovePaused:
+            result = "Paused; the current move may need recovery. Review both names before resuming."
         except (CloneError, sqlite3.Error, OSError) as exc:
             if not worker.is_cancelled:
                 result = f"Stopped: {exc}. Review both source and destination names before retrying."
@@ -463,9 +648,11 @@ class DirectoryMoveJobsScreen(Screen):
 
     def _finished(self, message: str) -> None:
         self.running = False
+        self.query_one("#directory-move-jobs-pause", Button).disabled = True
         self._status(message)
         for selector in ("#directory-move-jobs-list", "#directory-move-jobs-apply",
-                         "#directory-move-jobs-refresh", "#directory-move-jobs-back"):
+                         "#directory-move-jobs-refresh", "#directory-move-jobs-back",
+                         "#directory-move-jobs-resume-sources", "#directory-move-jobs-apply-targets"):
             self.query_one(selector).disabled = False
         self.load_jobs()
 
