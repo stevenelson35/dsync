@@ -298,6 +298,8 @@ def apply_deletion(registry: CloneRegistry, deletion_id: str,
     _members(registry, deletion)
     target_ids = [row["id"] for row in targets(registry, deletion["id"])]
     for target_id in target_ids:
+        if progress:
+            progress(f"Checking target {target_id}.")
         with registry.conn:
             registry.conn.execute("BEGIN IMMEDIATE")
             deletion = registry.conn.execute("SELECT * FROM clone_deletions WHERE id=?", (deletion["id"],)).fetchone()
@@ -333,6 +335,8 @@ def apply_deletion(registry: CloneRegistry, deletion_id: str,
                 if _member_path(member) != root:
                     raise CloneError("A drive changed during staging; review both names before retrying.")
                 registry.conn.execute("UPDATE clone_deletion_targets SET status='staged' WHERE id=?", (target_id,))
+        if progress:
+            progress(f"Checking staged target {target_id}.")
         with _unlink_outcome(deletion["id"], target_id) as attempted, registry.conn:
             registry.conn.execute("BEGIN IMMEDIATE")
             deletion = registry.conn.execute("SELECT * FROM clone_deletions WHERE id=?", (deletion["id"],)).fetchone()

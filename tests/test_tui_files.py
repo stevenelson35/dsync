@@ -2425,6 +2425,44 @@ def test_permanent_delete_rejects_files_not_in_quarantine(browser_move_environme
         CloneDeleteScreen(registry_path, "Photos", rename_anchor(roots[0], "photo.jpg"))
 
 
+@pytest.mark.parametrize("size", [(80, 24), (120, 40)])
+def test_browser_can_queue_clone_deletion_without_deleting(browser_move_environment, size):
+    registry_path, roots = browser_move_environment
+    name = ".dsync-quarantine-" + "a" * 32 + "--photo.jpg"
+    for root in roots:
+        (root / "photo.jpg").rename(root / name)
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=size) as pilot:
+            await pilot.click("#browse")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            pane = list(app.screen.query(DirectoryPane))[0]
+            pane.query_one(".directory-entries").highlighted = next(
+                i for i, entry in enumerate(pane.entries) if entry[0] == name
+            )
+            await pilot.pause()
+            await pilot.click(pane.query_one(".delete-entry"))
+            assert isinstance(app.screen, CloneDeleteScreen)
+            assert app.screen.query_one("#delete-queue").disabled
+            app.screen.query_one("#delete-confirmation", Input).value = "QUEUE"
+            await pilot.pause()
+            assert app.screen.query_one("#delete-confirm").disabled
+            await pilot.click("#delete-queue")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert all((root / name).read_bytes() == b"photo data" for root in roots)
+
+    asyncio.run(exercise())
+    from dsync import clone_delete
+    registry = CloneRegistry(registry_path)
+    try:
+        assert len(clone_delete.deletions(registry)) == 1
+    finally:
+        registry.close()
+
+
 def test_permanent_delete_reports_uncertainty_after_unlink(browser_move_environment, monkeypatch):
     registry_path, roots = browser_move_environment
     registry = CloneRegistry(registry_path)

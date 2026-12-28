@@ -266,7 +266,13 @@ block deletion. This requires Linux or WSL with atomic no-replace rename and dir
 Avoid changing files or remounting drives while deletion is running.
 
 For a journaled deletion across clone members, first use **Quarantine clones** and apply that
-rename to the desired members. Then use the CLI to preview and queue the exact quarantined name:
+rename to the desired members. Select the quarantined file, choose **Delete...**, review all
+members and type `QUEUE` to queue the job without changing files. On the dashboard, **Deletions**
+shows each job, its three names, and per-target state. **Apply...** requires typing `DELETE`;
+**Cancel job...** and **Reconcile...** each have their own confirmation. Reconciliation also
+requires the target ID shown in the job details.
+
+Alternatively, use the CLI to preview and queue the exact quarantined name:
 
 ```sh
 uv run dsync clones delete-queue SET MEMBER_NUMBER RELATIVE_QUARANTINE_PATH

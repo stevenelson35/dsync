@@ -237,3 +237,22 @@ def test_cli_cancel_requires_confirmation(deletion_environment, tmp_path, monkey
     assert accepted.exit_code == 0, accepted.output
     assert clone_delete.describe_deletion(registry, job)["cancelled"]
     assert all((root / name).exists() for root in roots)
+
+
+def test_stopping_after_staging_leaves_resumable_job(deletion_environment):
+    registry, roots, name = deletion_environment
+    job = clone_delete.queue_deletion(registry, "Photos", 1, name)
+    stage = clone_delete.describe_deletion(registry, job)["staging_path"]
+
+    class Stop(Exception):
+        pass
+
+    def stop_after_staging(message):
+        if message.startswith("Checking staged"):
+            raise Stop()
+
+    with pytest.raises(Stop):
+        clone_delete.apply_deletion(registry, job, progress=stop_after_staging)
+    assert (roots[0] / stage).read_bytes() == b"photo data"
+    assert clone_delete.targets(registry, job)[0]["status"] == "staged"
+    assert clone_delete.apply_deletion(registry, job) == 0

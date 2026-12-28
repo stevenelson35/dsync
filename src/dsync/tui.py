@@ -28,6 +28,7 @@ from .tui_clone_move import CloneMoveScreen
 from .tui_clone_quarantine import CloneQuarantineScreen, original_name, quarantine_name
 from .tui_clone_rename import CloneRenameScreen
 from .tui_copy_jobs import CopyJobsScreen
+from .tui_delete_jobs import DeletionJobsScreen
 from .tui_files import DirectoryAnchor, CreateDirectoryScreen, RenameAnchor, RenameScreen, directory_anchor, rename_anchor
 from .tui_jobs import JobsScreen
 from .tui_local_copy import LocalCopyScreen
@@ -428,6 +429,8 @@ class DirectoryPane(Vertical):
         def deleted(confirmed: bool | None) -> None:
             if confirmed:
                 self.notify("Deleted the selected copy; other members were not changed.")
+            elif screen.queued_id is not None:
+                self.notify(f"Queued deletion {screen.queued_id[:8]}; review it under Deletions.")
             if screen.started:
                 self.load_directory(anchor.directory.root)
 
@@ -1507,6 +1510,7 @@ class DsyncApp(App):
                 with Horizontal(id="recovery-actions"):
                     yield Button("Renames", id="rename-jobs", compact=True)
                     yield Button("Copies", id="copy-jobs", compact=True)
+                    yield Button("Deletions", id="deletion-jobs", compact=True)
         yield Footer()
 
     def on_mount(self) -> None:
@@ -1525,6 +1529,7 @@ class DsyncApp(App):
             self.query_one("#jobs", Button).disabled = True
             self.query_one("#rename-jobs", Button).disabled = True
             self.query_one("#copy-jobs", Button).disabled = True
+            self.query_one("#deletion-jobs", Button).disabled = True
             return
         try:
             self.set_names = [row["name"] for row in registry.sets()]
@@ -1546,6 +1551,7 @@ class DsyncApp(App):
                 self.query_one("#jobs", Button).disabled = True
                 self.query_one("#rename-jobs", Button).disabled = True
                 self.query_one("#copy-jobs", Button).disabled = True
+                self.query_one("#deletion-jobs", Button).disabled = True
         except (CloneError, sqlite3.Error, OSError) as exc:
             self.query_one("#details", Static).update(Text(f"Cannot load clone sets: {exc}"))
             self.query_one("#compare", Button).disabled = True
@@ -1554,6 +1560,7 @@ class DsyncApp(App):
             self.query_one("#jobs", Button).disabled = True
             self.query_one("#rename-jobs", Button).disabled = True
             self.query_one("#copy-jobs", Button).disabled = True
+            self.query_one("#deletion-jobs", Button).disabled = True
         finally:
             registry.close()
 
@@ -1590,6 +1597,7 @@ class DsyncApp(App):
         self.query_one("#jobs", Button).disabled = self.comparing
         self.query_one("#rename-jobs", Button).disabled = self.comparing
         self.query_one("#copy-jobs", Button).disabled = self.comparing
+        self.query_one("#deletion-jobs", Button).disabled = self.comparing
 
     @on(OptionList.OptionHighlighted, "#sets")
     def selected_set(self, event: OptionList.OptionHighlighted) -> None:
@@ -1605,6 +1613,7 @@ class DsyncApp(App):
             self.query_one("#jobs", Button).disabled = True
             self.query_one("#rename-jobs", Button).disabled = True
             self.query_one("#copy-jobs", Button).disabled = True
+            self.query_one("#deletion-jobs", Button).disabled = True
             return
         try:
             self._show_set(registry, self.set_names[event.option_index])
@@ -1616,6 +1625,7 @@ class DsyncApp(App):
             self.query_one("#jobs", Button).disabled = True
             self.query_one("#rename-jobs", Button).disabled = True
             self.query_one("#copy-jobs", Button).disabled = True
+            self.query_one("#deletion-jobs", Button).disabled = True
         finally:
             registry.close()
 
@@ -1672,6 +1682,12 @@ class DsyncApp(App):
             self.push_screen(CopyJobsScreen(self.registry_path, self.selected_name),
                              lambda _: self.action_refresh_dashboard())
 
+    @on(Button.Pressed, "#deletion-jobs")
+    def show_deletion_jobs(self) -> None:
+        if self.selected_name is not None:
+            self.push_screen(DeletionJobsScreen(self.registry_path, self.selected_name),
+                             lambda _: self.action_refresh_dashboard())
+
     @on(Button.Pressed, "#compare")
     def compare(self) -> None:
         if self.selected_name is not None:
@@ -1684,6 +1700,7 @@ class DsyncApp(App):
             self.query_one("#jobs", Button).disabled = True
             self.query_one("#rename-jobs", Button).disabled = True
             self.query_one("#copy-jobs", Button).disabled = True
+            self.query_one("#deletion-jobs", Button).disabled = True
             self.query_one("#sets", OptionList).disabled = True
             self.query_one("#scan-status", Static).update(f"Scanning {self.selected_name}...")
             self._compare(self.selected_name)
