@@ -37,6 +37,30 @@ def source_matches(members: list[sqlite3.Row], paths: tuple[PurePosixPath, ...],
     return False
 
 
+def check_pending_local_moves(registry: CloneRegistry, path: Path, *, is_directory: bool = False,
+                              exclude: str | None = None) -> None:
+    """Protect unfinished local-move source, destination, and staging names."""
+    if registry.conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='local_file_moves'"
+    ).fetchone() is None:
+        return
+    for row in registry.conn.execute(
+        "SELECT * FROM local_file_moves WHERE status NOT IN ('completed', 'cancelled')"
+    ):
+        if row["id"] == exclude:
+            continue
+        source, destination = Path(row["source_dir"]), Path(row["destination_dir"])
+        protected = (
+            source / row["name"], source / f".dsync-move-{row['id']}.source",
+            destination / row["name"], destination / f".dsync-move-{row['id']}.ready",
+            destination / f".dsync-move-{row['id']}.partial",
+        )
+        for item in protected:
+            for left, right in ((path, item), (path.resolve(), item.resolve())):
+                if left == right or (is_directory and left in right.parents):
+                    raise CloneError("A pending local move references this path; resolve it before continuing.")
+
+
 def check_pending_deletions(registry: CloneRegistry, set_id: str, relative: str, source: Path | None = None,
                             *, exclude: str | None = None) -> None:
     """Block work that intersects any member of an unfinished deletion."""
@@ -83,6 +107,15 @@ def check_pending_deletions(registry: CloneRegistry, set_id: str, relative: str,
 def check_pending_renames(registry: CloneRegistry, set_id: str, relative: str, source: Path | None = None) -> None:
     """Reject jobs that would affect a pending rename; recheck inside the write transaction."""
     check_pending_deletions(registry, set_id, relative, source)
+    if source is not None:
+        check_pending_local_moves(registry, source)
+    for member in registry.conn.execute(
+        """SELECT m.relative_path, p.root FROM members m
+           LEFT JOIN mounts p ON p.drive_id=m.drive_id WHERE m.set_id=?""", (set_id,)
+    ):
+        if member["root"]:
+            check_pending_local_moves(registry, Path(member["root"]) / member["relative_path"] / relative,
+                                      is_directory=True)
     if registry.conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='clone_file_renames'"
     ).fetchone() is None:

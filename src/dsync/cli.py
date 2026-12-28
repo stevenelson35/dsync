@@ -10,6 +10,7 @@ from typing import Annotated, Callable
 import typer
 
 from . import inventory
+from . import local_moves
 from . import clone_copy
 from . import clone_delete
 from . import clone_discovery
@@ -35,6 +36,109 @@ def terminal_ui() -> None:
     from .tui import DsyncApp
 
     DsyncApp(Path.home() / ".local" / "share" / "dsync" / "clones.sqlite3").run()
+
+
+def _show_local_move(registry: CloneRegistry, move_id: str) -> sqlite3.Row:
+    move = local_moves.describe_move(registry, move_id)
+    staged, ready, partial = local_moves._names(move["id"])
+    source, destination = Path(move["source_dir"]), Path(move["destination_dir"])
+    typer.echo(f"Local move {move['id']} ({move['status']})")
+    typer.echo(f"  Source: {source / move['name']}\n  Staged source: {source / staged}")
+    typer.echo(f"  Destination: {destination / move['name']}\n  Staged destination: {destination / ready}"
+               f"\n  Partial: {destination / partial}")
+    typer.echo(f"  {move['size']:,} bytes; SHA-256 {move['digest']}")
+    return move
+
+
+@app.command("local-move-list")
+def local_move_list() -> None:
+    """List local cross-filesystem move journals."""
+    registry = _registry()
+    try:
+        for move in local_moves.moves(registry):
+            _show_local_move(registry, move["id"])
+    except (CloneError, sqlite3.Error, OSError) as exc:
+        typer.secho(str(exc), fg="red", err=True)
+        raise typer.Exit(1) from exc
+    finally:
+        registry.close()
+
+
+@app.command("local-move-resume")
+def local_move_resume(move_id: str) -> None:
+    """Review and resume a journaled cross-filesystem move."""
+    registry = _registry()
+    try:
+        with clone_queue.job_lock(registry):
+            move = _show_local_move(registry, move_id)
+            if move["status"] == "completed":
+                typer.echo("Move already completed.")
+                return
+            if move["status"] == "cancelled":
+                raise CloneError("This move was cancelled.")
+            typer.echo("Resuming may remove the original source after verifying the destination. "
+                       "No existing destination will be overwritten.")
+            if not typer.confirm("Resume this move?", default=False):
+                typer.echo("Move unchanged.")
+                return
+            last_report = time.monotonic()
+
+            def progress(message: str) -> None:
+                nonlocal last_report
+                now = time.monotonic()
+                if not message.startswith("Copying or verifying:") or now - last_report >= 5:
+                    typer.echo(message)
+                    last_report = now
+
+            local_moves.finish_move(registry, move["id"], progress=progress)
+            typer.echo("Move completed.")
+    except (CloneError, sqlite3.Error, OSError) as exc:
+        typer.secho(str(exc), fg="red", err=True)
+        raise typer.Exit(1) from exc
+    finally:
+        registry.close()
+
+
+@app.command("local-move-cancel")
+def local_move_cancel(move_id: str) -> None:
+    """Cancel a move when its original source is still verified and unstaged."""
+    registry = _registry()
+    try:
+        with clone_queue.job_lock(registry):
+            move = _show_local_move(registry, move_id)
+            typer.echo("The source remains; any partial, staged destination, or published destination is retained.")
+            if not typer.confirm("Cancel this move without removing any files?", default=False):
+                typer.echo("Move unchanged.")
+                return
+            local_moves.cancel_move(registry, move["id"])
+            typer.echo("Move cancelled; no files were removed.")
+    except (CloneError, sqlite3.Error, OSError) as exc:
+        typer.secho(str(exc), fg="red", err=True)
+        raise typer.Exit(1) from exc
+    finally:
+        registry.close()
+
+
+@app.command("local-move-reconcile")
+def local_move_reconcile(move_id: str) -> None:
+    """Record an inspected missing staged source as resolved."""
+    registry = _registry()
+    try:
+        with clone_queue.job_lock(registry):
+            move = _show_local_move(registry, move_id)
+            typer.echo("A missing staged source may have been removed or moved elsewhere. Inspect both source "
+                       "names and the destination; this records your resolution, not proof of removal.")
+            if typer.prompt("Type RECONCILE to record this move as resolved", default="",
+                            show_default=False) != "RECONCILE":
+                typer.echo("Move unchanged.")
+                return
+            local_moves.reconcile_move(registry, move["id"])
+            typer.echo("Move recorded as resolved; no files were removed.")
+    except (CloneError, sqlite3.Error, OSError) as exc:
+        typer.secho(str(exc), fg="red", err=True)
+        raise typer.Exit(1) from exc
+    finally:
+        registry.close()
 
 
 @clones_app.command("create")

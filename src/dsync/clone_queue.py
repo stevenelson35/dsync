@@ -406,7 +406,8 @@ def _publish_partial(dst, destination_fd: int, name: str, partial_fd: int, parti
 
 def _copy_verified(source: Path, destination_fd: int, name: str, partial_fd: int, partial_name: str,
                    size: int, digest: str,
-                   progress: Callable[[int, int], None] | None) -> None:
+                   progress: Callable[[int, int], None] | None, *,
+                   expected_partial: tuple[int, int] | None = None) -> None:
     try:
         info = os.stat(name, dir_fd=destination_fd, follow_symlinks=False)
     except FileNotFoundError:
@@ -414,6 +415,8 @@ def _copy_verified(source: Path, destination_fd: int, name: str, partial_fd: int
     if info is not None:
         if not stat.S_ISREG(info.st_mode) or info.st_size != size:
             raise CloneError(f"Destination already exists with different contents: {name}")
+        if expected_partial is not None and (info.st_dev, info.st_ino) != expected_partial:
+            raise CloneError(f"Staged destination does not belong to this move: {name}")
         with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW,
                                dir_fd=destination_fd), "rb") as existing:
             before = os.fstat(existing.fileno())
@@ -435,15 +438,20 @@ def _copy_verified(source: Path, destination_fd: int, name: str, partial_fd: int
                 os.unlink(partial_name, dir_fd=partial_fd)
                 os.fsync(partial_fd)
         return
-    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW
+    flags = os.O_RDWR | os.O_NOFOLLOW
+    if expected_partial is None:
+        flags |= os.O_CREAT
     try:
-        source_fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW)
+        source_fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError as exc:
         try:
             partial = os.open(partial_name, os.O_RDWR | os.O_NOFOLLOW, dir_fd=partial_fd)
         except FileNotFoundError:
             raise CloneError(f"Source is unavailable and no complete partial exists: {source}") from exc
         with os.fdopen(partial, "r+b") as dst:
+            info = os.fstat(dst.fileno())
+            if expected_partial is not None and (info.st_dev, info.st_ino) != expected_partial:
+                raise CloneError(f"Partial file does not belong to this move: {partial_name}")
             _publish_partial(dst, destination_fd, name, partial_fd, partial_name, size, digest, progress)
         return
     with os.fdopen(source_fd, "rb") as src:
@@ -452,7 +460,9 @@ def _copy_verified(source: Path, destination_fd: int, name: str, partial_fd: int
             raise CloneError(f"Source file changed: {source}")
         with os.fdopen(os.open(partial_name, flags, 0o600, dir_fd=partial_fd), "r+b") as dst:
             partial_info = os.fstat(dst.fileno())
-            if not stat.S_ISREG(partial_info.st_mode) or partial_info.st_nlink != 1 or partial_info.st_size > size:
+            if (not stat.S_ISREG(partial_info.st_mode) or partial_info.st_nlink != 1 or partial_info.st_size > size
+                    or (expected_partial is not None
+                        and (partial_info.st_dev, partial_info.st_ino) != expected_partial)):
                 raise CloneError(f"Unsafe or invalid partial file: {partial_name}")
             hasher = hashlib.sha256()
             remaining = partial_info.st_size

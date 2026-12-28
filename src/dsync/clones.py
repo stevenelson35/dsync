@@ -113,6 +113,8 @@ class CloneRegistry:
         self.map_drive(root)
         with self.conn:
             self.conn.execute("BEGIN IMMEDIATE")
+            from .clone_conflicts import check_pending_local_moves
+            check_pending_local_moves(self, directory, is_directory=True)
             if self.conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='clone_deletions'"
             ).fetchone() and self.conn.execute(

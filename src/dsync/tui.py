@@ -35,6 +35,7 @@ from .tui_jobs import JobsScreen
 from .tui_local_copy import LocalCopyScreen
 from .tui_local_delete import LocalDeleteScreen
 from .tui_local_move import LocalMoveScreen
+from .tui_local_move_jobs import LocalMoveJobsScreen
 from .tui_members import RemoveMemberScreen
 from .tui_picker import DirectoryPicker
 from .tui_rename_jobs import RenameJobsScreen
@@ -1527,6 +1528,7 @@ class DsyncApp(App):
                     yield Button("Compare", id="compare", compact=True)
                     yield Button("Browse", id="browse", compact=True)
                     yield Button("Jobs", id="jobs", compact=True)
+                    yield Button("Local moves", id="local-move-jobs", compact=True)
                 with Horizontal(id="recovery-actions"):
                     yield Button("Renames", id="rename-jobs", compact=True)
                     yield Button("Copies", id="copy-jobs", compact=True)
@@ -1539,6 +1541,7 @@ class DsyncApp(App):
     def action_refresh_dashboard(self) -> None:
         if self.comparing:
             return
+        self.query_one("#local-move-jobs", Button).disabled = False
         try:
             registry = CloneRegistry(self.registry_path)
         except (sqlite3.Error, OSError) as exc:
@@ -1618,6 +1621,7 @@ class DsyncApp(App):
         self.query_one("#rename-jobs", Button).disabled = self.comparing
         self.query_one("#copy-jobs", Button).disabled = self.comparing
         self.query_one("#deletion-jobs", Button).disabled = self.comparing
+        self.query_one("#local-move-jobs", Button).disabled = self.comparing
 
     @on(OptionList.OptionHighlighted, "#sets")
     def selected_set(self, event: OptionList.OptionHighlighted) -> None:
@@ -1708,6 +1712,10 @@ class DsyncApp(App):
             self.push_screen(DeletionJobsScreen(self.registry_path, self.selected_name),
                              lambda _: self.action_refresh_dashboard())
 
+    @on(Button.Pressed, "#local-move-jobs")
+    def show_local_move_jobs(self) -> None:
+        self.push_screen(LocalMoveJobsScreen(self.registry_path), lambda _: self.action_refresh_dashboard())
+
     @on(Button.Pressed, "#compare")
     def compare(self) -> None:
         if self.selected_name is not None:
@@ -1721,6 +1729,7 @@ class DsyncApp(App):
             self.query_one("#rename-jobs", Button).disabled = True
             self.query_one("#copy-jobs", Button).disabled = True
             self.query_one("#deletion-jobs", Button).disabled = True
+            self.query_one("#local-move-jobs", Button).disabled = True
             self.query_one("#sets", OptionList).disabled = True
             self.query_one("#scan-status", Static).update(f"Scanning {self.selected_name}...")
             self._compare(self.selected_name)

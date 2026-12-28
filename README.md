@@ -196,9 +196,25 @@ reported paths before retrying. Clone paths and other protected paths cannot be 
 
 For paths outside clone sets, **Local move to other pane** previews and moves one file or directory
 to the directory open in the other pane. It never overwrites a destination and does not create clone
-jobs. The source and destination must be on the same filesystem; cross-filesystem moves are not
-supported. Clone members, active registry files, symlinks, and conflicting pending copy sources
-remain protected. A failure after the move may require checking both paths.
+jobs. Same-filesystem moves use an atomic rename. Across filesystems, one regular file at a time
+is copied and verified before its source is removed; cross-filesystem directory moves are not
+supported. Clone members, active registry files, symlinks, and conflicting pending jobs remain
+protected. A failure after a same-filesystem move may require checking both paths.
+
+Cross-filesystem file moves are journaled in the local registry before copying or removal starts.
+They retain the source until a verified destination is published and rechecked, and use exclusive
+hidden staging names. Ordinary permission bits and modification time are preserved when supported;
+ownership, ACLs, extended attributes, and other metadata are not guaranteed. During a move,
+**Pause** requests a stop at a safe checkpoint. On the dashboard, **Local moves** lists journaled
+moves and provides separately confirmed resume, pause, cancellation, and reconciliation. The CLI
+offers `dsync local-move-list`, `local-move-resume ID`, `local-move-cancel ID`, and
+`local-move-reconcile ID`. Cancellation retains the verified original source and any partial or
+published destination; it is refused if the source has been staged. If interruption leaves a
+missing staged source, inspect both source names and the destination before reconciling; this
+records a resolution, not proof of removal. A crash during partial-file creation can leave a
+partial that must be inspected; cancel the job before manually handling it. A changed directory
+identity or remount prevents automatic resumption. Do not copy the live registry between
+computers or change files and mounts while a move is running.
 
 To move several unrelated entries, select each in one pane and use **Mark**, then choose
 **Move marked** to review their exact paths in the other pane. Marks survive pagination and

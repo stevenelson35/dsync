@@ -16,7 +16,7 @@ from textual.screen import ModalScreen
 from textual.widgets import Button, Input, Static
 from textual.worker import get_current_worker
 
-from . import clone_copy, clone_queue
+from . import clone_conflicts, clone_copy, clone_queue
 from .clones import CloneError, CloneRegistry, _check_registry_path
 from .inventory import InventoryError, marker
 from .safe_fs import rename_noreplace
@@ -123,8 +123,10 @@ def _intersects(left: Path, right: Path) -> bool:
     return left == right or left in right.parents or right in left.parents
 
 
-def _check_local_rename(registry: CloneRegistry, source: Path, is_directory: bool) -> None:
+def _check_local_rename(registry: CloneRegistry, source: Path, is_directory: bool, *,
+                        exclude_move: str | None = None) -> None:
     _check_registry_path(registry, source, is_directory)
+    clone_conflicts.check_pending_local_moves(registry, source, is_directory=is_directory, exclude=exclude_move)
     rows = registry.conn.execute(
         """SELECT m.drive_id, m.relative_path, p.root FROM members m
            LEFT JOIN mounts p ON p.drive_id=m.drive_id"""
