@@ -167,36 +167,71 @@ class CloneRegistry:
         references = []
         if "clone_jobs" in tables and self.conn.execute(
             """SELECT 1 FROM clone_jobs j WHERE j.set_id=? AND
-               ((j.source_drive=? AND j.source_member=?) OR EXISTS
-                (SELECT 1 FROM clone_job_targets t WHERE t.job_id=j.id AND t.drive_id=? AND t.member_path=?))
-               LIMIT 1""", (set_id, drive_id, relative_path, drive_id, relative_path)
+               (
+                 ((j.source_drive=? AND j.source_member=?)
+                  AND EXISTS (
+                    SELECT 1 FROM clone_job_targets t
+                    WHERE t.job_id=j.id AND t.status='pending'
+                    AND NOT EXISTS (
+                      SELECT 1 FROM clone_job_cancellations c WHERE c.job_id=j.id
+                    )
+                  ))
+                 OR EXISTS (
+                   SELECT 1 FROM clone_job_targets t
+                   WHERE t.job_id=j.id AND t.drive_id=? AND t.member_path=? AND t.status='pending'
+                   AND NOT EXISTS (
+                     SELECT 1 FROM clone_job_cancellations c WHERE c.job_id=j.id
+                   )
+                 )
+               ) LIMIT 1""",
+            (set_id, drive_id, relative_path, drive_id, relative_path),
         ).fetchone():
             references.append("propagation")
         if "clone_copies" in tables and self.conn.execute(
             """SELECT 1 FROM clone_copies WHERE set_id=? AND
-               (status='pending' OR (drive_id=? AND member_path=?)) LIMIT 1""",
+               status='pending' AND drive_id=? AND member_path=? LIMIT 1""",
             (set_id, drive_id, relative_path),
         ).fetchone():
             references.append("copy")
         if "clone_file_renames" in tables and self.conn.execute(
-            """SELECT 1 FROM clone_file_renames r WHERE r.set_id=? AND
-               (r.status='local_pending' OR (r.source_drive=? AND r.source_member=?) OR EXISTS
-                (SELECT 1 FROM clone_file_rename_targets t
-                 WHERE t.rename_id=r.id AND t.drive_id=? AND t.member_path=?)) LIMIT 1""",
-            (set_id, drive_id, relative_path, drive_id, relative_path),
+            """SELECT 1 FROM clone_file_renames r WHERE r.set_id=? AND (
+               (r.status='local_pending' AND r.source_drive=? AND r.source_member=?)
+               OR EXISTS (
+                 SELECT 1 FROM clone_file_rename_targets t
+                 WHERE t.rename_id=r.id AND t.status='pending'
+                 AND (t.drive_id=? AND t.member_path=?)
+               )
+               OR (r.status='local_pending' AND r.source_drive=? AND r.source_member=?)
+               OR (r.status='queued' AND r.source_drive=? AND r.source_member=? AND EXISTS (
+                 SELECT 1 FROM clone_file_rename_targets t
+                 WHERE t.rename_id=r.id AND t.status='pending'
+               ))
+               ) LIMIT 1""",
+            (set_id, drive_id, relative_path, drive_id, relative_path,
+             drive_id, relative_path, drive_id, relative_path),
         ).fetchone():
             references.append("rename/move")
         if "clone_directory_renames" in tables and self.conn.execute(
-            """SELECT 1 FROM clone_directory_renames r WHERE r.set_id=? AND
-               ((r.source_drive=? AND r.source_member=?) OR EXISTS
-                (SELECT 1 FROM clone_directory_rename_targets t
-                 WHERE t.rename_id=r.id AND t.drive_id=? AND t.member_path=?)) LIMIT 1""",
-            (set_id, drive_id, relative_path, drive_id, relative_path),
+            """SELECT 1 FROM clone_directory_renames r WHERE r.set_id=? AND (
+               (r.status='local_pending' AND r.source_drive=? AND r.source_member=?)
+               OR EXISTS (
+                 SELECT 1 FROM clone_directory_rename_targets t
+                 WHERE t.rename_id=r.id AND t.status='pending'
+                 AND t.drive_id=? AND t.member_path=?
+               )
+               OR (r.status='queued' AND r.source_drive=? AND r.source_member=? AND EXISTS (
+                 SELECT 1 FROM clone_directory_rename_targets t
+                 WHERE t.rename_id=r.id AND t.status='pending'
+               ))
+               ) LIMIT 1""",
+            (set_id, drive_id, relative_path, drive_id, relative_path,
+             drive_id, relative_path),
         ).fetchone():
             references.append("directory rename/move")
         if "clone_deletions" in tables and self.conn.execute(
             """SELECT 1 FROM clone_deletions d JOIN clone_deletion_targets t ON t.deletion_id=d.id
-               WHERE d.set_id=? AND t.drive_id=? AND t.member_path=? LIMIT 1""",
+               WHERE d.set_id=? AND t.drive_id=? AND t.member_path=? AND t.status!='completed'
+               LIMIT 1""",
             (set_id, drive_id, relative_path),
         ).fetchone():
             references.append("deletion")
@@ -227,6 +262,104 @@ class CloneRegistry:
                     "DELETE FROM clone_entries WHERE set_id=? AND drive_id=? AND member_path=?",
                     (set_id, drive_id, relative_path),
                 )
+            tables = {row["name"] for row in self.conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )}
+            if "clone_job_targets" in tables:
+                self.conn.execute(
+                    "DELETE FROM clone_job_targets WHERE drive_id=? AND member_path=? AND EXISTS "
+                    "(SELECT 1 FROM clone_jobs j WHERE j.id=clone_job_targets.job_id AND j.set_id=?)",
+                    (drive_id, relative_path, set_id),
+                )
+                orphan_jobs = self.conn.execute(
+                    """SELECT j.id FROM clone_jobs j WHERE j.set_id=? AND NOT EXISTS
+                       (SELECT 1 FROM clone_job_targets t WHERE t.job_id=j.id)""",
+                    (set_id,),
+                ).fetchall()
+                for job in orphan_jobs:
+                    if "clone_job_cancellations" in tables:
+                        self.conn.execute(
+                            "DELETE FROM clone_job_cancellations WHERE job_id=?", (job["id"],)
+                        )
+                    self.conn.execute("DELETE FROM clone_jobs WHERE id=?", (job["id"],))
+                if "clone_jobs" in tables:
+                    self.conn.execute(
+                        """DELETE FROM clone_jobs WHERE set_id=? AND source_drive=? AND source_member=?""",
+                        (set_id, drive_id, relative_path),
+                    )
+                    remaining = self.conn.execute(
+                        """SELECT j.id FROM clone_jobs j WHERE j.set_id=?""", (set_id,)
+                    ).fetchall()
+                    for job in remaining:
+                        if not self.conn.execute(
+                            "SELECT 1 FROM clone_job_targets WHERE job_id=?", (job["id"],)
+                        ).fetchone():
+                            if "clone_job_cancellations" in tables:
+                                self.conn.execute(
+                                    "DELETE FROM clone_job_cancellations WHERE job_id=?", (job["id"],)
+                                )
+                            self.conn.execute("DELETE FROM clone_jobs WHERE id=?", (job["id"],))
+            if "clone_copies" in tables:
+                copy_ids = [row["id"] for row in self.conn.execute(
+                    "SELECT id FROM clone_copies WHERE set_id=? AND drive_id=? AND member_path=?",
+                    (set_id, drive_id, relative_path),
+                ).fetchall()]
+                for copy_id in copy_ids:
+                    self.conn.execute("DELETE FROM clone_copies WHERE id=?", (copy_id,))
+                    self.conn.execute("DELETE FROM clone_job_targets WHERE job_id=?", (copy_id,))
+                    self.conn.execute("DELETE FROM clone_job_cancellations WHERE job_id=?", (copy_id,))
+                    self.conn.execute("DELETE FROM clone_jobs WHERE id=?", (copy_id,))
+            if "clone_file_rename_targets" in tables:
+                self.conn.execute(
+                    "DELETE FROM clone_file_rename_targets WHERE drive_id=? AND member_path=?",
+                    (drive_id, relative_path),
+                )
+                for row in self.conn.execute(
+                    """SELECT r.id FROM clone_file_renames r WHERE r.set_id=? AND
+                       r.source_drive=? AND r.source_member=?""",
+                    (set_id, drive_id, relative_path),
+                ).fetchall():
+                    self.conn.execute("DELETE FROM clone_file_rename_targets WHERE rename_id=?", (row["id"],))
+                    self.conn.execute("DELETE FROM clone_file_renames WHERE id=?", (row["id"],))
+                for row in self.conn.execute(
+                    """SELECT r.id FROM clone_file_renames r WHERE r.set_id=? AND NOT EXISTS
+                       (SELECT 1 FROM clone_file_rename_targets t WHERE t.rename_id=r.id)""",
+                    (set_id,),
+                ).fetchall():
+                    self.conn.execute("DELETE FROM clone_file_renames WHERE id=?", (row["id"],))
+            if "clone_directory_rename_targets" in tables:
+                self.conn.execute(
+                    "DELETE FROM clone_directory_rename_targets WHERE drive_id=? AND member_path=?",
+                    (drive_id, relative_path),
+                )
+                for row in self.conn.execute(
+                    """SELECT r.id FROM clone_directory_renames r WHERE r.set_id=? AND
+                       r.source_drive=? AND r.source_member=?""",
+                    (set_id, drive_id, relative_path),
+                ).fetchall():
+                    self.conn.execute(
+                        "DELETE FROM clone_directory_rename_targets WHERE rename_id=?", (row["id"],)
+                    )
+                    self.conn.execute("DELETE FROM clone_directory_renames WHERE id=?", (row["id"],))
+                for row in self.conn.execute(
+                    """SELECT r.id FROM clone_directory_renames r WHERE r.set_id=? AND NOT EXISTS
+                       (SELECT 1 FROM clone_directory_rename_targets t WHERE t.rename_id=r.id)""",
+                    (set_id,),
+                ).fetchall():
+                    self.conn.execute("DELETE FROM clone_directory_renames WHERE id=?", (row["id"],))
+            if "clone_deletion_targets" in tables:
+                self.conn.execute(
+                    "DELETE FROM clone_deletion_targets WHERE drive_id=? AND member_path=?",
+                    (drive_id, relative_path),
+                )
+                for row in self.conn.execute(
+                    """SELECT d.id FROM clone_deletions d JOIN clone_sets s ON s.id=d.set_id
+                       WHERE d.set_id=? AND NOT EXISTS
+                       (SELECT 1 FROM clone_deletion_targets t WHERE t.deletion_id=d.id)""",
+                    (set_id,),
+                ).fetchall():
+                    self.conn.execute("DELETE FROM clone_deletion_cancellations WHERE deletion_id=?", (row["id"],))
+                    self.conn.execute("DELETE FROM clone_deletions WHERE id=?", (row["id"],))
             self.conn.execute(
                 "DELETE FROM members WHERE set_id=? AND drive_id=? AND relative_path=?",
                 (set_id, drive_id, relative_path),

@@ -137,9 +137,9 @@ Adding a member records its directory; it does not scan or copy files or add the
 jobs. Use **Remove member** in the dashboard or `uv run dsync clones remove Photos 2` (using the
 number from `clones list`) to review and confirm a records-only removal, even when the drive is
 offline. The member's files are never deleted; its cached comparison entries are removed. Compare
-again after changing membership. Removal currently refuses members referenced by propagation,
-copy, or rename/move history, and refuses while an unfinished copy or local rename in the set could
-depend on the membership. It does not discard or cancel jobs.
+again after changing membership. Removal refuses members with unfinished, pending, staged, or
+local-pending job work. Fully completed or cancelled references are pruned from local history;
+it does not discard or cancel active jobs or change member files.
 
 Membership changes are local to the registry: update other computers separately. Old clone-set
 exports and exports from a differently configured registry are rejected rather than updating an

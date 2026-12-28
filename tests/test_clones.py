@@ -96,8 +96,8 @@ def test_remove_member_rolls_back_index_and_rechecks_preview(tmp_path, registere
     registry.close()
 
 
-@pytest.mark.parametrize("kind", ["propagation-pending", "propagation-completed", "propagation-cancelled",
-                                  "copy-pending", "copy-queued", "rename-pending", "rename-queued"])
+@pytest.mark.parametrize("kind", ["propagation-pending", "copy-pending", "copy-queued",
+                                  "rename-pending", "rename-queued"])
 def test_remove_member_refuses_history_and_unfinished_jobs(tmp_path, registered_roots, kind):
     a, b = registered_roots
     registry = CloneRegistry(tmp_path / "state.sqlite3")
@@ -121,10 +121,32 @@ def test_remove_member_refuses_history_and_unfinished_jobs(tmp_path, registered_
         rename = clone_rename.start_file_rename(registry, "Photos", 1, "old.txt", "new.txt")
         if kind == "rename-queued":
             clone_rename.finish_file_rename(registry, rename)
-    target = registry.members("Photos")[1]
+    members = registry.members("Photos")
+    target = members[0] if kind == "copy-pending" else members[1]
     with pytest.raises(CloneError, match="prevents removal"):
         registry.remove_member("Photos", target["drive_id"], target["relative_path"])
     assert len(registry.members("Photos")) == 2
+    registry.close()
+
+
+@pytest.mark.parametrize("resolved", ["completed", "cancelled"])
+def test_remove_member_allows_resolved_job_history(tmp_path, registered_roots, resolved):
+    a, b = registered_roots
+    registry = CloneRegistry(tmp_path / "state.sqlite3")
+    registry.create("Photos")
+    for root in (a, b):
+        (root / "photos").mkdir(exist_ok=True)
+        (root / "photos" / "old.txt").write_text("data")
+        registry.add_member("Photos", root, root / "photos")
+    job = clone_queue.add_file(registry, "Photos", 1, "old.txt")
+    if resolved == "completed":
+        assert clone_queue.apply_job(registry, job) == 0
+    else:
+        clone_queue.cancel_job(registry, job)
+    target = registry.members("Photos")[1]
+    registry.remove_member("Photos", target["drive_id"], target["relative_path"])
+    assert len(registry.members("Photos")) == 1
+    assert clone_queue.jobs(registry) == []
     registry.close()
 
 
