@@ -19,6 +19,7 @@ from . import clone_queue
 from .clone_compare import Comparison, _member_path, compare_set
 from .clones import CloneError, CloneRegistry
 from .inventory import InventoryError
+from .tui_jobs import JobsScreen
 
 
 class DirectoryPane(Vertical):
@@ -524,7 +525,7 @@ class DifferenceScreen(Screen):
     @on(Button.Pressed, "#difference-back")
     def action_back(self) -> None:
         if not self.queueing:
-            self.app.pop_screen()
+            self.dismiss(None)
 
 
 class ScanCancelled(Exception):
@@ -541,8 +542,8 @@ class DsyncApp(App):
     #sets { height: 1fr; }
     #details { height: 1fr; overflow-y: auto; }
     #scan-status { height: auto; max-height: 8; overflow-y: auto; }
-    #actions { height: auto; }
-    #actions Button { min-width: 1; margin-right: 1; }
+    #actions, #operation-actions { height: auto; }
+    #actions Button, #operation-actions Button { min-width: 1; margin-right: 1; }
     #browser-title, .pane-title { height: 1; text-style: bold; }
     #browser-panes { height: 1fr; }
     .directory-pane { width: 1fr; border: solid $primary; padding: 0 1; }
@@ -589,8 +590,10 @@ class DsyncApp(App):
                 with Horizontal(id="actions"):
                     yield Button("New set", id="new-set", compact=True)
                     yield Button("Add member", id="add-member", compact=True)
+                with Horizontal(id="operation-actions"):
                     yield Button("Compare", id="compare", compact=True)
                     yield Button("Browse", id="browse", compact=True)
+                    yield Button("Jobs", id="jobs", compact=True)
         yield Footer()
 
     def on_mount(self) -> None:
@@ -605,6 +608,7 @@ class DsyncApp(App):
             self.query_one("#details", Static).update(Text(f"Cannot open clone registry: {exc}"))
             self.query_one("#compare", Button).disabled = True
             self.query_one("#add-member", Button).disabled = True
+            self.query_one("#jobs", Button).disabled = True
             return
         try:
             self.set_names = [row["name"] for row in registry.sets()]
@@ -622,10 +626,12 @@ class DsyncApp(App):
                 )
                 self.query_one("#compare", Button).disabled = True
                 self.query_one("#add-member", Button).disabled = True
+                self.query_one("#jobs", Button).disabled = True
         except (CloneError, sqlite3.Error, OSError) as exc:
             self.query_one("#details", Static).update(Text(f"Cannot load clone sets: {exc}"))
             self.query_one("#compare", Button).disabled = True
             self.query_one("#add-member", Button).disabled = True
+            self.query_one("#jobs", Button).disabled = True
         finally:
             registry.close()
 
@@ -652,6 +658,7 @@ class DsyncApp(App):
         self.query_one("#details", Static).update(details)
         self.query_one("#add-member", Button).disabled = self.comparing
         self.query_one("#compare", Button).disabled = self.comparing or len(members) < 2
+        self.query_one("#jobs", Button).disabled = self.comparing
 
     @on(OptionList.OptionHighlighted, "#sets")
     def selected_set(self, event: OptionList.OptionHighlighted) -> None:
@@ -663,6 +670,7 @@ class DsyncApp(App):
             self.query_one("#details", Static).update(Text(f"Cannot open clone registry: {exc}"))
             self.query_one("#compare", Button).disabled = True
             self.query_one("#add-member", Button).disabled = True
+            self.query_one("#jobs", Button).disabled = True
             return
         try:
             self._show_set(registry, self.set_names[event.option_index])
@@ -670,6 +678,7 @@ class DsyncApp(App):
             self.query_one("#details", Static).update(Text(f"Cannot load clone set: {exc}"))
             self.query_one("#compare", Button).disabled = True
             self.query_one("#add-member", Button).disabled = True
+            self.query_one("#jobs", Button).disabled = True
         finally:
             registry.close()
 
@@ -692,6 +701,12 @@ class DsyncApp(App):
             self.push_screen(AddMemberScreen(self.registry_path, self.selected_name),
                              lambda added: self.action_refresh_dashboard() if added else None)
 
+    @on(Button.Pressed, "#jobs")
+    def show_jobs(self) -> None:
+        if self.selected_name is not None:
+            self.push_screen(JobsScreen(self.registry_path, self.selected_name),
+                             lambda _: self.action_refresh_dashboard())
+
     @on(Button.Pressed, "#compare")
     def compare(self) -> None:
         if self.selected_name is not None:
@@ -700,6 +715,7 @@ class DsyncApp(App):
             self.query_one("#browse", Button).disabled = True
             self.query_one("#new-set", Button).disabled = True
             self.query_one("#add-member", Button).disabled = True
+            self.query_one("#jobs", Button).disabled = True
             self.query_one("#sets", OptionList).disabled = True
             self.query_one("#scan-status", Static).update(f"Scanning {self.selected_name}...")
             self._compare(self.selected_name)

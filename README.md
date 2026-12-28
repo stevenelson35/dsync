@@ -139,8 +139,10 @@ previously registered roots and their directories. Select a set to compare it or
 read-only file browser. Comparison scans and updates the local comparison index; it does not change
 the files being compared. For a differing regular file, select a member's version and queue it for
 propagation. Queueing asks for confirmation and rechecks the selected source; it does not copy files.
-Review and apply the resulting job with `dsync clones queue-apply <job-id>`. Conflicting destinations
-are not overwritten. Directory differences cannot be queued this way.
+Select **Jobs** on the dashboard to review and apply jobs, or use
+`dsync clones queue-apply <job-id>`. Applying requires a separate confirmation showing the source
+and pending targets. Conflicting destinations are not overwritten; offline targets remain pending.
+Interrupted jobs can be retried. Directory differences cannot be queued this way.
 
 The browser does not yet move, rename, delete, or copy files; use the CLI for supported operations.
 Press Escape in the browser or comparison results to return to the dashboard.

@@ -1,0 +1,201 @@
+import asyncio
+
+import pytest
+from textual.widgets import Static
+
+from dsync import clone_queue
+from dsync.clones import CloneRegistry
+from dsync.inventory import initialize
+from dsync.tui import DsyncApp
+from dsync.tui_jobs import ConfirmApplyScreen, JobsScreen
+
+
+@pytest.fixture
+def queued_job(tmp_path):
+    registry_path = tmp_path / "state.sqlite3"
+    registry = CloneRegistry(registry_path)
+    registry.create("Photos")
+    roots = [tmp_path / name for name in ("a", "b", "c")]
+    for root in roots:
+        root.mkdir()
+        initialize(root, root.name)
+        registry.add_member("Photos", root, root)
+    (roots[0] / "file.jpg").write_bytes(b"photo data")
+    job_id = clone_queue.add_file(registry, "Photos", 1, "file.jpg")
+    registry.close()
+    return registry_path, roots, job_id
+
+
+async def open_jobs(app, pilot):
+    await pilot.click("#jobs")
+    await app.workers.wait_for_complete()
+    await pilot.pause()
+    await app.workers.wait_for_complete()
+    await pilot.pause()
+    assert isinstance(app.screen, JobsScreen)
+    assert app.screen.preview is not None
+
+
+async def confirm_apply(app, pilot):
+    await pilot.click("#job-apply")
+    assert isinstance(app.screen, ConfirmApplyScreen)
+    await pilot.click("#confirm-apply")
+    await app.workers.wait_for_complete()
+    await pilot.pause()
+    await app.workers.wait_for_complete()
+    await pilot.pause()
+
+
+def test_jobs_preview_confirm_and_resume_offline_target(queued_job, tmp_path):
+    registry_path, roots, job_id = queued_job
+    roots[2].rename(tmp_path / "offline")
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await open_jobs(app, pilot)
+            await pilot.click("#job-apply")
+            assert isinstance(app.screen, ConfirmApplyScreen)
+            assert app.screen.preview.job_id == job_id
+            assert [target.name for target in app.screen.preview.targets] == ["b", "c"]
+            await pilot.press("escape")
+            assert not (roots[1] / "file.jpg").exists()
+            await pilot.pause(0.25)
+            await confirm_apply(app, pilot)
+            assert (roots[1] / "file.jpg").read_bytes() == b"photo data"
+            assert "1 target(s) remain pending" in str(app.screen.query_one("#job-status", Static).content)
+            (tmp_path / "offline").rename(roots[2])
+            await pilot.pause(0.25)
+            await confirm_apply(app, pilot)
+            assert (roots[2] / "file.jpg").read_bytes() == b"photo data"
+            assert "All queued targets verified" in str(app.screen.query_one("#job-status", Static).content)
+            assert app.screen.query_one("#job-apply").disabled
+            await pilot.press("escape")
+            await pilot.pause()
+            assert "0 propagation job(s) pending" in str(app.query_one("#details", Static).content)
+
+    asyncio.run(exercise())
+    registry = CloneRegistry(registry_path)
+    assert all(row["status"] == "completed" for row in clone_queue.targets(registry, job_id))
+    registry.close()
+
+
+def test_jobs_apply_reports_conflict_without_overwriting(queued_job):
+    registry_path, roots, job_id = queued_job
+    (roots[1] / "file.jpg").write_bytes(b"keep")
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await open_jobs(app, pilot)
+            await confirm_apply(app, pilot)
+            assert "different contents" in str(app.screen.query_one("#job-status", Static).content)
+            assert (roots[1] / "file.jpg").read_bytes() == b"keep"
+            assert not (roots[2] / "file.jpg").exists()
+
+    asyncio.run(exercise())
+    registry = CloneRegistry(registry_path)
+    assert all(row["status"] == "pending" for row in clone_queue.targets(registry, job_id))
+    registry.close()
+
+
+def test_jobs_apply_refuses_mapping_changed_after_confirmation_preview(queued_job, tmp_path):
+    registry_path, roots, job_id = queued_job
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(80, 24)) as pilot:
+            await open_jobs(app, pilot)
+            await pilot.click("#job-apply")
+            assert isinstance(app.screen, ConfirmApplyScreen)
+            moved = tmp_path / "moved-b"
+            roots[1].rename(moved)
+            registry = CloneRegistry(registry_path)
+            registry.map_drive(moved)
+            registry.close()
+            await pilot.click("#confirm-apply")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            assert "mappings changed since preview" in str(app.screen.query_one("#job-status", Static).content)
+            assert not (moved / "file.jpg").exists()
+            assert not (roots[2] / "file.jpg").exists()
+
+    asyncio.run(exercise())
+    registry = CloneRegistry(registry_path)
+    assert all(row["status"] == "pending" for row in clone_queue.targets(registry, job_id))
+    registry.close()
+
+
+def test_jobs_resume_after_copy_published_before_completion(queued_job, monkeypatch):
+    registry_path, roots, job_id = queued_job
+    copy_verified = clone_queue._copy_verified
+    interrupted = False
+
+    def interrupt(*args, **kwargs):
+        nonlocal interrupted
+        copy_verified(*args, **kwargs)
+        if not interrupted:
+            interrupted = True
+            raise OSError("simulated interruption")
+
+    monkeypatch.setattr(clone_queue, "_copy_verified", interrupt)
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await open_jobs(app, pilot)
+            await confirm_apply(app, pilot)
+            assert "simulated interruption" in str(app.screen.query_one("#job-status", Static).content)
+            assert (roots[1] / "file.jpg").read_bytes() == b"photo data"
+            registry = CloneRegistry(registry_path)
+            assert all(row["status"] == "pending" for row in clone_queue.targets(registry, job_id))
+            registry.close()
+            monkeypatch.setattr(clone_queue, "_copy_verified", copy_verified)
+            await pilot.pause(0.25)
+            await confirm_apply(app, pilot)
+            assert "All queued targets verified" in str(app.screen.query_one("#job-status", Static).content)
+            assert (roots[2] / "file.jpg").read_bytes() == b"photo data"
+
+    asyncio.run(exercise())
+
+
+def test_jobs_screen_reports_missing_target_members(queued_job):
+    registry_path, _, job_id = queued_job
+    registry = CloneRegistry(registry_path)
+    target = clone_queue.targets(registry, job_id)[0]
+    with registry.conn:
+        registry.conn.execute("DELETE FROM members WHERE drive_id=?", (target["drive_id"],))
+    registry.close()
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.click("#jobs")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            assert "target is no longer" in str(app.screen.query_one("#job-details", Static).content)
+            assert app.screen.query_one("#job-apply").disabled
+
+    asyncio.run(exercise())
+
+
+def test_jobs_screen_reports_missing_source_member(queued_job):
+    registry_path, _, job_id = queued_job
+    registry = CloneRegistry(registry_path)
+    source_id = clone_queue.describe_job(registry, job_id)["source_drive"]
+    with registry.conn:
+        registry.conn.execute("DELETE FROM members WHERE drive_id=?", (source_id,))
+    registry.close()
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.click("#jobs")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert "missing source members or targets" in str(app.screen.query_one("#job-details", Static).content)
+            assert app.screen.query_one("#job-apply").disabled
+
+    asyncio.run(exercise())
