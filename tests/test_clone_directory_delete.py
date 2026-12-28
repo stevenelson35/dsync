@@ -1,4 +1,5 @@
 import os
+import json
 import shutil
 
 import pytest
@@ -194,4 +195,119 @@ def test_directory_delete_cli_requires_queue_and_apply_confirmations(
     applied = runner.invoke(app, ["clones", "directory-delete-apply", job], input="DELETE\n")
     assert applied.exit_code == 0, applied.output
     assert all(not (root / name).exists() for root in roots)
+
+
+def test_portable_directory_deletion_import_starts_targets_pending(
+    directory_deletion_environment, tmp_path
+):
+    registry, roots, name = directory_deletion_environment
+    job = clone_directory_delete.queue_directory_deletion(registry, "Photos", 1, name)
+    set_export, job_export = tmp_path / "sets.json", tmp_path / "directory-deletion.json"
+    registry.export_file(set_export)
+    clone_directory_delete.export_directory_deletion(registry, job, job_export)
+    remote = CloneRegistry(tmp_path / "remote.sqlite3")
+    try:
+        remote.import_file(set_export)
+        for root in roots:
+            remote.map_drive(root)
+        assert clone_directory_delete.import_directory_deletion(remote, job_export) == job
+        assert [target["status"] for target in
+                clone_directory_delete.directory_deletion_targets(remote, job)] == ["pending"] * 3
+        assert clone_directory_delete.apply_directory_deletion(remote, job) == 0
+        assert [target["status"] for target in
+                clone_directory_delete.directory_deletion_targets(remote, job)] == ["completed"] * 3
+        assert clone_directory_delete.import_directory_deletion(remote, job_export) == job
+        assert [target["status"] for target in
+                clone_directory_delete.directory_deletion_targets(remote, job)] == ["completed"] * 3
+        assert all(not (root / name).exists() for root in roots)
+    finally:
+        remote.close()
+
+
+def test_portable_directory_cancellation_requires_acceptance_and_safe_staging(
+    directory_deletion_environment, tmp_path
+):
+    registry, roots, name = directory_deletion_environment
+    job = clone_directory_delete.queue_directory_deletion(registry, "Photos", 1, name)
+    set_export = tmp_path / "sets.json"
+    active_export, cancelled_export = tmp_path / "active.json", tmp_path / "cancelled.json"
+    registry.export_file(set_export)
+    clone_directory_delete.export_directory_deletion(registry, job, active_export)
+    remote = CloneRegistry(tmp_path / "remote.sqlite3")
+    try:
+        remote.import_file(set_export)
+        for root in roots:
+            remote.map_drive(root)
+        clone_directory_delete.import_directory_deletion(remote, active_export)
+        clone_directory_delete.cancel_directory_deletion(registry, job)
+        clone_directory_delete.export_directory_deletion(registry, job, cancelled_export)
+        with pytest.raises(CloneError, match="explicitly accept"):
+            clone_directory_delete.import_directory_deletion(remote, cancelled_export)
+        stage = clone_directory_delete.describe_directory_deletion(remote, job)["staging_path"]
+        (roots[0] / stage).mkdir()
+        with pytest.raises(CloneError, match="staging directory exists"):
+            clone_directory_delete.import_directory_deletion(
+                remote, cancelled_export, accept_cancellation=True
+            )
+        assert not clone_directory_delete.describe_directory_deletion(remote, job)["cancelled"]
+        (roots[0] / stage).rmdir()
+        clone_directory_delete.import_directory_deletion(
+            remote, cancelled_export, accept_cancellation=True
+        )
+        assert clone_directory_delete.describe_directory_deletion(remote, job)["cancelled"]
+        with pytest.raises(CloneError, match="stale active export"):
+            clone_directory_delete.import_directory_deletion(remote, active_export)
+        assert all((root / name).exists() for root in roots)
+    finally:
+        remote.close()
+
+
+def test_portable_directory_deletion_rejects_invalid_manifest_and_paths(
+    directory_deletion_environment, tmp_path
+):
+    registry, roots, name = directory_deletion_environment
+    job = clone_directory_delete.queue_directory_deletion(registry, "Photos", 1, name)
+    job_export = tmp_path / "directory-deletion.json"
+    clone_directory_delete.export_directory_deletion(registry, job, job_export)
+    data = json.loads(job_export.read_text())
+    data["directory_deletion"]["staging_path"] = "different"
+    job_export.write_text(json.dumps(data))
+    with pytest.raises(CloneError, match="Invalid quarantine, original, or staging"):
+        clone_directory_delete.import_directory_deletion(registry, job_export)
+    data["directory_deletion"]["staging_path"] = f"{name}/nested"
+    data["directory_deletion"]["manifest"] = '[\"file\",\"../unsafe\",0,\"' + "0" * 64 + '\"]\n'
+    import hashlib
+
+    data["directory_deletion"]["digest"] = hashlib.sha256(
+        data["directory_deletion"]["manifest"].encode()
+    ).hexdigest()
+    job_export.write_text(json.dumps(data))
+    with pytest.raises(CloneError, match="Unsafe file path"):
+        clone_directory_delete.import_directory_deletion(registry, job_export)
+    assert all((root / name).exists() for root in roots)
+
+
+def test_directory_deletion_export_import_cli(directory_deletion_environment, tmp_path, monkeypatch):
+    registry, roots, name = directory_deletion_environment
+    job = clone_directory_delete.queue_directory_deletion(registry, "Photos", 1, name)
+    set_export, job_export = tmp_path / "sets.json", tmp_path / "directory-delete.json"
+    registry.export_file(set_export)
+    monkeypatch.setattr("dsync.cli._registry", lambda: CloneRegistry(tmp_path / "state.sqlite3"))
+    runner = CliRunner()
+    exported = runner.invoke(
+        app, ["clones", "directory-delete-export", job, str(job_export)]
+    )
+    assert exported.exit_code == 0, exported.output
+    remote = CloneRegistry(tmp_path / "remote.sqlite3")
+    remote.import_file(set_export)
+    for root in roots:
+        remote.map_drive(root)
+    remote.close()
+    monkeypatch.setattr("dsync.cli._registry", lambda: CloneRegistry(tmp_path / "remote.sqlite3"))
+    imported = runner.invoke(
+        app, ["clones", "directory-delete-import", str(job_export)]
+    )
+    assert imported.exit_code == 0, imported.output
+    assert "no files were deleted" in imported.output
+    assert all((root / name).exists() for root in roots)
 

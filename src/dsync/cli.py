@@ -1078,6 +1078,45 @@ def clones_directory_delete_reconcile(deletion_id: str, target_id: str) -> None:
         registry.close()
 
 
+@clones_app.command("directory-delete-export")
+def clones_directory_delete_export(deletion_id: str, path: Path) -> None:
+    """Export one clone-directory deletion definition to a new portable JSON file."""
+    registry = _registry()
+    try:
+        with clone_queue.job_lock(registry):
+            _show_directory_deletion(registry, deletion_id)
+            clone_directory_delete.export_directory_deletion(registry, deletion_id, path)
+        typer.echo(f"Exported directory deletion to {path}; target completion states are not exported.")
+    except (CloneError, sqlite3.Error, OSError) as exc:
+        typer.secho(str(exc), fg="red", err=True)
+        raise typer.Exit(1) from exc
+    finally:
+        registry.close()
+
+
+@clones_app.command("directory-delete-import")
+def clones_directory_delete_import(
+    path: Path,
+    accept_cancellation: Annotated[
+        bool, typer.Option(help="Accept the reviewed cancellation after checking local staging directories.")
+    ] = False,
+) -> None:
+    """Import one directory deletion after importing the matching clone set."""
+    registry = _registry()
+    try:
+        with clone_queue.job_lock(registry):
+            deletion_id = clone_directory_delete.import_directory_deletion(
+                registry, path, accept_cancellation=accept_cancellation
+            )
+            _show_directory_deletion(registry, deletion_id)
+        typer.echo("Imported directory deletion; no files were deleted. Review and separately confirm application.")
+    except (CloneError, sqlite3.Error, OSError) as exc:
+        typer.secho(str(exc), fg="red", err=True)
+        raise typer.Exit(1) from exc
+    finally:
+        registry.close()
+
+
 @clones_app.command("rename-export")
 def clones_rename_export(path: Path) -> None:
     """Export rename definitions to a new portable JSON file."""

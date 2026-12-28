@@ -1,5 +1,7 @@
 """Journaled permanent deletion of quarantined clone directory trees."""
 
+import hashlib
+import json
 import os
 import re
 import sqlite3
@@ -57,6 +59,47 @@ def _paths(deletion: sqlite3.Row) -> tuple[PurePosixPath, PurePosixPath, PurePos
         clone_directory._relative(deletion["original_path"]),
         clone_directory._relative(deletion["staging_path"]),
     )
+
+
+def _validate_manifest(manifest: str, digest: str) -> None:
+    if (not isinstance(manifest, str) or not isinstance(digest, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", digest)):
+        raise CloneError("Invalid directory manifest or digest in deletion export.")
+    if not manifest.endswith("\n") or hashlib.sha256(manifest.encode()).hexdigest() != digest:
+        raise CloneError("Invalid directory manifest or digest in deletion export.")
+    lines = [line for line in manifest.splitlines() if line]
+    if lines != sorted(lines):
+        raise CloneError("Directory manifest records are not in canonical order.")
+    kinds: dict[str, str] = {}
+    for line in lines:
+        try:
+            record = json.loads(line)
+        except ValueError as exc:
+            raise CloneError("Invalid directory manifest record in deletion export.") from exc
+        if not isinstance(record, list) or not record or record[0] not in ("file", "dir"):
+            raise CloneError("Invalid directory manifest record in deletion export.")
+        if record[0] == "file":
+            if (len(record) != 4 or not isinstance(record[1], str) or type(record[2]) is not int
+                    or record[2] < 0 or not isinstance(record[3], str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", record[3])):
+                raise CloneError("Invalid file record in directory deletion manifest.")
+        elif len(record) != 2 or not isinstance(record[1], str):
+            raise CloneError("Invalid directory record in directory deletion manifest.")
+        relative = clone_directory._relative(record[1])
+        if relative.as_posix() != record[1]:
+            raise CloneError("Directory manifest paths must be normalized.")
+        if json.dumps(record, separators=(",", ":")) != line:
+            raise CloneError("Directory manifest records are not canonical.")
+        if record[1] in kinds:
+            raise CloneError("Duplicate path in directory deletion manifest.")
+        kinds[record[1]] = record[0]
+    for relative, kind in kinds.items():
+        for parent in PurePosixPath(relative).parents:
+            parent_path = parent.as_posix()
+            if parent_path == ".":
+                continue
+            if kinds.get(parent_path) != "dir":
+                raise CloneError("Directory deletion manifest has an invalid parent structure.")
 
 
 def _members(registry: CloneRegistry, deletion: sqlite3.Row) -> list[sqlite3.Row]:
@@ -221,6 +264,170 @@ def directory_deletion_targets(registry: CloneRegistry, deletion_id: str) -> lis
     ).fetchall()
 
 
+def _check_cancel_safe(registry: CloneRegistry, deletion: sqlite3.Row) -> int:
+    _members(registry, deletion)
+    targets = registry.conn.execute(
+        "SELECT * FROM clone_directory_deletion_targets WHERE deletion_id=? AND status!='completed'",
+        (deletion["id"],),
+    ).fetchall()
+    if any(target["status"] != "pending" for target in targets):
+        raise CloneError("Only unstaged remaining directory deletions can be cancelled.")
+    path, _, staged = _paths(deletion)
+    for target in targets:
+        member = clone_queue._member(registry, deletion["set_id"], target["drive_id"], target["member_path"])
+        root = _member_path(member)
+        root_info = root.stat()
+        _check_registry_path(registry, root / staged, True)
+        with clone_rename._parent(root, path.parts[:-1]) as parent_fd:
+            if clone_rename._stat_at(parent_fd, staged.name) is not None:
+                raise CloneError("A staging directory exists; inspect it before cancelling.")
+            clone_rename._check_parent(root, path.parts[:-1], parent_fd)
+            current_root = _member_path(member)
+            current_info = current_root.stat()
+            if current_root != root or (root_info.st_dev, root_info.st_ino) != (
+                current_info.st_dev, current_info.st_ino
+            ):
+                raise CloneError("The drive changed during cancellation; review again.")
+    return len(targets)
+
+
+def export_directory_deletion(registry: CloneRegistry, deletion_id: str, path: Path) -> None:
+    """Export one job definition and cancellation state, never local target completion."""
+    _schema(registry)
+    deletion = _deletion(registry, deletion_id)
+    with registry.conn:
+        registry.conn.execute("BEGIN")
+        _members(registry, deletion)
+        job = {
+            key: deletion[key]
+            for key in ("id", "set_id", "path", "original_path", "staging_path", "manifest", "digest")
+        }
+        job["cancelled"] = bool(registry.conn.execute(
+            "SELECT 1 FROM clone_directory_deletion_cancellations WHERE deletion_id=?",
+            (deletion["id"],),
+        ).fetchone())
+        job["targets"] = [dict(target) for target in registry.conn.execute(
+            """SELECT id, drive_id, member_path FROM clone_directory_deletion_targets
+               WHERE deletion_id=? ORDER BY id""", (deletion["id"],)
+        )]
+    with path.expanduser().open("x", encoding="utf-8") as stream:
+        json.dump({"version": 1, "directory_deletion": job}, stream, indent=2)
+        stream.write("\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def import_directory_deletion(registry: CloneRegistry, path: Path, *,
+                              accept_cancellation: bool = False) -> str:
+    """Import a reviewed directory job without trusting remote target completion."""
+    _schema(registry)
+    try:
+        data = json.loads(path.expanduser().read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise CloneError(f"Cannot read directory deletion export {path}: {exc}") from exc
+    if not isinstance(data, dict) or data.get("version") != 1 or not isinstance(
+        data.get("directory_deletion"), dict
+    ):
+        raise CloneError("Invalid or unsupported directory deletion export.")
+    job = data["directory_deletion"]
+    values = tuple(job.get(key) for key in (
+        "id", "set_id", "path", "original_path", "staging_path", "manifest", "digest"
+    ))
+    deletion_id, set_id, relative, original, staged, manifest, digest = values
+    if not isinstance(deletion_id, str) or not re.fullmatch(r"[0-9a-f]{32}", deletion_id):
+        raise CloneError("Invalid directory deletion ID in export.")
+    if not all(isinstance(value, str) and value for value in (set_id, relative, original, staged)):
+        raise CloneError("Invalid set or path in directory deletion export.")
+    _validate_manifest(manifest, digest)
+    if type(job.get("cancelled")) is not bool:
+        raise CloneError("Invalid cancellation state in directory deletion export.")
+    cancelled = job["cancelled"]
+    if cancelled and not accept_cancellation:
+        raise CloneError(
+            "This export contains a cancellation; review it and explicitly accept cancellation."
+        )
+    old, original_path, staging_path = (clone_directory._relative(value)
+                                        for value in (relative, original, staged))
+    expected_original = original_name(old.name)
+    if (expected_original is None or old.as_posix() != relative or original_path.as_posix() != original
+            or staging_path.as_posix() != staged or original_path != old.with_name(expected_original)
+            or staging_path != old.with_name(f".dsync-delete-{deletion_id}")):
+        raise CloneError("Invalid quarantine, original, or staging path in directory deletion export.")
+    target_data = job.get("targets")
+    if not isinstance(target_data, list) or len(target_data) < 2:
+        raise CloneError("Invalid targets in directory deletion export.")
+    entries = []
+    for target in target_data:
+        if not isinstance(target, dict):
+            raise CloneError("Invalid target in directory deletion export.")
+        target_id, drive_id, member_path = (
+            target.get(key) for key in ("id", "drive_id", "member_path")
+        )
+        if not isinstance(target_id, str) or not re.fullmatch(r"[0-9a-f]{32}", target_id):
+            raise CloneError("Invalid target ID in directory deletion export.")
+        if not all(isinstance(value, str) and value for value in (drive_id, member_path)):
+            raise CloneError("Invalid target member in directory deletion export.")
+        if member_path != "." and clone_queue._relative(member_path).as_posix() != member_path:
+            raise CloneError("Target member paths must be normalized.")
+        entries.append((target_id, deletion_id, drive_id, member_path))
+    try:
+        with registry.conn:
+            registry.conn.execute("BEGIN IMMEDIATE")
+            set_row = registry.conn.execute(
+                "SELECT name FROM clone_sets WHERE id=?", (set_id,)
+            ).fetchone()
+            if set_row is None:
+                raise CloneError("Import the matching clone set before this directory deletion.")
+            members = registry.members(set_row["name"])
+            expected = {(member["drive_id"], member["relative_path"]) for member in members}
+            actual = {(entry[2], entry[3]) for entry in entries}
+            if len(expected) < 2 or expected != actual or len(actual) != len(entries):
+                raise CloneError("Directory deletion targets do not match the local clone set.")
+            existing = registry.conn.execute(
+                "SELECT * FROM clone_directory_deletions WHERE id=?", (deletion_id,)
+            ).fetchone()
+            if existing:
+                saved = registry.conn.execute(
+                    """SELECT id, deletion_id, drive_id, member_path
+                       FROM clone_directory_deletion_targets WHERE deletion_id=?""", (deletion_id,)
+                ).fetchall()
+                if tuple(existing) != values or {tuple(row) for row in saved} != set(entries):
+                    raise CloneError("The directory deletion conflicts with local history.")
+            else:
+                if not cancelled:
+                    clone_rename._check_other_sets(registry, set_id, members, old, staging_path)
+                    clone_rename._check_other_sets(registry, set_id, members, old, original_path)
+                    clone_rename._check_pending(registry, set_id, members, old, staging_path)
+                    clone_rename._check_pending(registry, set_id, members, old, original_path)
+                registry.conn.execute(
+                    "INSERT INTO clone_directory_deletions VALUES (?, ?, ?, ?, ?, ?, ?)", values
+                )
+                registry.conn.executemany(
+                    """INSERT INTO clone_directory_deletion_targets
+                       VALUES (?, ?, ?, ?, 'pending')""", entries
+                )
+            locally_cancelled = registry.conn.execute(
+                "SELECT 1 FROM clone_directory_deletion_cancellations WHERE deletion_id=?",
+                (deletion_id,),
+            ).fetchone()
+            if locally_cancelled and not cancelled:
+                raise CloneError(
+                    "This directory deletion was cancelled locally; refusing a stale active export."
+                )
+            if cancelled and not locally_cancelled:
+                deletion = registry.conn.execute(
+                    "SELECT * FROM clone_directory_deletions WHERE id=?", (deletion_id,)
+                ).fetchone()
+                if not _check_cancel_safe(registry, deletion):
+                    raise CloneError("This directory deletion has no remaining targets to cancel.")
+                registry.conn.execute(
+                    "INSERT INTO clone_directory_deletion_cancellations VALUES (?)", (deletion_id,)
+                )
+    except sqlite3.IntegrityError as exc:
+        raise CloneError(f"Invalid or duplicate directory deletion in export: {exc}") from exc
+    return deletion_id
+
+
 def apply_directory_deletion(registry: CloneRegistry, deletion_id: str,
                              progress: Callable[[str], None] | None = None, *,
                              checkpoint: Callable[[], None] | None = None) -> int:
@@ -344,19 +551,8 @@ def cancel_directory_deletion(registry: CloneRegistry, deletion_id: str) -> None
             "SELECT 1 FROM clone_directory_deletion_cancellations WHERE deletion_id=?", (deletion["id"],)
         ).fetchone():
             return
-        targets = registry.conn.execute(
-            "SELECT * FROM clone_directory_deletion_targets WHERE deletion_id=? AND status!='completed'",
-            (deletion["id"],),
-        ).fetchall()
-        if not targets or any(target["status"] != "pending" for target in targets):
-            raise CloneError("Only unstaged remaining directory deletions can be cancelled.")
-        path, _, staged = _paths(deletion)
-        for target in targets:
-            member = clone_queue._member(registry, deletion["set_id"], target["drive_id"], target["member_path"])
-            root = _member_path(member)
-            with clone_rename._parent(root, path.parts[:-1]) as parent_fd:
-                if clone_rename._stat_at(parent_fd, staged.name) is not None:
-                    raise CloneError("A staging directory exists; inspect it before cancelling.")
+        if not _check_cancel_safe(registry, deletion):
+            raise CloneError("This directory deletion has no remaining targets to cancel.")
         registry.conn.execute(
             "INSERT INTO clone_directory_deletion_cancellations VALUES (?)", (deletion["id"],)
         )

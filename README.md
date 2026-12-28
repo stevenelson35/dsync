@@ -400,11 +400,14 @@ While the job is pending, conflicting clone operations, member additions, and re
 members are blocked. Requires Linux or WSL with safe directory-relative deletion support.
 
 File and directory deletion jobs are not included in clone-set or rename exports. To move a
-file-deletion definition between computers, first export and import the matching clone set, then run:
+deletion definition between computers, first export and import the matching clone set, then run
+the matching file or directory commands:
 
 ```sh
 uv run dsync clones delete-export DELETION_ID deletion.json
 uv run dsync clones delete-import deletion.json
+uv run dsync clones directory-delete-export DIRECTORY_DELETION_ID directory-deletion.json
+uv run dsync clones directory-delete-import directory-deletion.json
 ```
 
 Newly imported jobs record targets as pending and do not trust completion from another computer;
@@ -416,6 +419,11 @@ cannot be reactivated by importing an older active export. Exports require match
 membership; export a job before changing membership. Do not copy the live registry between
 machines. Use Linux or WSL with atomic no-replace rename and directory-fsync support, and avoid
 changing files or remounting drives while the job runs.
+
+Directory-deletion exports also omit per-target completion. A new import starts every target as
+pending and requires separate confirmation before deletion. Importing an export with a cancellation
+requires `--accept-cancellation` after reviewing local staging directories; an existing active
+job is cancelled only if all remaining targets are unstaged and safe to cancel.
 
 To copy a regular file into a clone, select it in one pane, open the destination directory in the
 other pane, and choose **Copy to other pane**. The destination must be inside a member of the
