@@ -254,11 +254,12 @@ preserved. An interrupted or failed copy may leave a hidden
 `.dsync-local-copy-*.partial` file or directory, or a completed destination. Check the reported
 paths before retrying; partial copies are not automatically resumed or deleted.
 
-For several regular files outside clone sets, use **Mark** and **Copy marked** to review and
-confirm copies into the other pane, including across filesystems. This batch accepts regular files
-only; copy directories individually with **Local copy >**. All marked entries are checked before
-confirmation and again before copying begins; each file is checked and verified individually. The batch stops at the first
-error, retains sources and earlier copies, and unmarks successful copies. Inspect any reported
+For several files or directories outside clone sets, use **Mark** and **Copy marked** to review and
+confirm copies into the other pane, including across filesystems. A batch must contain only regular
+files or only directories; mixed selections are refused. Each directory tree is checked for regular
+files and directories only, then verified before publishing. All marked entries are checked before
+confirmation and again before copying begins. The batch stops at the first error, retains sources
+and earlier copies, and unmarks successful copies. Inspect any reported
 partial or completed destination before retrying. Like local bulk moves, this batch creates no
 clone job and is not journaled or resumable.
 

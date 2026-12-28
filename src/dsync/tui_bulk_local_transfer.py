@@ -1,6 +1,7 @@
 """Review and transfer marked non-clone entries without overwriting."""
 
 import sqlite3
+import stat
 import threading
 import time
 from pathlib import Path
@@ -16,7 +17,7 @@ from textual.worker import get_current_worker
 from . import clone_copy, clone_queue, local_moves
 from .clones import CloneError, CloneRegistry
 from .tui_files import DirectoryAnchor, RenameAnchor
-from .tui_local_copy import _validate as _validate_copy, copy_local
+from .tui_local_copy import _validate as _validate_copy, _validate_directory, copy_local
 from .tui_local_move import _validate as _validate_move, move_local
 
 
@@ -34,6 +35,10 @@ def _validate_batch(registry_path: Path, sources: tuple[RenameAnchor, ...], dest
         raise CloneError("Choose distinct entries to copy." if copying else "Choose distinct entries to move.")
     if any(source.directory != sources[0].directory for source in sources):
         raise CloneError("Marked entries must come from the same directory.")
+    if copying:
+        directory_flags = [stat.S_ISDIR(source.mode) for source in sources]
+        if any(directory_flags) and not all(directory_flags):
+            raise CloneError("Copy marked requires either files or directories, not a mixture.")
     registry = CloneRegistry(registry_path)
     try:
         with clone_queue.job_lock(registry):
@@ -41,7 +46,10 @@ def _validate_batch(registry_path: Path, sources: tuple[RenameAnchor, ...], dest
             for source in sources:
                 try:
                     if copying:
-                        _validate_copy(registry, source, destination)
+                        if stat.S_ISDIR(source.mode):
+                            _validate_directory(registry, source, destination)
+                        else:
+                            _validate_copy(registry, source, destination)
                     else:
                         _validate_move(registry, source, destination, allow_cross_file=True)
                 except (CloneError, OSError) as exc:
@@ -86,6 +94,9 @@ class BulkLocalTransferScreen(ModalScreen[bool]):
 
     def compose(self) -> ComposeResult:
         copying = self.operation == "copy"
+        copying_directories = copying and bool(self.sources) and all(
+            stat.S_ISDIR(source.mode) for source in self.sources
+        )
         with Vertical(id=f"{self.prefix}-dialog", classes="bulk-local-dialog"):
             yield Static(Text(f"Review {len(self.sources):,} marked "
                               f"{'clone' if self.clone_mode else 'local'} {self.operation}(s)"))
@@ -94,8 +105,14 @@ class BulkLocalTransferScreen(ModalScreen[bool]):
                     "Only the displayed regular files will be moved within one clone member on the same filesystem. "
                     "Each source move is journaled; other members require separate confirmation under Renames. "
                     if self.clone_mode else
-                    "Only the displayed regular files will be copied, outside clone sets. Sources remain in place. "
-                    "A failed copy may leave a partial or completed destination. "
+                    (
+                        "Only the displayed directory trees will be copied, outside clone sets. Sources remain "
+                        "in place. Symlinks, special files, and .dsync metadata are refused. A failed copy may "
+                        "leave a partial or completed destination. "
+                        if copying_directories else
+                        "Only the displayed regular files will be copied, outside clone sets. Sources remain "
+                        "in place. A failed copy may leave a partial or completed destination. "
+                    )
                     if copying else
                     "Only the displayed regular files will be moved across filesystems, outside clone sets. "
                     "Each source is retained until its destination is verified. Ordinary permission bits and "
@@ -183,9 +200,11 @@ class BulkLocalTransferScreen(ModalScreen[bool]):
             nonlocal last_report
             now = time.monotonic()
             if now - last_report >= 1:
+                unit = "entries" if current is not None and stat.S_ISDIR(current.mode) else "bytes"
                 self.app.call_from_thread(
-                    self._status, f"Copying or verifying {len(self.completed) + 1}/{len(self.sources)}: "
-                    f"{done:,} / {total:,} bytes"
+                    self._status,
+                    f"Copying or verifying {len(self.completed) + 1}/{len(self.sources)}: "
+                    f"{done:,} / {total:,} {unit}",
                 )
                 last_report = now
 

@@ -1483,12 +1483,17 @@ async def open_marked_local_copy(app, pilot, target, names):
 
 
 @pytest.mark.parametrize("size", [(80, 24), (120, 40)])
-def test_browser_bulk_local_copy_requires_confirmation_and_keeps_sources(tmp_path, monkeypatch, size):
+@pytest.mark.parametrize("kind", ["files", "directories"])
+def test_browser_bulk_local_copy_requires_confirmation_and_keeps_sources(tmp_path, monkeypatch, size, kind):
     source, target = tmp_path / "source", tmp_path / "target"
     source.mkdir()
     target.mkdir()
     for name in ("a", "b"):
-        (source / name).write_text(name * 100)
+        if kind == "files":
+            (source / name).write_text(name * 100)
+        else:
+            (source / name / "nested").mkdir(parents=True)
+            (source / name / "nested" / "entry").write_text(name * 100)
     monkeypatch.setenv("HOME", str(source))
 
     async def exercise():
@@ -1509,7 +1514,9 @@ def test_browser_bulk_local_copy_requires_confirmation_and_keeps_sources(tmp_pat
             await app.workers.wait_for_complete()
             await pilot.pause()
             for name in ("a", "b"):
-                assert (source / name).read_text() == (target / name).read_text() == name * 100
+                source_file = source / name if kind == "files" else source / name / "nested" / "entry"
+                target_file = target / name if kind == "files" else target / name / "nested" / "entry"
+                assert source_file.read_text() == target_file.read_text() == name * 100
             assert not left.marked
             assert {"a", "b"} <= {entry[0] for entry in right.entries}
 
@@ -1605,10 +1612,17 @@ def test_bulk_local_copy_preflight_rejects_directory_collision_and_protected_pat
     target = source / "target"
     target.mkdir()
     (source / "directory").mkdir()
+    (source / "directory-2").mkdir()
     ordinary = rename_anchor(source, "photo.jpg")
     destination = directory_anchor(target)
-    with pytest.raises(CloneError, match="regular files only"):
+    with pytest.raises(CloneError, match="not a mixture"):
         _validate_batch(registry_path, (ordinary, rename_anchor(source, "directory")), destination, copying=True)
+    _validate_batch(
+        registry_path,
+        (rename_anchor(source, "directory"), rename_anchor(source, "directory-2")),
+        destination,
+        copying=True,
+    )
     (target / "photo.jpg").write_text("keep")
     with pytest.raises(CloneError, match="Destination already exists"):
         _validate_batch(registry_path, (ordinary,), destination, copying=True)
