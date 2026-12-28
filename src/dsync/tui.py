@@ -15,12 +15,13 @@ from textual.widgets import Button, Footer, Header, Input, OptionList, Static
 from textual.widgets.option_list import Option
 from textual.worker import get_current_worker
 
-from . import clone_queue
+from . import clone_queue, clone_rename
 from .clone_compare import Comparison, _member_path, compare_set
 from .clones import CloneError, CloneRegistry
 from .inventory import InventoryError
 from .tui_files import CreateDirectoryScreen, RenameScreen, directory_anchor, rename_anchor
 from .tui_jobs import JobsScreen
+from .tui_rename_jobs import RenameJobsScreen
 
 
 class DirectoryPane(Vertical):
@@ -652,6 +653,7 @@ class DsyncApp(App):
                     yield Button("Compare", id="compare", compact=True)
                     yield Button("Browse", id="browse", compact=True)
                     yield Button("Jobs", id="jobs", compact=True)
+                    yield Button("Renames", id="rename-jobs", compact=True)
         yield Footer()
 
     def on_mount(self) -> None:
@@ -667,6 +669,7 @@ class DsyncApp(App):
             self.query_one("#compare", Button).disabled = True
             self.query_one("#add-member", Button).disabled = True
             self.query_one("#jobs", Button).disabled = True
+            self.query_one("#rename-jobs", Button).disabled = True
             return
         try:
             self.set_names = [row["name"] for row in registry.sets()]
@@ -685,11 +688,13 @@ class DsyncApp(App):
                 self.query_one("#compare", Button).disabled = True
                 self.query_one("#add-member", Button).disabled = True
                 self.query_one("#jobs", Button).disabled = True
+                self.query_one("#rename-jobs", Button).disabled = True
         except (CloneError, sqlite3.Error, OSError) as exc:
             self.query_one("#details", Static).update(Text(f"Cannot load clone sets: {exc}"))
             self.query_one("#compare", Button).disabled = True
             self.query_one("#add-member", Button).disabled = True
             self.query_one("#jobs", Button).disabled = True
+            self.query_one("#rename-jobs", Button).disabled = True
         finally:
             registry.close()
 
@@ -712,11 +717,14 @@ class DsyncApp(App):
         if not members:
             details.append("No members configured.\n")
         pending = [job for job in clone_queue.jobs(registry) if job["name"] == name and job["pending"]]
-        details.append(f"\n{len(pending):,} propagation job(s) pending.")
+        renames = [job for job in clone_rename.renames(registry)
+                   if job["name"] == name and (job["status"] == "local_pending" or job["pending"] or not job["targets"])]
+        details.append(f"\n{len(pending):,} propagation job(s) pending.\n{len(renames):,} rename job(s) pending.")
         self.query_one("#details", Static).update(details)
         self.query_one("#add-member", Button).disabled = self.comparing
         self.query_one("#compare", Button).disabled = self.comparing or len(members) < 2
         self.query_one("#jobs", Button).disabled = self.comparing
+        self.query_one("#rename-jobs", Button).disabled = self.comparing
 
     @on(OptionList.OptionHighlighted, "#sets")
     def selected_set(self, event: OptionList.OptionHighlighted) -> None:
@@ -729,6 +737,7 @@ class DsyncApp(App):
             self.query_one("#compare", Button).disabled = True
             self.query_one("#add-member", Button).disabled = True
             self.query_one("#jobs", Button).disabled = True
+            self.query_one("#rename-jobs", Button).disabled = True
             return
         try:
             self._show_set(registry, self.set_names[event.option_index])
@@ -737,6 +746,7 @@ class DsyncApp(App):
             self.query_one("#compare", Button).disabled = True
             self.query_one("#add-member", Button).disabled = True
             self.query_one("#jobs", Button).disabled = True
+            self.query_one("#rename-jobs", Button).disabled = True
         finally:
             registry.close()
 
@@ -765,6 +775,12 @@ class DsyncApp(App):
             self.push_screen(JobsScreen(self.registry_path, self.selected_name),
                              lambda _: self.action_refresh_dashboard())
 
+    @on(Button.Pressed, "#rename-jobs")
+    def show_rename_jobs(self) -> None:
+        if self.selected_name is not None:
+            self.push_screen(RenameJobsScreen(self.registry_path, self.selected_name),
+                             lambda _: self.action_refresh_dashboard())
+
     @on(Button.Pressed, "#compare")
     def compare(self) -> None:
         if self.selected_name is not None:
@@ -774,6 +790,7 @@ class DsyncApp(App):
             self.query_one("#new-set", Button).disabled = True
             self.query_one("#add-member", Button).disabled = True
             self.query_one("#jobs", Button).disabled = True
+            self.query_one("#rename-jobs", Button).disabled = True
             self.query_one("#sets", OptionList).disabled = True
             self.query_one("#scan-status", Static).update(f"Scanning {self.selected_name}...")
             self._compare(self.selected_name)

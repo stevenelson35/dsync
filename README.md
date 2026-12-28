@@ -263,6 +263,7 @@ The first command previews; `--apply` renames only the selected copy and records
 Applying targets asks for separate confirmation. It checks each file against the original content,
 does not overwrite either name, and leaves missing or offline targets pending. If interrupted before
 the source rename is recorded as complete, review `rename-list` and use `rename-resume <rename-id>`.
+The TUI dashboard's **Renames** button can also review, resume, and apply these jobs with confirmation.
 Pending renames block conflicting copy and propagation jobs. Only file names can be changed this way;
 directory clone renames are not supported. Renaming requires Linux or WSL with atomic no-replace
 rename and directory-fsync support. Avoid changing files or remounting drives during operations.
@@ -278,7 +279,8 @@ Import clone-set definitions first. Imported targets start pending, and applying
 confirmation. Reimporting does not reset local completion. Snapshots do not synchronize automatically;
 keep the live database local and do not operate on the same drives from multiple computers at once.
 
-Clone-file rename, moving, and bulk operations are not implemented in the TUI yet.
+Starting clone-file renames from the browser, moving, and bulk operations are not implemented in the
+TUI yet.
 
 ## Verify
 

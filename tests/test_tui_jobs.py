@@ -3,11 +3,12 @@ import asyncio
 import pytest
 from textual.widgets import Static
 
-from dsync import clone_queue
+from dsync import clone_queue, clone_rename
 from dsync.clones import CloneRegistry
 from dsync.inventory import initialize
 from dsync.tui import DsyncApp
 from dsync.tui_jobs import ConfirmApplyScreen, JobsScreen
+from dsync.tui_rename_jobs import ConfirmRenameJobScreen, RenameJobsScreen
 
 
 @pytest.fixture
@@ -197,5 +198,121 @@ def test_jobs_screen_reports_missing_source_member(queued_job):
             await pilot.pause()
             assert "missing source members or targets" in str(app.screen.query_one("#job-details", Static).content)
             assert app.screen.query_one("#job-apply").disabled
+
+    asyncio.run(exercise())
+
+
+@pytest.fixture
+def rename_job(tmp_path):
+    registry_path = tmp_path / "state.sqlite3"
+    registry = CloneRegistry(registry_path)
+    registry.create("Photos")
+    roots = [tmp_path / name for name in ("a", "b", "c")]
+    for root in roots:
+        root.mkdir()
+        initialize(root, root.name)
+        registry.add_member("Photos", root, root)
+        (root / "old.jpg").write_bytes(b"photo data")
+    rename_id = clone_rename.start_file_rename(registry, "Photos", 1, "old.jpg", "new.jpg")
+    registry.close()
+    return registry_path, roots, rename_id
+
+
+async def open_rename_jobs(app, pilot):
+    await pilot.click("#rename-jobs")
+    await app.workers.wait_for_complete()
+    await pilot.pause()
+    await app.workers.wait_for_complete()
+    await pilot.pause()
+    assert isinstance(app.screen, RenameJobsScreen)
+    assert app.screen.preview is not None
+
+
+async def confirm_rename_job(app, pilot):
+    await pilot.click("#rename-jobs-apply")
+    assert isinstance(app.screen, ConfirmRenameJobScreen)
+    await pilot.click("#rename-job-confirm")
+    await app.workers.wait_for_complete()
+    await pilot.pause()
+    await app.workers.wait_for_complete()
+    await pilot.pause()
+
+
+def test_rename_jobs_resume_and_confirm_offline_targets(rename_job, tmp_path):
+    registry_path, roots, rename_id = rename_job
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await open_rename_jobs(app, pilot)
+            assert app.screen.preview.status == "local_pending"
+            await pilot.click("#rename-jobs-apply")
+            assert isinstance(app.screen, ConfirmRenameJobScreen)
+            await pilot.press("escape")
+            assert (roots[0] / "old.jpg").exists()
+            await pilot.pause(0.25)
+            await confirm_rename_job(app, pilot)
+            assert (roots[0] / "new.jpg").exists()
+            assert all((root / "old.jpg").exists() for root in roots[1:])
+            roots[2].rename(tmp_path / "offline")
+            await pilot.pause(0.25)
+            await confirm_rename_job(app, pilot)
+            assert (roots[1] / "new.jpg").exists()
+            assert "1 target(s) remain pending" in str(app.screen.query_one("#rename-jobs-status", Static).content)
+            (tmp_path / "offline").rename(roots[2])
+            await pilot.pause(0.25)
+            await confirm_rename_job(app, pilot)
+            assert (roots[2] / "new.jpg").exists()
+            assert app.screen.query_one("#rename-jobs-apply").disabled
+            await pilot.press("escape")
+            await pilot.pause()
+            assert "0 rename job(s) pending" in str(app.query_one("#details", Static).content)
+
+    asyncio.run(exercise())
+    registry = CloneRegistry(registry_path)
+    assert all(row["status"] == "completed" for row in clone_rename.targets(registry, rename_id))
+    registry.close()
+
+
+def test_rename_jobs_reject_mapping_changed_after_confirmation(rename_job, tmp_path):
+    registry_path, roots, _ = rename_job
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await open_rename_jobs(app, pilot)
+            await pilot.click("#rename-jobs-apply")
+            assert isinstance(app.screen, ConfirmRenameJobScreen)
+            moved = tmp_path / "moved"
+            roots[1].rename(moved)
+            registry = CloneRegistry(registry_path)
+            registry.map_drive(moved)
+            registry.close()
+            await pilot.click("#rename-job-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert "mappings changed since preview" in str(app.screen.query_one("#rename-jobs-status", Static).content)
+            assert (roots[0] / "old.jpg").exists()
+
+    asyncio.run(exercise())
+
+
+def test_rename_jobs_report_missing_target_member(rename_job):
+    registry_path, _, rename_id = rename_job
+    registry = CloneRegistry(registry_path)
+    target = clone_rename.targets(registry, rename_id)[0]
+    with registry.conn:
+        registry.conn.execute("DELETE FROM members WHERE drive_id=?", (target["drive_id"],))
+    registry.close()
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.click("#rename-jobs")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            assert "membership changed" in str(app.screen.query_one("#rename-jobs-details", Static).content)
+            assert app.screen.query_one("#rename-jobs-apply").disabled
 
     asyncio.run(exercise())
