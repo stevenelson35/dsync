@@ -74,8 +74,6 @@ def _preview_all(registry: CloneRegistry, set_name: str, sources: tuple[RenameAn
         current = (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
         if current != expected:
             raise CloneError(f"The selected directory changed since selection: {source.name}")
-        if info.st_dev != destination.device:
-            raise CloneError("Clone-directory moves must stay on the clone member's filesystem.")
         items.append(DirectoryMoveItem(
             number, (selected["drive_id"], selected["relative_path"]), member_snapshot, old, new, info
         ))

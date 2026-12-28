@@ -1,5 +1,6 @@
 """Journaled rename and move of an identical directory across clone members."""
 
+import errno
 import hashlib
 import json
 import os
@@ -249,9 +250,6 @@ def inspect_directory_change(registry: CloneRegistry, set_name: str, member_numb
                     raise CloneError(f"Not a directory: {old}")
                 if clone_rename._stat_at(new_fd, new.name) is not None:
                     raise CloneError(f"Destination already exists; nothing was overwritten: {new}")
-                if (old_info.st_dev != root_info.st_dev
-                        or os.fstat(new_fd).st_dev != root_info.st_dev):
-                    raise CloneError("Clone-directory moves must stay on the clone member's filesystem.")
                 clone_rename._check_parent(root, old.parts[:-1], old_fd)
                 clone_rename._check_parent(root, new.parts[:-1], new_fd)
         if (_member_path(member) != root or
@@ -305,8 +303,121 @@ def start_directory_move(registry: CloneRegistry, set_name: str, member_number: 
     return rename_id
 
 
-def _rename_member(root: Path, old: PurePosixPath, new: PurePosixPath, manifest: str, digest: str,
-                   progress: Callable[[], None] | None = None) -> bool:
+def _open_subdirectory(root_fd: int, parts: tuple[str, ...]) -> int:
+    fd = os.dup(root_fd)
+    try:
+        for part in parts:
+            child_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = child_fd
+        return fd
+    except OSError:
+        os.close(fd)
+        raise
+
+
+def _copy_directory(root: Path, source: PurePosixPath, destination_fd: int,
+                    partial_relative: PurePosixPath,
+                    manifest: str, digest: str, progress: Callable[[], None] | None) -> None:
+    partial_name = partial_relative.name
+    records = [json.loads(line) for line in manifest.splitlines() if line]
+    expected_files = {record[1]: (record[2], record[3]) for record in records if record[0] == "file"}
+    directories = sorted(
+        (PurePosixPath(record[1]) for record in records if record[0] == "dir"),
+        key=lambda item: (len(item.parts), item.as_posix()),
+    )
+    source_fd = partial_fd = -1
+    try:
+        os.mkdir(partial_name, 0o700, dir_fd=destination_fd)
+        partial_fd = os.open(partial_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=destination_fd)
+        with clone_rename._parent(root, source.parts[:-1]) as source_parent_fd:
+            source_fd = os.open(
+                source.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=source_parent_fd
+            )
+        # Directory creation and file copying stay rooted in opened directory descriptors.
+        for relative in directories:
+            parent_fd = _open_subdirectory(partial_fd, relative.parts[:-1])
+            try:
+                os.mkdir(relative.name, 0o700, dir_fd=parent_fd)
+                os.fsync(parent_fd)
+            finally:
+                os.close(parent_fd)
+        for relative, (size, file_digest) in sorted(expected_files.items()):
+            parts = PurePosixPath(relative).parts
+            src_parent = _open_subdirectory(source_fd, parts[:-1])
+            dst_parent = _open_subdirectory(partial_fd, parts[:-1])
+            try:
+                source_file = os.open(
+                    parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=src_parent
+                )
+                target_file = -1
+                try:
+                    before = os.fstat(source_file)
+                    if not stat.S_ISREG(before.st_mode) or before.st_size != size:
+                        raise CloneError(f"Source file changed while copying: {relative}")
+                    target_file = os.open(
+                        parts[-1], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                        0o600, dir_fd=dst_parent,
+                    )
+                    hasher = hashlib.sha256()
+                    copied = 0
+                    while block := os.read(source_file, 1024 * 1024):
+                        hasher.update(block)
+                        copied += len(block)
+                        view = memoryview(block)
+                        while view:
+                            written = os.write(target_file, view)
+                            view = view[written:]
+                        if progress:
+                            progress()
+                    after = os.fstat(source_file)
+                    current = clone_rename._stat_at(src_parent, parts[-1])
+                    if (copied != size or hasher.hexdigest() != file_digest or current is None
+                            or _fingerprint(before) != _fingerprint(after)
+                            or _fingerprint(before) != _fingerprint(current)):
+                        raise CloneError(f"Source file changed while copying: {relative}")
+                    os.fsync(target_file)
+                    os.fsync(dst_parent)
+                finally:
+                    if target_file >= 0:
+                        os.close(target_file)
+                    os.close(source_file)
+            finally:
+                os.close(src_parent)
+                os.close(dst_parent)
+            if progress:
+                progress()
+        copied_manifest, copied_digest, _ = _manifest(root, partial_relative, progress)
+        if copied_manifest != manifest or copied_digest != digest:
+            raise CloneError("The copied directory tree differs from the queued operation.")
+        os.fsync(partial_fd)
+        current_source = _validated_manifest(root, source, manifest, digest, progress)
+        source_info = os.fstat(source_fd)
+        if _fingerprint(current_source) != _fingerprint(source_info):
+            raise CloneError("The source directory changed while copying.")
+    except OSError as exc:
+        raise CloneError(f"Cannot copy directory tree to the destination filesystem: {exc}") from exc
+    finally:
+        if source_fd >= 0:
+            os.close(source_fd)
+        if partial_fd >= 0:
+            os.close(partial_fd)
+
+
+def _delete_staged_directory(root: Path, parent_fd: int, parent_relative: PurePosixPath,
+                             staged_name: str, manifest: str,
+                             progress: Callable[[], None] | None) -> None:
+    from .tui_files import rename_anchor
+    from .tui_local_delete import _delete_tree_contents
+
+    parent_path = root / parent_relative
+    anchor = rename_anchor(parent_path, staged_name)
+    _delete_tree_contents(parent_fd, staged_name, anchor, manifest, progress, allow_missing=True)
+
+
+def _rename_member(registry: CloneRegistry, root: Path, old: PurePosixPath, new: PurePosixPath,
+                   manifest: str, digest: str, progress: Callable[[], None] | None = None, *,
+                   rename_id: str) -> bool:
     root_info = root.stat()
     renamed = False
     parents_opened = False
@@ -314,32 +425,65 @@ def _rename_member(root: Path, old: PurePosixPath, new: PurePosixPath, manifest:
         with clone_rename._parent(root, old.parts[:-1]) as old_fd, \
                 clone_rename._parent(root, new.parts[:-1]) as new_fd:
             parents_opened = True
+            staged_name = f".dsync-move-{rename_id}.source"
+            partial_name = f".dsync-move-{rename_id}.partial"
             old_info = clone_rename._stat_at(old_fd, old.name)
             new_info = clone_rename._stat_at(new_fd, new.name)
-            if old_info is not None and new_info is not None:
+            staged_info = clone_rename._stat_at(old_fd, staged_name)
+            if old_info is not None and staged_info is not None:
                 raise CloneError(f"Both directory names exist; nothing was overwritten: {old} and {new}")
-            if old_info is None and new_info is None:
-                return False
-            selected = old if old_info is not None else new
-            info = old_info if old_info is not None else new_info
-            actual_info = _validated_manifest(root, selected, manifest, digest, progress)
-            if _fingerprint(actual_info) != _fingerprint(info):
-                raise CloneError("The directory changed before renaming.")
             clone_rename._check_parent(root, old.parts[:-1], old_fd)
             clone_rename._check_parent(root, new.parts[:-1], new_fd)
-            if old_info is not None:
-                rename_noreplace(old_fd, old.name, new.name, destination_fd=new_fd)
-                renamed = True
-            os.fsync(old_fd)
-            if old.parts[:-1] != new.parts[:-1]:
+            if new_info is None:
+                if staged_info is not None:
+                    if old_info is None:
+                        rename_noreplace(old_fd, staged_name, old.name)
+                        os.fsync(old_fd)
+                    raise CloneError("The destination is missing; the staged source was restored if possible.")
+                if old_info is None:
+                    return False
+                source_info = _validated_manifest(root, old, manifest, digest, progress)
+                if _fingerprint(source_info) != _fingerprint(old_info):
+                    raise CloneError("The source directory changed before copying.")
+                if old_info.st_dev == os.fstat(new_fd).st_dev:
+                    try:
+                        rename_noreplace(old_fd, old.name, new.name, destination_fd=new_fd)
+                    except OSError as exc:
+                        if exc.errno != errno.EXDEV:
+                            raise
+                    else:
+                        os.fsync(old_fd)
+                        if old.parts[:-1] != new.parts[:-1]:
+                            os.fsync(new_fd)
+                        _validated_manifest(root, new, manifest, digest, progress)
+                        return True
+                partial_path = root / new.parent / partial_name
+                _check_registry_path(registry, partial_path, True)
+                if clone_rename._stat_at(new_fd, partial_name) is not None:
+                    raise CloneError(
+                        f"An interrupted partial directory exists; inspect it before retrying: {partial_path}"
+                    )
+                _copy_directory(root, old, new_fd, new.parent / partial_name, manifest, digest, progress)
+                rename_noreplace(new_fd, partial_name, new.name)
                 os.fsync(new_fd)
+                new_info = clone_rename._stat_at(new_fd, new.name)
+                renamed = True
+            else:
+                _validated_manifest(root, new, manifest, digest, progress)
+            if old_info is not None:
+                _validated_manifest(root, old, manifest, digest, progress)
+                stage_path = root / old.parent / staged_name
+                _check_registry_path(registry, stage_path, True)
+                rename_noreplace(old_fd, old.name, staged_name)
+                os.fsync(old_fd)
+                staged_info = clone_rename._stat_at(old_fd, staged_name)
+            if staged_info is not None:
+                _delete_staged_directory(root, old_fd, old.parent, staged_name, manifest, progress)
             current_root = root.stat()
             if (current_root.st_dev, current_root.st_ino) != (root_info.st_dev, root_info.st_ino):
-                raise CloneError("Drive changed during directory rename.")
-            current = clone_rename._stat_at(new_fd, new.name)
-            if current is None:
-                raise CloneError("The renamed directory disappeared.")
+                raise CloneError("Drive changed during directory move.")
             _validated_manifest(root, new, manifest, digest, progress)
+            clone_rename._check_parent(root, old.parts[:-1], old_fd)
             clone_rename._check_parent(root, new.parts[:-1], new_fd)
             return True
     except FileNotFoundError as exc:
@@ -367,7 +511,10 @@ def finish_directory_move(registry: CloneRegistry, rename_id: str,
         _check_paths(registry, rename, members, exclude=rename["id"])
         for path in (old, new):
             _check_registry_path(registry, root / path, True)
-        if not _rename_member(root, old, new, rename["manifest"], rename["digest"], progress):
+        if not _rename_member(
+            registry, root, old, new, rename["manifest"], rename["digest"], progress,
+            rename_id=rename["id"],
+        ):
             raise CloneError("The original directory or a required parent is missing.")
         if _member_path(member) != root:
             raise CloneError("The source drive changed; review both directory names.")
@@ -456,7 +603,10 @@ def apply_directory_move(registry: CloneRegistry, rename_id: str,
                 continue
             for path in (old, new):
                 _check_registry_path(registry, root / path, True)
-            if not _rename_member(root, old, new, rename["manifest"], rename["digest"], heartbeat):
+            if not _rename_member(
+                registry, root, old, new, rename["manifest"], rename["digest"], heartbeat,
+                rename_id=rename["id"],
+            ):
                 if progress:
                     progress(f"Pending {member['drive_name']}: directory or parent is missing.")
                 continue
@@ -481,10 +631,22 @@ def cancel_directory_move(registry: CloneRegistry, rename_id: str) -> None:
     source = clone_queue._member(registry, rename["set_id"], rename["source_drive"], rename["source_member"])
     root = _member_path(source)
     old, new = _relative(rename["old_path"]), _relative(rename["new_path"])
+    staged_name = f".dsync-move-{rename['id']}.source"
+    partial_name = f".dsync-move-{rename['id']}.partial"
     with registry.conn:
         registry.conn.execute("BEGIN IMMEDIATE")
         _check_paths(registry, rename, members, exclude=rename["id"])
-        if not _rename_member(root, new, old, rename["manifest"], rename["digest"]):
+        with clone_rename._parent(root, old.parts[:-1]) as source_parent_fd, \
+                clone_rename._parent(root, new.parts[:-1]) as destination_parent_fd:
+            if (clone_rename._stat_at(source_parent_fd, staged_name) is not None
+                    or clone_rename._stat_at(destination_parent_fd, partial_name) is not None):
+                raise CloneError(
+                    "The move has staged source or partial destination data; inspect it and resume the move "
+                    "before cancelling."
+                )
+        if not _rename_member(
+            registry, root, new, old, rename["manifest"], rename["digest"], rename_id=rename["id"]
+        ):
             raise CloneError("Cannot cancel: inspect both source directory names.")
         registry.conn.execute(
             "DELETE FROM clone_directory_rename_targets WHERE rename_id=?", (rename["id"],)

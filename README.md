@@ -209,8 +209,9 @@ For paths outside clone sets, **Local move >** previews and moves one file or di
 to the directory open in the other pane. It never overwrites a destination and does not create clone
 jobs. Same-filesystem moves use an atomic rename. Across filesystems, one regular file at a time
 is copied and verified before its source is removed; cross-filesystem directory moves are not
-supported. Clone members, active registry files, symlinks, and conflicting pending jobs remain
-protected. A failure after a same-filesystem move may require checking both paths.
+supported for local paths outside clone sets. Clone members, active registry files, symlinks, and
+conflicting pending jobs remain protected. A failure after a same-filesystem move may require
+checking both paths.
 
 Cross-filesystem file moves are journaled in the local registry before copying or removal starts.
 They retain the source until a verified destination is published and rechecked, and use exclusive
@@ -248,8 +249,12 @@ only files or only directories. Each selected directory is independently tree-ve
 the destination parent must already exist inside the same clone member. Only the selected member moves
 initially. Review and confirm other members separately under **Directory moves**. Earlier directory
 moves remain completed if a later one fails; an interrupted current move can be resumed under
-**Directory moves**. **Pause** stops at a safe checkpoint; review any journaled current move there,
-then select remaining directories again.
+**Directory moves**. Cross-filesystem directory moves copy and verify the full tree before removing
+the source. **Pause** stops at a safe checkpoint; review any journaled current move there,
+then select remaining directories again. A failed partial copy may leave a hidden
+`.dsync-move-<id>.partial` tree at the destination; inspect it before retrying. If source cleanup
+was interrupted, the verified destination and hidden `.dsync-move-<id>.source` tree remain
+reviewable through **Directory moves**.
 
 For an existing directory inside a clone member, **Queue tree** verifies the tree and previews each
 regular file, then queues all files atomically for separate confirmation under **Jobs**. This does
@@ -556,8 +561,9 @@ uv run dsync clones rename-apply <rename-id>
 ```
 
 Moves use the same journal, recovery, confirmation, and conflict checks as renames. A missing target
-directory leaves that target pending; dsync does not create it. Moves cannot cross filesystems or
-overwrite a destination. Renames and moves require
+directory leaves that target pending; dsync does not create it. File and directory moves may cross
+filesystems by copying and verifying before removing the source; existing destinations are never
+overwritten. Renames and moves require
 Linux or WSL with atomic no-replace rename and directory-fsync support. Avoid changing files or
 remounting drives during operations.
 

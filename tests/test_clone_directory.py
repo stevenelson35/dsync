@@ -1,3 +1,4 @@
+import errno
 import os
 
 import pytest
@@ -88,6 +89,93 @@ def test_interrupted_directory_move_can_be_resumed(directory_environment, monkey
     monkeypatch.setattr(clone_directory, "rename_noreplace", original)
     clone_directory.finish_directory_move(registry, rename_id)
     assert clone_directory.describe_directory_rename(registry, rename_id)["status"] == "queued"
+
+
+def test_cross_filesystem_directory_move_copies_then_removes_source(directory_environment, monkeypatch):
+    registry, roots = directory_environment
+    (roots[0] / "photos" / "archive").mkdir()
+    rename_id = clone_directory.start_directory_move(registry, "Photos", 1, "event", "archive/event")
+    original = clone_directory.rename_noreplace
+    calls = 0
+
+    def force_cross_filesystem_once(*args, **kwargs):
+        nonlocal calls
+        if calls == 0:
+            calls += 1
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+        original(*args, **kwargs)
+
+    monkeypatch.setattr(clone_directory, "rename_noreplace", force_cross_filesystem_once)
+    clone_directory.finish_directory_move(registry, rename_id)
+    assert not (roots[0] / "photos" / "event").exists()
+    assert (roots[0] / "photos" / "archive" / "event" / "photo.jpg").read_bytes() == b"photo data"
+    assert (roots[0] / "photos" / "archive" / "event" / "raw" / "camera.bin").read_bytes() == b"camera data"
+    assert clone_directory.describe_directory_rename(registry, rename_id)["status"] == "queued"
+
+
+def test_cross_filesystem_directory_move_resumes_partial_source_cleanup(directory_environment, monkeypatch):
+    from dsync import tui_local_delete
+
+    registry, roots = directory_environment
+    (roots[0] / "photos" / "archive").mkdir()
+    rename_id = clone_directory.start_directory_move(registry, "Photos", 1, "event", "archive/event")
+    original_rename = clone_directory.rename_noreplace
+    calls = 0
+
+    def force_cross_filesystem_once(*args, **kwargs):
+        nonlocal calls
+        if calls == 0:
+            calls += 1
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+        original_rename(*args, **kwargs)
+
+    original_delete = tui_local_delete._delete_tree_contents
+    interrupted = False
+
+    def interrupt_after_first_entry(*args, **kwargs):
+        nonlocal interrupted
+
+        def progress():
+            nonlocal interrupted
+            if not interrupted:
+                interrupted = True
+                raise OSError("simulated interruption")
+
+        return original_delete(*args[:4], progress, **kwargs)
+
+    monkeypatch.setattr(clone_directory, "rename_noreplace", force_cross_filesystem_once)
+    monkeypatch.setattr(tui_local_delete, "_delete_tree_contents", interrupt_after_first_entry)
+    with pytest.raises(OSError, match="simulated interruption"):
+        clone_directory.finish_directory_move(registry, rename_id)
+    assert (roots[0] / "photos" / "archive" / "event" / "photo.jpg").exists()
+    assert clone_directory.describe_directory_rename(registry, rename_id)["status"] == "local_pending"
+
+    monkeypatch.setattr(tui_local_delete, "_delete_tree_contents", original_delete)
+    clone_directory.finish_directory_move(registry, rename_id)
+    assert not (roots[0] / "photos" / "event").exists()
+    assert clone_directory.describe_directory_rename(registry, rename_id)["status"] == "queued"
+
+
+def test_directory_move_cannot_cancel_while_partial_copy_needs_inspection(directory_environment, monkeypatch):
+    registry, roots = directory_environment
+    (roots[0] / "photos" / "archive").mkdir()
+    rename_id = clone_directory.start_directory_move(registry, "Photos", 1, "event", "archive/event")
+
+    def interrupted_copy(root, source, destination_fd, partial_relative, manifest, digest, progress):
+        partial = root / partial_relative
+        partial.mkdir()
+        raise CloneError(f"Inspect partial destination: {partial}")
+
+    def cross_device(*args, **kwargs):
+        raise OSError(errno.EXDEV, "cross-device")
+
+    monkeypatch.setattr(clone_directory, "_copy_directory", interrupted_copy)
+    monkeypatch.setattr(clone_directory, "rename_noreplace", cross_device)
+    with pytest.raises(CloneError, match="Inspect partial destination"):
+        clone_directory.finish_directory_move(registry, rename_id)
+    with pytest.raises(CloneError, match="staged source or partial destination"):
+        clone_directory.cancel_directory_move(registry, rename_id)
+    assert (roots[0] / "photos" / "event" / "photo.jpg").exists()
 
 
 def test_pending_directory_move_blocks_conflicting_clone_actions(directory_environment, tmp_path):

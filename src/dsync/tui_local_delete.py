@@ -85,7 +85,8 @@ def _directory_manifest(parent: Path, name: str, expected: RenameAnchor,
 
 
 def _delete_tree_contents(parent_fd: int, name: str, expected: RenameAnchor,
-                          manifest: str, progress: Callable[[], None] | None) -> None:
+                          manifest: str, progress: Callable[[], None] | None, *,
+                          allow_missing: bool = False) -> None:
     expected_files: dict[str, tuple[int, str]] = {}
     expected_directories: set[str] = set()
     for line in manifest.splitlines():
@@ -168,7 +169,8 @@ def _delete_tree_contents(parent_fd: int, name: str, expected: RenameAnchor,
         remove_contents(root_fd, ())
     finally:
         os.close(root_fd)
-    if seen_files != set(expected_files) or seen_directories != expected_directories:
+    if (not allow_missing and
+            (seen_files != set(expected_files) or seen_directories != expected_directories)):
         raise CloneError("The staged directory changed while it was being deleted.")
     current = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
     if (current.st_dev, current.st_ino) != (expected.device, expected.inode):
