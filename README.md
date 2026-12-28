@@ -335,6 +335,10 @@ computer, a fully written partial can still be verified and published; an incomp
 partial is kept for review.
 If clone membership or mappings change during a copy, the copied file may already exist but
 propagation is not queued; review and resume the pending copy with the current members.
+In **Copies**, **Resume pending copies** previews all resumable pending copies together; cancelled
+copies are excluded. Only the displayed copies are resumed, and the batch stops on the first error.
+Earlier copies and any partial progress remain. Each verified copy queues propagation, which still
+requires separate review and confirmation under **Jobs**.
 
 ### Rename or move a clone file
 

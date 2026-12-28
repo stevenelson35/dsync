@@ -4,11 +4,11 @@ import pytest
 from textual.widgets import Static
 
 from dsync import clone_copy, clone_queue, clone_rename
-from dsync.clones import CloneRegistry
+from dsync.clones import CloneError, CloneRegistry
 from dsync.inventory import initialize
 from dsync.tui import DsyncApp
 from dsync.tui_jobs import ConfirmApplyScreen, ConfirmBulkApplyScreen, ConfirmCancelJobScreen, JobsScreen
-from dsync.tui_copy_jobs import ConfirmCopyResumeScreen, CopyJobsScreen
+from dsync.tui_copy_jobs import ConfirmBulkCopyResumeScreen, ConfirmCopyResumeScreen, CopyJobsScreen
 from dsync.tui_rename_jobs import ConfirmBulkRenameScreen, ConfirmRenameJobScreen, RenameJobsScreen
 
 
@@ -978,6 +978,231 @@ async def open_copy_jobs(app, pilot):
     assert app.screen.preview is not None
 
 
+@pytest.fixture
+def pending_copies(pending_copy, tmp_path):
+    registry_path, roots, source, first = pending_copy
+    registry = CloneRegistry(registry_path)
+    second_source = tmp_path / "second.jpg"
+    second_source.write_bytes(b"second")
+    second = clone_copy.start_copy(registry, "Photos", 2, second_source, "second.jpg")
+    cancelled_source = tmp_path / "cancelled.jpg"
+    cancelled_source.write_bytes(b"cancelled")
+    cancelled = clone_copy.start_copy(registry, "Photos", 1, cancelled_source, "cancelled.jpg")
+    with registry.conn:
+        registry.conn.execute("INSERT INTO clone_job_cancellations VALUES (?)", (cancelled,))
+    queued_source = tmp_path / "queued.jpg"
+    queued_source.write_bytes(b"queued")
+    queued = clone_copy.start_copy(registry, "Photos", 1, queued_source, "queued.jpg")
+    clone_copy.finish_copy(registry, queued)
+    registry.close()
+    return registry_path, roots, source, first, second, cancelled, queued
+
+
+async def open_bulk_copies(app, pilot):
+    await pilot.click("#copy-jobs-resume-pending")
+    await app.workers.wait_for_complete()
+    await pilot.pause()
+    assert isinstance(app.screen, ConfirmBulkCopyResumeScreen)
+
+
+async def confirm_bulk_copies(app, pilot):
+    await pilot.click("#confirm-bulk-copy")
+    await app.workers.wait_for_complete()
+    await pilot.pause()
+    await app.workers.wait_for_complete()
+    await pilot.pause()
+
+
+@pytest.mark.parametrize("size", [(80, 24), (120, 40)])
+def test_bulk_copy_recovery_reviews_exact_jobs_and_excludes_cancelled(pending_copies, tmp_path, size):
+    registry_path, roots, source, first, second, cancelled, queued = pending_copies
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=size) as pilot:
+            await open_copy_jobs(app, pilot)
+            await open_bulk_copies(app, pilot)
+            assert [preview.id for preview in app.screen.previews] == [first, second]
+            details = str(app.screen.query_one("#bulk-copy-details", Static).content)
+            assert all(value in details for value in (first, second, "photo.jpg", "second.jpg", str(roots[1])))
+            assert cancelled not in details and queued not in details
+            await pilot.press("escape")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert not (roots[0] / "photo.jpg").exists()
+            await open_bulk_copies(app, pilot)
+            later_source = tmp_path / "later.jpg"
+            later_source.write_bytes(b"later")
+            registry = CloneRegistry(registry_path)
+            later = clone_copy.start_copy(registry, "Photos", 1, later_source, "later.jpg")
+            registry.close()
+            await confirm_bulk_copies(app, pilot)
+            assert "Resumed 2/2 copy job(s)" in str(app.screen.query_one("#copy-jobs-status", Static).content)
+            assert (roots[0] / "photo.jpg").read_bytes() == source.read_bytes() == b"photo data"
+            assert (roots[1] / "second.jpg").read_bytes() == b"second"
+            assert not (roots[1] / "photo.jpg").exists()
+            assert not (roots[0] / "second.jpg").exists()
+            assert not (roots[0] / "cancelled.jpg").exists()
+            assert not (roots[0] / "later.jpg").exists()
+            registry = CloneRegistry(registry_path)
+            try:
+                assert clone_copy.describe_copy(registry, later)["status"] == "pending"
+                assert {job["id"] for job in clone_queue.jobs(registry)} == {first, second, queued}
+            finally:
+                registry.close()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("change", ["mapping", "copy", "cancellation"])
+def test_bulk_copy_recovery_rechecks_all_previews(pending_copies, tmp_path, change):
+    registry_path, roots, _, _, second, _, _ = pending_copies
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await open_copy_jobs(app, pilot)
+            await open_bulk_copies(app, pilot)
+            registry = CloneRegistry(registry_path)
+            if change == "mapping":
+                roots[1].rename(tmp_path / "remounted")
+                registry.map_drive(tmp_path / "remounted")
+            elif change == "copy":
+                with registry.conn:
+                    registry.conn.execute("UPDATE clone_copies SET digest=? WHERE id=?", ("0" * 64, second))
+            else:
+                with registry.conn:
+                    registry.conn.execute("INSERT INTO clone_job_cancellations VALUES (?)", (second,))
+            registry.close()
+            await confirm_bulk_copies(app, pilot)
+            status = str(app.screen.query_one("#copy-jobs-status", Static).content)
+            assert "Stopped after 0/2" in status and "changed since preview" in status
+            assert not (roots[0] / "photo.jpg").exists()
+
+    asyncio.run(exercise())
+
+
+def test_bulk_copy_recovery_stops_at_conflict_and_retries(pending_copies):
+    registry_path, roots, _, first, second, _, _ = pending_copies
+    (roots[1] / "second.jpg").write_bytes(b"keep")
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await open_copy_jobs(app, pilot)
+            await open_bulk_copies(app, pilot)
+            await confirm_bulk_copies(app, pilot)
+            status = str(app.screen.query_one("#copy-jobs-status", Static).content)
+            assert "Stopped after 1/2" in status and "already queued" in status
+            assert (roots[0] / "photo.jpg").read_bytes() == b"photo data"
+            assert (roots[1] / "second.jpg").read_bytes() == b"keep"
+            registry = CloneRegistry(registry_path)
+            try:
+                assert clone_copy.describe_copy(registry, first)["status"] == "queued"
+                assert clone_copy.describe_copy(registry, second)["status"] == "pending"
+            finally:
+                registry.close()
+            (roots[1] / "second.jpg").unlink()
+            await open_bulk_copies(app, pilot)
+            assert [preview.id for preview in app.screen.previews] == [second]
+            await confirm_bulk_copies(app, pilot)
+            assert (roots[1] / "second.jpg").read_bytes() == b"second"
+
+    asyncio.run(exercise())
+
+
+def test_bulk_copy_recovery_rechecks_cancellation_during_batch(pending_copies, monkeypatch):
+    registry_path, roots, _, first, second, _, _ = pending_copies
+    finish = clone_copy.finish_copy
+
+    def cancel_next(registry, copy_id, *args, **kwargs):
+        result = finish(registry, copy_id, *args, **kwargs)
+        if copy_id == first:
+            with registry.conn:
+                registry.conn.execute("INSERT INTO clone_job_cancellations VALUES (?)", (second,))
+        return result
+
+    monkeypatch.setattr(clone_copy, "finish_copy", cancel_next)
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await open_copy_jobs(app, pilot)
+            await open_bulk_copies(app, pilot)
+            await confirm_bulk_copies(app, pilot)
+            status = str(app.screen.query_one("#copy-jobs-status", Static).content)
+            assert "Stopped after 1/2" in status and "changed since preview" in status
+            assert (roots[0] / "photo.jpg").exists()
+            assert not (roots[1] / "second.jpg").exists()
+
+    asyncio.run(exercise())
+
+
+def test_bulk_copy_recovery_retries_after_publish_before_queue(pending_copies, monkeypatch):
+    registry_path, roots, _, first, second, _, queued = pending_copies
+    insert_job = clone_queue._insert_job
+
+    def interrupt(registry, job_id, *args, **kwargs):
+        if job_id == second:
+            raise CloneError("simulated failure before queueing")
+        return insert_job(registry, job_id, *args, **kwargs)
+
+    monkeypatch.setattr(clone_queue, "_insert_job", interrupt)
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await open_copy_jobs(app, pilot)
+            await open_bulk_copies(app, pilot)
+            await confirm_bulk_copies(app, pilot)
+            status = str(app.screen.query_one("#copy-jobs-status", Static).content)
+            assert "Stopped after 1/2" in status and "may be partial, complete, or already queued" in status
+            assert (roots[1] / "second.jpg").read_bytes() == b"second"
+            registry = CloneRegistry(registry_path)
+            try:
+                assert clone_copy.describe_copy(registry, second)["status"] == "pending"
+                assert {job["id"] for job in clone_queue.jobs(registry)} == {first, queued}
+            finally:
+                registry.close()
+            monkeypatch.setattr(clone_queue, "_insert_job", insert_job)
+            await open_bulk_copies(app, pilot)
+            assert [preview.id for preview in app.screen.previews] == [second]
+            await confirm_bulk_copies(app, pilot)
+            registry = CloneRegistry(registry_path)
+            try:
+                assert {job["id"] for job in clone_queue.jobs(registry)} == {first, second, queued}
+            finally:
+                registry.close()
+
+    asyncio.run(exercise())
+
+
+def test_bulk_copy_recovery_leaves_offline_destination_pending(pending_copies, tmp_path):
+    registry_path, roots, _, first, second, _, _ = pending_copies
+    roots[1].rename(tmp_path / "offline")
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await open_copy_jobs(app, pilot)
+            await open_bulk_copies(app, pilot)
+            await confirm_bulk_copies(app, pilot)
+            assert "Stopped after 1/2" in str(app.screen.query_one("#copy-jobs-status", Static).content)
+            assert (roots[0] / "photo.jpg").exists()
+            (tmp_path / "offline").rename(roots[1])
+            await open_bulk_copies(app, pilot)
+            assert [preview.id for preview in app.screen.previews] == [second]
+            await confirm_bulk_copies(app, pilot)
+            assert (roots[1] / "second.jpg").exists()
+            registry = CloneRegistry(registry_path)
+            try:
+                assert {first, second}.issubset({job["id"] for job in clone_queue.jobs(registry)})
+            finally:
+                registry.close()
+
+    asyncio.run(exercise())
+
+
 def test_copy_jobs_show_cancelled_propagation(pending_copy):
     registry_path, roots, source, copy_id = pending_copy
     registry = CloneRegistry(registry_path)
@@ -990,6 +1215,7 @@ def test_copy_jobs_show_cancelled_propagation(pending_copy):
         async with app.run_test(size=(120, 40)) as pilot:
             await open_copy_jobs(app, pilot)
             assert app.screen.query_one("#copy-jobs-apply").disabled
+            assert app.screen.query_one("#copy-jobs-resume-pending").disabled
             assert "propagation job was cancelled" in str(app.screen.query_one("#copy-jobs-details", Static).content)
             assert not (roots[0] / "photo.jpg").exists()
             assert source.read_bytes() == b"photo data"

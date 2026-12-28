@@ -1,6 +1,7 @@
 """Review and resume interrupted copies into clone members."""
 
 import sqlite3
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -68,6 +69,21 @@ def _preview(registry: CloneRegistry, copy_id: str) -> CopyPreview:
     )
 
 
+def _pending_jobs(registry: CloneRegistry, set_name: str) -> list[tuple[str, str, bool]]:
+    set_id = registry.get_set(set_name)["id"]
+    rows = [row for row in clone_copy.copies(registry) if row["set_id"] == set_id and row["status"] == "pending"]
+    count = registry.conn.execute(
+        "SELECT COUNT(*) FROM clone_copies WHERE set_id=? AND status='pending'", (set_id,)
+    ).fetchone()[0]
+    if count != len(rows):
+        raise CloneError("Some copies have missing destination members; review the registry.")
+    cancelled = {row["id"] for row in registry.conn.execute(
+        """SELECT c.id FROM clone_copies c JOIN clone_job_cancellations j ON j.job_id=c.id
+           WHERE c.set_id=? AND c.status='pending'""", (set_id,)
+    )}
+    return [(row["id"], row["path"], row["id"] in cancelled) for row in rows]
+
+
 class ConfirmCopyResumeScreen(ModalScreen[bool]):
     BINDINGS = [("escape", "cancel", "Cancel")]
     DEFAULT_CSS = """
@@ -104,6 +120,51 @@ class ConfirmCopyResumeScreen(ModalScreen[bool]):
         self.dismiss(False)
 
 
+class ConfirmBulkCopyResumeScreen(ModalScreen[bool]):
+    BINDINGS = [("escape", "cancel", "Cancel")]
+    DEFAULT_CSS = """
+    ConfirmBulkCopyResumeScreen { align: center middle; }
+    ConfirmBulkCopyResumeScreen #bulk-copy-dialog {
+        width: 90%; max-width: 100; height: 80%; max-height: 28;
+        background: $surface; border: solid $primary; padding: 1 2;
+    }
+    ConfirmBulkCopyResumeScreen #bulk-copy-preview { height: 1fr; }
+    ConfirmBulkCopyResumeScreen #bulk-copy-actions { height: auto; }
+    ConfirmBulkCopyResumeScreen #bulk-copy-actions Button { margin-right: 1; }
+    """
+
+    def __init__(self, previews: tuple[CopyPreview, ...]):
+        super().__init__()
+        self.previews = previews
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="bulk-copy-dialog"):
+            yield Static(Text(f"Review {len(self.previews):,} pending copy job(s)"))
+            with VerticalScroll(id="bulk-copy-preview"):
+                yield Static(
+                    "Only the displayed copies will be resumed. Cancelled copies are excluded. "
+                    "Sources remain in place; propagation is queued for separate confirmation. "
+                    "Different destination files are not overwritten. The batch stops at the first "
+                    "error; earlier copies and partial progress remain."
+                )
+                details = Text()
+                for preview in self.previews:
+                    details.append(preview.description)
+                    details.append("\n\n")
+                yield Static(details, id="bulk-copy-details")
+            with Horizontal(id="bulk-copy-actions"):
+                yield Button("Resume copies", id="confirm-bulk-copy", variant="warning")
+                yield Button("Cancel", id="cancel-bulk-copy")
+
+    @on(Button.Pressed, "#confirm-bulk-copy")
+    def confirm(self) -> None:
+        self.dismiss(True)
+
+    @on(Button.Pressed, "#cancel-bulk-copy")
+    def action_cancel(self) -> None:
+        self.dismiss(False)
+
+
 class CopyCancelled(Exception):
     pass
 
@@ -117,14 +178,16 @@ class CopyJobsScreen(Screen):
     }
     CopyJobsScreen #copy-jobs-list, CopyJobsScreen #copy-jobs-detail-scroll { height: 1fr; }
     CopyJobsScreen #copy-jobs-status { height: auto; max-height: 7; overflow-y: auto; }
-    CopyJobsScreen #copy-jobs-actions { height: auto; }
-    CopyJobsScreen #copy-jobs-actions Button { min-width: 1; margin-right: 1; }
+    CopyJobsScreen #copy-jobs-actions, CopyJobsScreen #copy-jobs-bulk-actions { height: auto; }
+    CopyJobsScreen #copy-jobs-actions Button, CopyJobsScreen #copy-jobs-bulk-actions Button {
+        min-width: 1; margin-right: 1;
+    }
     """
 
     def __init__(self, registry_path: Path, set_name: str):
         super().__init__()
         self.registry_path, self.set_name = registry_path, set_name
-        self.jobs: list[tuple[str, str]] = []
+        self.jobs: list[tuple[str, str, bool]] = []
         self.preview: CopyPreview | None = None
         self.selected_id: str | None = None
         self.running = False
@@ -144,6 +207,8 @@ class CopyJobsScreen(Screen):
                     yield Button("Resume", id="copy-jobs-apply", compact=True, disabled=True)
                     yield Button("Refresh", id="copy-jobs-refresh", compact=True)
                     yield Button("Back", id="copy-jobs-back", compact=True)
+                with Horizontal(id="copy-jobs-bulk-actions"):
+                    yield Button("Resume pending copies", id="copy-jobs-resume-pending", compact=True, disabled=True)
         yield Footer()
 
     def on_mount(self) -> None:
@@ -151,7 +216,9 @@ class CopyJobsScreen(Screen):
 
     def load_jobs(self) -> None:
         self.preview = None
+        self.jobs = []
         self.query_one("#copy-jobs-apply", Button).disabled = True
+        self.query_one("#copy-jobs-resume-pending", Button).disabled = True
         self.query_one("#copy-jobs-list", OptionList).clear_options()
         self.query_one("#copy-jobs-details", Static).update("Loading copies...")
         self._load()
@@ -162,14 +229,7 @@ class CopyJobsScreen(Screen):
         try:
             registry = CloneRegistry(self.registry_path)
             try:
-                set_id = registry.get_set(self.set_name)["id"]
-                jobs = [(row["id"], row["path"]) for row in clone_copy.copies(registry)
-                        if row["set_id"] == set_id and row["status"] == "pending"]
-                count = registry.conn.execute(
-                    "SELECT COUNT(*) FROM clone_copies WHERE set_id=? AND status='pending'", (set_id,)
-                ).fetchone()[0]
-                if count != len(jobs):
-                    raise CloneError("Some copies have missing destination members; review the registry.")
+                jobs = _pending_jobs(registry, self.set_name)
             finally:
                 registry.close()
         except (CloneError, sqlite3.Error, OSError) as exc:
@@ -179,10 +239,14 @@ class CopyJobsScreen(Screen):
         if not worker.is_cancelled:
             self.app.call_from_thread(self._show_jobs, jobs)
 
-    def _show_jobs(self, jobs: list[tuple[str, str]]) -> None:
+    def _show_jobs(self, jobs: list[tuple[str, str, bool]]) -> None:
         self.jobs = jobs
+        self.query_one("#copy-jobs-resume-pending", Button).disabled = not any(
+            not cancelled for _, _, cancelled in jobs
+        )
         options = self.query_one("#copy-jobs-list", OptionList)
-        options.add_options([Option(Text(f"{path} [{job_id[:8]}]")) for job_id, path in jobs])
+        options.add_options([Option(Text(f"{path} {'(cancelled) ' if cancelled else ''}[{job_id[:8]}]"))
+                             for job_id, path, cancelled in jobs])
         if jobs:
             index = next((i for i, job in enumerate(jobs) if job[0] == self.selected_id), 0)
             options.highlighted = index
@@ -235,12 +299,102 @@ class CopyJobsScreen(Screen):
         def confirmed(accept: bool) -> None:
             if accept:
                 self.running = True
-                for selector in ("#copy-jobs-list", "#copy-jobs-apply", "#copy-jobs-refresh", "#copy-jobs-back"):
+                for selector in ("#copy-jobs-list", "#copy-jobs-apply", "#copy-jobs-resume-pending",
+                                 "#copy-jobs-refresh", "#copy-jobs-back"):
                     self.query_one(selector).disabled = True
                 self._status("Preparing copy...")
                 self._apply(preview)
 
         self.app.push_screen(ConfirmCopyResumeScreen(preview), confirmed)
+
+    @on(Button.Pressed, "#copy-jobs-resume-pending")
+    def resume_pending(self) -> None:
+        if self.running or not any(not cancelled for _, _, cancelled in self.jobs):
+            return
+        self.running = True
+        for selector in ("#copy-jobs-list", "#copy-jobs-apply", "#copy-jobs-resume-pending",
+                         "#copy-jobs-refresh", "#copy-jobs-back"):
+            self.query_one(selector).disabled = True
+        self._status("Preparing pending copies for review...")
+        self._prepare_bulk()
+
+    @work(thread=True, exclusive=True, group="copy-job-apply", exit_on_error=False)
+    def _prepare_bulk(self) -> None:
+        worker = get_current_worker()
+        try:
+            registry = CloneRegistry(self.registry_path)
+            try:
+                with clone_queue.job_lock(registry):
+                    previews = []
+                    for copy_id, _, cancelled in _pending_jobs(registry, self.set_name):
+                        if worker.is_cancelled:
+                            return
+                        if not cancelled:
+                            preview = _preview(registry, copy_id)
+                            if preview.cancelled or preview.status != "pending":
+                                raise CloneError("A copy changed during preparation; refresh and review again.")
+                            previews.append(preview)
+            finally:
+                registry.close()
+        except (CloneError, sqlite3.Error, OSError) as exc:
+            if not worker.is_cancelled:
+                self.app.call_from_thread(self._finished, f"Could not prepare copies: {exc}")
+            return
+        if not worker.is_cancelled:
+            if previews:
+                self.app.call_from_thread(self._confirm_bulk, tuple(previews))
+            else:
+                self.app.call_from_thread(self._finished, "No resumable pending copies.")
+
+    def _confirm_bulk(self, previews: tuple[CopyPreview, ...]) -> None:
+        def confirmed(accept: bool) -> None:
+            if accept:
+                self._status("Preparing reviewed copies...")
+                self._apply_bulk(previews)
+            else:
+                self._finished("No copies resumed.")
+
+        self.app.push_screen(ConfirmBulkCopyResumeScreen(previews), confirmed)
+
+    @work(thread=True, exclusive=True, group="copy-job-apply", exit_on_error=False)
+    def _apply_bulk(self, previews: tuple[CopyPreview, ...]) -> None:
+        worker = get_current_worker()
+        messages: deque[str] = deque(maxlen=4)
+        finished = 0
+        current: CopyPreview | None = None
+
+        def progress(message: str) -> None:
+            if worker.is_cancelled:
+                raise CopyCancelled()
+            messages.append(message)
+            self.app.call_from_thread(self._status, "\n".join(messages))
+
+        try:
+            registry = CloneRegistry(self.registry_path)
+            try:
+                with clone_queue.job_lock(registry):
+                    for current in previews:
+                        if worker.is_cancelled:
+                            raise CopyCancelled()
+                        if _preview(registry, current.id) != current:
+                            raise CloneError("Copy or mappings changed since preview; refresh and review again.")
+                    for current in previews:
+                        if _preview(registry, current.id) != current:
+                            raise CloneError("Copy or mappings changed since preview; refresh and review again.")
+                        progress(f"Copy {finished + 1}/{len(previews)}: {current.path}")
+                        clone_copy.finish_copy(registry, current.id, progress=progress, expected_members=current.members)
+                        finished += 1
+            finally:
+                registry.close()
+            result = f"Resumed {finished}/{len(previews)} copy job(s); review propagation under Jobs."
+        except CopyCancelled:
+            return
+        except (CloneError, sqlite3.Error, OSError) as exc:
+            job = f" at {current.path} [{current.id}]" if current is not None else ""
+            result = (f"Stopped after {finished}/{len(previews)} job(s){job}: {exc}. "
+                      "The current copy may be partial, complete, or already queued; review it before retrying.")
+        if not worker.is_cancelled:
+            self.app.call_from_thread(self._finished, "\n".join([*messages, result]))
 
     @work(thread=True, exclusive=True, group="copy-job-apply", exit_on_error=False)
     def _apply(self, preview: CopyPreview) -> None:
