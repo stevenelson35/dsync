@@ -8,6 +8,7 @@ import sqlite3
 import stat
 import time
 import uuid
+import errno
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 from typing import Callable, Generator
@@ -183,9 +184,48 @@ def _hash_at(fd: int, name: str, progress: Callable[[], None] | None = None) -> 
     return before, digest.hexdigest()
 
 
+def _cross_filesystem_move(root: Path, old: PurePosixPath, new: PurePosixPath, rename_id: str,
+                           size: int, digest: str, progress: Callable[[], None] | None = None) -> bool:
+    """Copy, verify, and publish a move across filesystems before unlinking the source."""
+    partial_name = f".dsync-move-{rename_id}.partial"
+    with _parent(root, old.parts[:-1]) as old_fd, _parent(root, new.parts[:-1]) as new_fd:
+        old_info = _stat_at(old_fd, old.name)
+        new_info = _stat_at(new_fd, new.name)
+        if old_info is not None and new_info is not None:
+            old_verified, old_digest = _hash_at(old_fd, old.name, progress)
+            new_verified, new_digest = _hash_at(new_fd, new.name, progress)
+            if (old_verified.st_size != size or new_verified.st_size != size
+                    or old_digest != digest or new_digest != digest):
+                raise CloneError(f"Both move names exist with differing contents: {old} and {new}")
+            os.unlink(old.name, dir_fd=old_fd)
+            os.fsync(old_fd)
+            return True
+        if new_info is not None:
+            new_verified, new_digest = _hash_at(new_fd, new.name, progress)
+            if new_verified.st_size != size or new_digest != digest:
+                raise CloneError(f"The published destination differs from the queued move: {new}")
+            if old_info is not None:
+                os.unlink(old.name, dir_fd=old_fd)
+                os.fsync(old_fd)
+            return True
+        clone_queue._copy_verified(
+            root / old, new_fd, new.name, new_fd, partial_name, size, digest,
+            lambda done, total: progress() if progress else None,
+        )
+        if _stat_at(new_fd, new.name) is None:
+            raise CloneError(f"The cross-filesystem destination was not published: {new}")
+        if _stat_at(old_fd, old.name) is not None:
+            os.unlink(old.name, dir_fd=old_fd)
+            os.fsync(old_fd)
+        _check_parent(root, old.parts[:-1], old_fd)
+        _check_parent(root, new.parts[:-1], new_fd)
+        return True
+
+
 def _rename_one(root: Path, old: PurePosixPath, new: PurePosixPath, size: int, digest: str,
                 progress: Callable[[], None] | None = None, *,
-                expected_destination: tuple[int, int] | None = None) -> bool:
+                expected_destination: tuple[int, int] | None = None,
+                rename_id: str | None = None) -> bool:
     """Rename one matching file, or accept an already-completed matching rename."""
     root_info = root.stat()
     renamed = False
@@ -211,7 +251,18 @@ def _rename_one(root: Path, old: PurePosixPath, new: PurePosixPath, size: int, d
                 current = _stat_at(old_fd, old.name)
                 if current is None or _fingerprint(current) != _fingerprint(before):
                     raise CloneError(f"File changed before renaming: {old}")
-                rename_noreplace(old_fd, old.name, new.name, destination_fd=new_fd)
+                try:
+                    rename_noreplace(old_fd, old.name, new.name, destination_fd=new_fd)
+                except OSError as exc:
+                    if exc.errno != errno.EXDEV:
+                        raise
+                    old_dev = os.fstat(old_fd).st_dev
+                    new_dev = os.fstat(new_fd).st_dev
+                    if old_dev == new_dev or rename_id is None:
+                        raise
+                    return _cross_filesystem_move(
+                        root, old, new, rename_id, size, digest, progress
+                    )
                 renamed = True
                 after = _stat_at(new_fd, new.name)
                 if after is None or (after.st_dev, after.st_ino) != (before.st_dev, before.st_ino):
@@ -429,7 +480,7 @@ def finish_file_rename(registry: CloneRegistry, rename_id: str,
         _check_other_sets(registry, rename["set_id"], members, old, new)
         _check_pending(registry, rename["set_id"], members, old, new, exclude=rename["id"])
         if not _rename_one(root, old, new, rename["size"], rename["digest"], progress,
-                           expected_destination=expected_destination):
+                           expected_destination=expected_destination, rename_id=rename["id"]):
             raise CloneError("The original, destination, or a required directory is missing.")
         if _member_path(member) != root:
             raise CloneError("Source drive changed during renaming; review both names before retrying.")
@@ -640,7 +691,8 @@ def apply_file_rename(registry: CloneRegistry, rename_id: str,
                     progress(f"Still verifying {member['drive_name']}:{old}")
                     last_report = now
 
-            if not _rename_one(root, old, new, rename["size"], rename["digest"], heartbeat):
+            if not _rename_one(root, old, new, rename["size"], rename["digest"], heartbeat,
+                               rename_id=rename["id"]):
                 if progress:
                     progress(f"Pending {member['drive_name']}: a file or required directory is missing.")
                 continue

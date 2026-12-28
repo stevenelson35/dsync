@@ -117,6 +117,64 @@ def test_browser_queue_tree_rechecks_source_before_queueing(tmp_path):
         registry.close()
 
 
+def test_browser_queue_tree_pause_rolls_back_partial_job_batch(tmp_path, monkeypatch):
+    registry_path = tmp_path / "state.sqlite3"
+    registry = CloneRegistry(registry_path)
+    registry.create("Photos")
+    roots = [tmp_path / name for name in ("a", "b")]
+    for root in roots:
+        root.mkdir()
+        initialize(root, root.name)
+        registry.add_member("Photos", root, root)
+    (roots[0] / "event").mkdir()
+    for name in ("one", "two"):
+        (roots[0] / "event" / name).write_text(name)
+    registry.close()
+    insert = clone_queue._insert_job
+    entered, release = threading.Event(), threading.Event()
+
+    def gate_first(*args, **kwargs):
+        insert(*args, **kwargs)
+        if not entered.is_set():
+            entered.set()
+            if not release.wait(10):
+                raise TimeoutError("Pause test timed out")
+
+    monkeypatch.setattr(clone_queue, "_insert_job", gate_first)
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.click("#browse")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            pane = list(app.screen.query(DirectoryPane))[1]
+            pane.query_one(".directory-entries").highlighted = next(
+                i for i, entry in enumerate(pane.entries) if entry[0] == "event"
+            )
+            await pilot.pause()
+            await pilot.click(pane.query_one(".queue-clone-tree"))
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await pilot.click("#tree-queue-confirm")
+            try:
+                assert await asyncio.to_thread(entered.wait, 5)
+                await pilot.click("#tree-queue-pause")
+            finally:
+                release.set()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert "no tree file jobs were queued" in str(app.screen.query_one("#tree-queue-status", Static).content)
+
+    asyncio.run(exercise())
+    registry = CloneRegistry(registry_path)
+    try:
+        assert not clone_queue.jobs(registry)
+        assert not (roots[1] / "event").exists()
+    finally:
+        registry.close()
+
+
 @pytest.mark.parametrize("size", [(80, 24), (120, 40)])
 def test_browser_quarantines_and_restores_clone_directory(tmp_path, size):
     registry_path = tmp_path / "state.sqlite3"

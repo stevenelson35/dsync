@@ -242,6 +242,47 @@ async def open_browser_copy(app, pilot):
     assert isinstance(app.screen, CloneCopyScreen)
 
 
+def test_browser_copy_outside_directory_into_clone(browser_copy_environment):
+    registry_path, source_dir, roots = browser_copy_environment
+    (source_dir / "event").mkdir()
+    (source_dir / "event" / "nested").mkdir()
+    (source_dir / "event" / "photo.jpg").write_bytes(b"outside photo")
+    (source_dir / "event" / "nested" / "raw.jpg").write_bytes(b"outside raw")
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.click("#browse")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            source_pane = list(app.screen.query(DirectoryPane))[0]
+            index = next(i for i, entry in enumerate(source_pane.entries) if entry[0] == "event")
+            source_pane.query_one(".directory-entries").highlighted = index
+            await pilot.pause()
+            await pilot.click(source_pane.query_one(".copy-to-other"))
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert isinstance(app.screen, CloneCopyScreen)
+            assert "regular file" in str(app.screen.query_one("#clone-copy-details", Static).content)
+            await pilot.click("#clone-copy-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert isinstance(app.screen, BrowserScreen)
+
+    asyncio.run(exercise())
+    registry = CloneRegistry(registry_path)
+    try:
+        assert (roots[0] / "event" / "photo.jpg").read_bytes() == b"outside photo"
+        assert (roots[0] / "event" / "nested" / "raw.jpg").read_bytes() == b"outside raw"
+        assert (source_dir / "event" / "photo.jpg").read_bytes() == b"outside photo"
+        assert {job["path"] for job in clone_queue.jobs(registry)} == {
+            "event/photo.jpg",
+            "event/nested/raw.jpg",
+        }
+    finally:
+        registry.close()
+
+
 @pytest.mark.parametrize("size", [(80, 24), (120, 40)])
 def test_browser_copy_previews_and_queues_without_removing_source(browser_copy_environment, size):
     registry_path, source_dir, roots = browser_copy_environment
@@ -338,6 +379,49 @@ def test_browser_copy_pause_keeps_recoverable_state(browser_copy_environment, mo
             finish(registry, copy["id"])
         assert (roots[0] / "photo.jpg").read_bytes() == b"photo data"
         assert len(clone_queue.jobs(registry)) == 1
+    finally:
+        registry.close()
+
+
+def test_bulk_clone_copy_outside_directories(browser_copy_environment):
+    registry_path, source, roots = browser_copy_environment
+    for name in ("event-a", "event-b"):
+        (source / name).mkdir()
+        (source / name / "photo.jpg").write_bytes(name.encode())
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.click("#browse")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            pane = list(app.screen.query(DirectoryPane))[0]
+            for name in ("event-a", "event-b"):
+                pane.query_one(".directory-entries").highlighted = next(
+                    i for i, entry in enumerate(pane.entries) if entry[0] == name
+                )
+                await pilot.pause()
+                await pilot.click(pane.query_one(".mark-entry"))
+                await pilot.pause(0.25)
+            await pilot.click(pane.query_one(".copy-marked-clones"))
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert isinstance(app.screen, BulkCloneCopyScreen)
+            await pilot.click("#bulk-local-copy-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+
+    asyncio.run(exercise())
+    registry = CloneRegistry(registry_path)
+    try:
+        assert (roots[0] / "event-a" / "photo.jpg").read_bytes() == b"event-a"
+        assert (roots[0] / "event-b" / "photo.jpg").read_bytes() == b"event-b"
+        assert {job["path"] for job in clone_queue.jobs(registry)} == {
+            "event-a/photo.jpg",
+            "event-b/photo.jpg",
+        }
+        assert (source / "event-a" / "photo.jpg").read_bytes() == b"event-a"
+        assert (source / "event-b" / "photo.jpg").read_bytes() == b"event-b"
     finally:
         registry.close()
 

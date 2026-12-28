@@ -105,7 +105,7 @@ class BulkLocalTransferScreen(ModalScreen[bool]):
                     "Only the displayed regular files will be copied into one clone member. Sources remain in place. "
                     "Each copy is journaled; other members require separate confirmation under Jobs. "
                     if self.clone_mode and copying else
-                    "Only the displayed regular files will be moved within one clone member on the same filesystem. "
+                    "Only the displayed regular files will be moved within one clone member. "
                     "Each source move is journaled; other members require separate confirmation under Renames. "
                     if self.clone_mode else
                     (

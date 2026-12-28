@@ -6,6 +6,7 @@ import sqlite3
 import stat
 import time
 import uuid
+from contextlib import nullcontext
 from pathlib import Path, PurePosixPath
 from typing import Callable
 
@@ -77,23 +78,52 @@ def _validate_directory(registry: CloneRegistry, source: RenameAnchor, destinati
     clone_directory._manifest(source.directory.root, PurePosixPath(source.name))
 
 
+def _validate_directory_to_clone(registry: CloneRegistry, source: RenameAnchor,
+                                 destination: DirectoryAnchor) -> None:
+    if not stat.S_ISDIR(source.mode):
+        raise CloneError("Copying a directory into a clone requires a directory.")
+    if (source.directory.root.resolve(strict=True) != source.directory.root
+            or destination.root.resolve(strict=True) != destination.root):
+        raise CloneError("Copy directories must be canonical paths without symlink aliases.")
+    if rename_anchor(source.directory.root, source.name) != source:
+        raise CloneError("The selected directory changed since preview.")
+    if directory_anchor(destination.root) != destination:
+        raise CloneError("The destination directory changed since preview.")
+    source_path = source.directory.root / source.name
+    if source_path == destination.root or source_path in destination.root.parents:
+        raise CloneError("A directory cannot be copied into itself.")
+    _check_local_rename(registry, source_path, True)
+    if os.path.lexists(destination.root / source.name):
+        raise CloneError("Destination already exists; nothing will be overwritten.")
+    clone_directory._manifest(source.directory.root, PurePosixPath(source.name))
+
+
 def copy_directory_local(registry_path: Path, source: RenameAnchor, destination: DirectoryAnchor,
-                         progress: Callable[[int, int], None] | None = None) -> Path:
+                         progress: Callable[[int, int], None] | None = None, *,
+                         allow_clone_destination: bool = False,
+                         registry: CloneRegistry | None = None) -> Path:
     """Copy a verified local directory tree without following links or replacing a destination."""
     if not clone_queue._SAFE_DIRECTORY_OPERATIONS:
         raise CloneError("Safe local directory copying requires directory-relative operations (Linux or WSL).")
     partial_name = f".dsync-local-copy-{uuid.uuid4().hex}.partial"
     partial_created = published = False
     source_dir = destination_dir = source_root_dir = partial_dir = -1
+    owned_registry = registry is None
     try:
-        registry = CloneRegistry(registry_path)
+        if registry is None:
+            registry = CloneRegistry(registry_path)
+        lock = clone_queue.job_lock(registry) if owned_registry else nullcontext()
         try:
-            with clone_queue.job_lock(registry):
+            with lock:
                 clone_copy._schema(registry)
                 with registry.conn:
                     registry.conn.execute("BEGIN IMMEDIATE")
-                    _validate_directory(registry, source, destination)
-                    _check_local_rename(registry, destination.root / partial_name, True)
+                    if allow_clone_destination:
+                        _validate_directory_to_clone(registry, source, destination)
+                    else:
+                        _validate_directory(registry, source, destination)
+                    if not allow_clone_destination:
+                        _check_local_rename(registry, destination.root / partial_name, True)
                     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
                     source_dir = os.open(source.directory.root, flags)
                     destination_dir = os.open(destination.root, flags)
@@ -221,7 +251,8 @@ def copy_directory_local(registry_path: Path, source: RenameAnchor, destination:
                         raise CloneError("The destination changed while publishing.")
                     os.fsync(destination_dir)
         finally:
-            registry.close()
+            if owned_registry:
+                registry.close()
         return destination.root / source.name
     except (OSError, sqlite3.Error, CloneError, RuntimeError) as exc:
         if partial_created:

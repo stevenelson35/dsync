@@ -194,6 +194,8 @@ def queue_tree_propagation(registry: CloneRegistry, set_name: str, member_number
                 progress()
             clone_queue._insert_job(registry, job_id, set_id, member["drive_id"], member["relative_path"],
                                     path.as_posix(), size, file_digest)
+        if progress:
+            progress()
     return [job_id for job_id, _, _, _ in jobs]
 
 

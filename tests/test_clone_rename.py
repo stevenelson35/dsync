@@ -1,7 +1,9 @@
 import errno
+import hashlib
 import json
 import os
 import sqlite3
+from pathlib import PurePosixPath
 
 import pytest
 from typer.testing import CliRunner
@@ -208,6 +210,23 @@ def test_move_refuses_destination_changed_after_journaling(rename_environment):
     assert (roots[0] / "photos" / "old.jpg").exists()
     assert not (destination / "new.jpg").exists()
     assert clone_rename.renames(registry)[0]["status"] == "local_pending"
+
+
+def test_cross_filesystem_move_helper_copies_verifies_and_removes_source(rename_environment):
+    registry, roots = rename_environment
+    root = roots[0] / "photos"
+    (root / "destination").mkdir()
+    move_id = "1234567890abcdef"
+    assert clone_rename._cross_filesystem_move(
+        root,
+        PurePosixPath("old.jpg"),
+        PurePosixPath("destination/new.jpg"),
+        move_id,
+        len(b"photo data"),
+        hashlib.sha256(b"photo data").hexdigest(),
+    )
+    assert not (root / "old.jpg").exists()
+    assert (root / "destination/new.jpg").read_bytes() == b"photo data"
 
 
 def test_move_cross_filesystem_failure_leaves_source_and_journal(rename_environment, monkeypatch):

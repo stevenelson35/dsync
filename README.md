@@ -241,7 +241,7 @@ For several regular files within one clone member, **Move clone marks** previews
 files and the other pane's destination, then journals each source move. Other members require
 separate confirmation under **Renames**. The batch stops at the first error; an interrupted
 journaled source move can be reviewed and resumed under **Renames**. The source and destination
-must be on the same filesystem.
+may be on different filesystems; the destination is copied and verified before the source is removed.
 
 The same **Move clone marks** action also supports marked directories, but a batch must contain
 only files or only directories. Each selected directory is independently tree-verified and journaled;
@@ -255,7 +255,10 @@ For an existing directory inside a clone member, **Queue tree** verifies the tre
 regular file, then queues all files atomically for separate confirmation under **Jobs**. This does
 not copy into the selected member, overwrite different files, or delete extras on targets. File jobs
 cannot preserve empty directories, so trees containing empty directories are refused. Copying an
-outside directory into a clone member is not yet supported.
+outside directory into a clone member, use **Copy to other pane**. It copies only regular files
+and directories, refuses empty-directory-only trees and symlinks, and queues propagation for the
+regular files. **Pause** stops the copy/queue operation at a safe checkpoint. Tree queueing stops at a safe
+checkpoint; a stopped batch queues no files.
 
 For a file or directory outside clone sets, **Local copy >** previews and copies it to the
 other pane, including across filesystems. It retains the source, never overwrites a destination,
@@ -397,8 +400,9 @@ For several regular files, mark them and choose **Copy clone marks**. The batch 
 destination, and clone member, then journals each confirmed copy independently. Target propagation
 still requires separate confirmation under **Jobs**. The batch stops at the first error; earlier copies
 remain and an interrupted copy can be resumed under **Copies**. **Pause** stops at a safe checkpoint;
-review any interrupted copy under **Copies**, then select remaining files again. Directories are not
-supported.
+review any interrupted copy under **Copies**, then select remaining entries again. Marked directories
+are copied as complete trees and regular-file jobs are queued for separate confirmation. Empty
+directories cannot be preserved and are refused.
 
 To move a regular file, select it in one pane, open a directory in the same clone member in the other,
 and choose **Move to other pane**. Review and confirm the move; the selected file is moved, not copied,

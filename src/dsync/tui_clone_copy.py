@@ -1,11 +1,13 @@
 """Preview and journal copying a browser file into a clone member."""
 
+import json
 import os
 import sqlite3
+import stat
 import threading
 import time
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from rich.text import Text
 from textual import on, work
@@ -15,10 +17,11 @@ from textual.screen import ModalScreen
 from textual.widgets import Button, Static
 from textual.worker import get_current_worker
 
-from . import clone_copy, clone_queue
+from . import clone_copy, clone_directory, clone_queue
 from .clone_compare import _fingerprint, _member_path
 from .clones import CloneError, CloneRegistry
-from .tui_files import DirectoryAnchor, RenameAnchor, directory_anchor
+from .tui_files import DirectoryAnchor, RenameAnchor, directory_anchor, rename_anchor
+from .tui_local_copy import _validate_directory_to_clone, copy_directory_local
 
 
 @dataclass(frozen=True)
@@ -30,6 +33,7 @@ class CloneCopyPreview:
     source: Path
     info: os.stat_result = field(compare=False)
     description: str
+    directory: bool = False
 
 
 def _preview(registry: CloneRegistry, set_name: str, source: RenameAnchor,
@@ -39,6 +43,59 @@ def _preview(registry: CloneRegistry, set_name: str, source: RenameAnchor,
     if directory_anchor(destination.root) != destination:
         raise CloneError("The destination directory changed since the selection.")
     members = registry.members(set_name)
+    if stat.S_ISDIR(source.mode):
+        _validate_directory_to_clone(registry, source, destination)
+        matches = []
+        for number, member in enumerate(members, 1):
+            try:
+                root = _member_path(member)
+            except CloneError:
+                continue
+            if destination.root.is_relative_to(root):
+                relative = destination.root.relative_to(root) / source.name
+                matches.append((number, member, root, relative.as_posix()))
+        if len(matches) != 1:
+            raise CloneError("Open a directory in exactly one accessible member of the selected clone set.")
+        number, member, root, relative = matches[0]
+        source_path = source.directory.root / source.name
+        source_inside_clone = False
+        for member_row in members:
+            try:
+                member_root = _member_path(member_row)
+            except CloneError:
+                continue
+            if source_path.is_relative_to(member_root):
+                source_inside_clone = True
+                break
+        if source_inside_clone:
+            raise CloneError("A directory already inside a clone set must use Queue tree.")
+        manifest, digest, info = clone_directory._manifest(source.directory.root, clone_directory._relative(source.name))
+        records = [json.loads(line) for line in manifest.splitlines() if line]
+        file_count = sum(record[0] == "file" for record in records)
+        files = [PurePosixPath(record[1]) for record in records if record[0] == "file"]
+        directories = [PurePosixPath(record[1]) for record in records if record[0] == "dir"]
+        ancestors = {parent for file in files for parent in file.parents}
+        if not files or any(directory not in ancestors for directory in directories):
+            raise CloneError(
+                "Directory propagation through file jobs cannot preserve empty directories; "
+                "nothing was copied."
+            )
+        targets = [
+            f"  {m['drive_name']} [{m['drive_id'][:8]}]: {m['root'] or '(not mapped)'} / {m['relative_path']}"
+            for m in members if (m["drive_id"], m["relative_path"]) != (member["drive_id"], member["relative_path"])
+        ]
+        description = (
+            f"Clone set: {set_name}\nFrom: {source_path}\nTo: {destination.root / source.name}\n"
+            f"{file_count:,} regular file(s); tree SHA-256: {digest}\n\n"
+            "Queue these members for later confirmation:\n" + "\n".join(targets) +
+            "\n\nThe original remains in place. The destination is copied without overwriting existing files "
+            "and separate file jobs queue propagation for regular files."
+        )
+        return CloneCopyPreview(
+            number, (member["drive_id"], member["relative_path"]),
+            tuple((m["drive_id"], m["relative_path"], m["root"]) for m in members),
+            relative, source_path, info, description, True,
+        )
     matches = []
     for number, member in enumerate(members, 1):
         try:
@@ -169,6 +226,50 @@ class CloneCopyScreen(ModalScreen[bool]):
 
         try:
             heartbeat()
+            if preview.directory:
+                def report_directory(done: int, total: int) -> None:
+                    heartbeat()
+                    if self.pause_requested.is_set():
+                        raise CloneCopyPaused()
+                    self.app.call_from_thread(
+                        self._status,
+                        f"Copying directory: {done:,} / {total:,} entries checked",
+                    )
+
+                copied = copy_directory_local(
+                    self.registry_path, self.source, self.destination, report_directory,
+                    allow_clone_destination=True,
+                )
+                if stat.S_ISDIR(preview.info.st_mode):
+                    manifest = clone_directory._manifest(
+                        copied.parent, clone_directory._relative(copied.name)
+                    )[0]
+                    has_files = any(
+                        json.loads(line)[0] == "file"
+                        for line in manifest.splitlines()
+                        if line
+                    )
+                    if has_files:
+                        from .tui_clone_directory import _preview_tree
+                        copied_anchor = rename_anchor(copied.parent, copied.name)
+                        registry = CloneRegistry(self.registry_path)
+                        try:
+                            with clone_queue.job_lock(registry):
+                                fresh = _preview_tree(
+                                    registry, self.set_name, copied_anchor, heartbeat
+                                )
+                                clone_directory.queue_tree_propagation(
+                                    registry, self.set_name, fresh.member_number, fresh.path, heartbeat,
+                                    expected_manifest=fresh.manifest,
+                                    expected_digest=fresh.digest,
+                                    expected_member=fresh.member_key,
+                                    expected_members=fresh.members,
+                                )
+                        finally:
+                            registry.close()
+                if not worker.is_cancelled:
+                    self.app.call_from_thread(self.dismiss, True)
+                return
             registry = CloneRegistry(self.registry_path)
             try:
                 with clone_queue.job_lock(registry):

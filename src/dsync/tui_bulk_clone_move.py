@@ -23,8 +23,6 @@ def _preview_all(registry: CloneRegistry, set_name: str, sources: tuple[RenameAn
         raise CloneError("Choose distinct clone files to move.")
     if any(source.directory != sources[0].directory for source in sources):
         raise CloneError("Marked entries must come from the same directory.")
-    if sources[0].directory.device != destination.device:
-        raise CloneError("Clone moves across filesystems are not supported.")
     entries = []
     for source in sources:
         try:

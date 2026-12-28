@@ -461,7 +461,7 @@ class DirectoryPane(Vertical):
         clone_rename_button = self.query_one(".clone-rename-entry", Button)
         clone_rename_button.label = "Clone dir move" if directory else "Clone rename"
         clone_rename_button.disabled = link or self.set_name is None
-        self.query_one(".copy-to-other", Button).disabled = link or directory or self.set_name is None
+        self.query_one(".copy-to-other", Button).disabled = link or self.set_name is None
         self.query_one(".move-to-other", Button).disabled = link or directory or self.set_name is None
         self.query_one(".move-local", Button).disabled = link
         self.query_one(".copy-local", Button).disabled = link

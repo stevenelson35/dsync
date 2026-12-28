@@ -1,6 +1,7 @@
 """Preview and journal marked file copies into a clone member."""
 
 import sqlite3
+import stat
 import time
 from pathlib import Path
 
@@ -9,20 +10,25 @@ from textual import work
 from textual.widgets import Button, Static
 from textual.worker import get_current_worker
 
-from . import clone_copy, clone_queue
+from . import clone_copy, clone_directory, clone_queue
 from .clone_compare import _fingerprint
 from .clones import CloneError, CloneRegistry
 from .tui_bulk_local_transfer import BulkLocalTransferScreen, BulkTransferPaused, BulkTransferStopped
 from .tui_clone_copy import CloneCopyPreview, _preview
-from .tui_files import DirectoryAnchor, RenameAnchor
+from .tui_clone_directory import _preview_tree
+from .tui_files import DirectoryAnchor, RenameAnchor, rename_anchor
+from .tui_local_copy import copy_directory_local
 
 
 def _preview_all(registry: CloneRegistry, set_name: str, sources: tuple[RenameAnchor, ...],
                  destination: DirectoryAnchor) -> tuple[tuple[RenameAnchor, CloneCopyPreview], ...]:
     if not sources or len({(source.directory, source.name) for source in sources}) != len(sources):
-        raise CloneError("Choose distinct files to copy.")
+        raise CloneError("Choose distinct entries to copy.")
     if any(source.directory != sources[0].directory for source in sources):
         raise CloneError("Marked entries must come from the same directory.")
+    kinds = {stat.S_ISDIR(source.mode) for source in sources}
+    if len(kinds) != 1:
+        raise CloneError("Copy clone marks must contain only files or only directories.")
     entries = []
     for source in sources:
         try:
@@ -134,6 +140,32 @@ class BulkCloneCopyScreen(BulkLocalTransferScreen):
                         latest = _preview(registry, self.set_name, current, self.destination)
                         if not _same_previews(((current, preview),), ((current, latest),)):
                             raise CloneError("The selection or clone members changed; review again.")
+                        if preview.directory:
+                            def report_directory(done: int, total: int) -> None:
+                                checkpoint()
+                                self.app.call_from_thread(
+                                    self._status,
+                                    f"Copying {current.name}: {done:,} / {total:,} entries checked",
+                                )
+
+                            copied = copy_directory_local(
+                                self.registry_path, current, self.destination, report_directory,
+                                allow_clone_destination=True, registry=registry,
+                            )
+                            copied_anchor = rename_anchor(copied.parent, copied.name)
+                            fresh_tree = _preview_tree(
+                                registry, self.set_name, copied_anchor, checkpoint
+                            )
+                            clone_directory.queue_tree_propagation(
+                                registry, self.set_name, fresh_tree.member_number, fresh_tree.path,
+                                checkpoint,
+                                expected_manifest=fresh_tree.manifest,
+                                expected_digest=fresh_tree.digest,
+                                expected_member=fresh_tree.member_key,
+                                expected_members=fresh_tree.members,
+                            )
+                            self.completed.append(current.name)
+                            continue
                         self.current_job = clone_copy.start_copy(
                             registry, self.set_name, preview.member_number, preview.source, preview.path,
                             progress=checkpoint, expected_member=preview.member_key, expected_stat=preview.info,

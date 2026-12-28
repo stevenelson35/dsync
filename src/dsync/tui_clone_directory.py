@@ -105,6 +105,10 @@ class TreePropagationPreview:
     description: str
 
 
+class TreeQueuePaused(Exception):
+    pass
+
+
 def _preview_tree(registry: CloneRegistry, set_name: str, anchor: RenameAnchor,
                   progress: Callable[[], None] | None = None) -> TreePropagationPreview:
     number, member, path = _source_member(registry, set_name, anchor)
@@ -160,6 +164,7 @@ class CloneDirectoryQueueScreen(ModalScreen[int]):
         self.registry_path, self.set_name, self.anchor = registry_path, set_name, anchor
         self.preview: TreePropagationPreview | None = None
         self.running = False
+        self.pause_requested = threading.Event()
 
     def compose(self) -> ComposeResult:
         with Vertical(id="tree-queue-dialog"):
@@ -169,6 +174,7 @@ class CloneDirectoryQueueScreen(ModalScreen[int]):
             yield Static("", id="tree-queue-status")
             with Horizontal(id="tree-queue-actions"):
                 yield Button("Queue files", id="tree-queue-confirm", variant="warning", compact=True, disabled=True)
+                yield Button("Pause", id="tree-queue-pause", compact=True, disabled=True)
                 yield Button("Cancel", id="tree-queue-cancel", compact=True)
 
     def on_mount(self) -> None:
@@ -207,6 +213,7 @@ class CloneDirectoryQueueScreen(ModalScreen[int]):
         self.running = False
         self.preview = None
         self.query_one("#tree-queue-confirm", Button).disabled = True
+        self.query_one("#tree-queue-pause", Button).disabled = True
         self.query_one("#tree-queue-cancel", Button).disabled = False
         self.query_one("#tree-queue-status", Static).update(Text(message))
 
@@ -217,6 +224,7 @@ class CloneDirectoryQueueScreen(ModalScreen[int]):
         self.running = True
         self.query_one("#tree-queue-confirm", Button).disabled = True
         self.query_one("#tree-queue-cancel", Button).disabled = True
+        self.query_one("#tree-queue-pause", Button).disabled = False
         self.query_one("#tree-queue-status", Static).update("Rechecking the tree before queueing...")
         self._queue(self.preview)
 
@@ -229,6 +237,8 @@ class CloneDirectoryQueueScreen(ModalScreen[int]):
             nonlocal last_report
             if worker.is_cancelled:
                 raise DirectoryMoveCancelled()
+            if self.pause_requested.is_set():
+                raise TreeQueuePaused()
             now = time.monotonic()
             if now - last_report >= 5:
                 self.app.call_from_thread(
@@ -252,6 +262,10 @@ class CloneDirectoryQueueScreen(ModalScreen[int]):
                 registry.close()
         except DirectoryMoveCancelled:
             return
+        except TreeQueuePaused:
+            if not worker.is_cancelled:
+                self.app.call_from_thread(self._error, "Paused; no tree file jobs were queued.")
+            return
         except (CloneError, sqlite3.Error, OSError) as exc:
             if not worker.is_cancelled:
                 self.app.call_from_thread(self._error, str(exc))
@@ -261,6 +275,13 @@ class CloneDirectoryQueueScreen(ModalScreen[int]):
 
     def _queue_status(self, message: str) -> None:
         self.query_one("#tree-queue-status", Static).update(Text(message))
+
+    @on(Button.Pressed, "#tree-queue-pause")
+    def pause(self) -> None:
+        if self.running and not self.query_one("#tree-queue-pause", Button).disabled:
+            self.pause_requested.set()
+            self.query_one("#tree-queue-pause", Button).disabled = True
+            self._queue_status("Pause requested; stopping at a safe checkpoint...")
 
     @on(Button.Pressed, "#tree-queue-cancel")
     def action_cancel(self) -> None:
