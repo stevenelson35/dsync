@@ -110,7 +110,8 @@ def _insert_job(registry: CloneRegistry, job_id: str, set_id: str, source_drive:
 
 
 def add_file(registry: CloneRegistry, name: str, member_number: int, relative_path: str,
-             progress: Callable[[], None] | None = None) -> str:
+             progress: Callable[[], None] | None = None, *,
+             expected_member: tuple[str, str] | None = None, expected_digest: str | None = None) -> str:
     """Remember this file's current content; do not copy it yet."""
     _schema(registry)
     set_id = registry.get_set(name)["id"]
@@ -120,6 +121,8 @@ def add_file(registry: CloneRegistry, name: str, member_number: int, relative_pa
     if member_number < 1 or member_number > len(members):
         raise CloneError(f"Member number must be between 1 and {len(members)}.")
     member = members[member_number - 1]
+    if expected_member is not None and (member["drive_id"], member["relative_path"]) != expected_member:
+        raise CloneError("Clone membership changed since comparison; compare again.")
     root = _member_path(member)
     relative = _relative(relative_path)
     path = _file_under(root, relative)
@@ -128,6 +131,8 @@ def add_file(registry: CloneRegistry, name: str, member_number: int, relative_pa
         digest = _hash_file(path, info, progress)
     except OSError as exc:
         raise CloneError(f"Cannot read source file {path}: {exc}") from exc
+    if expected_digest is not None and digest != expected_digest:
+        raise CloneError("Source file changed since comparison; compare again.")
     if _member_path(member) != root:
         raise CloneError("Source drive changed while reading the file.")
     job_id = uuid.uuid4().hex

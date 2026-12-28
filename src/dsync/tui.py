@@ -1,8 +1,9 @@
-"""Clone-set dashboard and read-only two-pane filesystem browser."""
+"""Clone-set dashboard, comparison results, and read-only file browser."""
 
 import os
 import sqlite3
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 from rich.text import Text
@@ -15,7 +16,7 @@ from textual.widgets.option_list import Option
 from textual.worker import get_current_worker
 
 from . import clone_queue
-from .clone_compare import _member_path, compare_set
+from .clone_compare import Comparison, _member_path, compare_set
 from .clones import CloneError, CloneRegistry
 from .inventory import InventoryError
 
@@ -231,6 +232,301 @@ class AddMemberScreen(ModalScreen[bool]):
         self.dismiss(False)
 
 
+@dataclass(frozen=True)
+class ComparisonResult:
+    name: str
+    set_id: str
+    members: tuple[tuple[str, str], ...]
+    count: int
+
+
+@dataclass(frozen=True)
+class Difference:
+    path: str
+    present: int
+    versions: int
+
+
+@dataclass(frozen=True)
+class DifferenceMember:
+    drive_id: str
+    member_path: str
+    name: str
+    kind: str | None
+    size: int | None
+    digest: str | None
+
+
+class ConfirmQueueScreen(ModalScreen[bool]):
+    BINDINGS = [("escape", "cancel", "Cancel")]
+
+    def __init__(self, path: str, member: DifferenceMember):
+        super().__init__()
+        self.path = path
+        self.member = member
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="dialog"):
+            yield Static(Text(
+                f"Queue {self.path}\n"
+                f"Source: {self.member.name} [{self.member.drive_id[:8]}]:{self.member.member_path}\n\n"
+                "This records a job; it does not copy files. Applying the job requires confirmation, "
+                "and different destination files will not be overwritten."
+            ))
+            with Horizontal(classes="dialog-actions"):
+                yield Button("Queue", id="confirm-queue")
+                yield Button("Cancel", id="cancel-queue")
+
+    @on(Button.Pressed, "#confirm-queue")
+    def confirm(self) -> None:
+        self.dismiss(True)
+
+    @on(Button.Pressed, "#cancel-queue")
+    def action_cancel(self) -> None:
+        self.dismiss(False)
+
+
+class DifferenceScreen(Screen):
+    PAGE_SIZE = 100
+    BINDINGS = [("escape", "back", "Dashboard")]
+
+    def __init__(self, registry_path: Path, result: ComparisonResult):
+        super().__init__()
+        self.registry_path = registry_path
+        self.result = result
+        self.page = 0
+        self.entries: list[Difference] = []
+        self.sources: list[DifferenceMember] = []
+        self.current_path: str | None = None
+        self.queueing = False
+
+    def compose(self) -> ComposeResult:
+        yield Header()
+        yield Static(Text(f"{self.result.name}: {self.result.count:,} differing path(s)"), id="difference-title")
+        with Horizontal(id="difference-columns"):
+            with Vertical(id="difference-paths-column"):
+                yield Static("Differing paths")
+                yield OptionList(id="difference-paths", markup=False)
+                with Horizontal(classes="difference-controls"):
+                    yield Button("Previous", id="difference-previous", compact=True)
+                    yield Button("Next", id="difference-next", compact=True)
+            with Vertical(id="difference-members-column"):
+                yield Static("Select a file version to queue")
+                yield OptionList(id="difference-members", markup=False)
+                yield Static("", id="difference-status")
+                with Horizontal(classes="difference-controls"):
+                    yield Button("Queue file", id="difference-queue", compact=True, disabled=True)
+                    yield Button("Back", id="difference-back", compact=True)
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self.load_page(0)
+
+    def _comparison(self, registry: CloneRegistry) -> Comparison:
+        item = registry.get_set(self.result.name)
+        members = tuple((row["drive_id"], row["relative_path"]) for row in registry.members(self.result.name))
+        if item["id"] != self.result.set_id or members != self.result.members:
+            raise CloneError("Clone membership changed since comparison; compare again.")
+        return Comparison(registry, item["id"], len(members))
+
+    def load_page(self, page: int) -> None:
+        self.page = page
+        self.entries = []
+        self.sources = []
+        self.current_path = None
+        self.query_one("#difference-paths", OptionList).clear_options()
+        self.query_one("#difference-members", OptionList).clear_options()
+        self.query_one("#difference-queue", Button).disabled = True
+        self.query_one("#difference-previous", Button).disabled = True
+        self.query_one("#difference-next", Button).disabled = True
+        self.query_one("#difference-status", Static).update("Loading differences...")
+        self._read_page(page)
+
+    @work(thread=True, exclusive=True, group="difference-page", exit_on_error=False)
+    def _read_page(self, page: int) -> None:
+        worker = get_current_worker()
+        try:
+            registry = CloneRegistry(self.registry_path)
+            try:
+                rows = self._comparison(registry).differences_page(self.PAGE_SIZE, page * self.PAGE_SIZE)
+                entries = [Difference(row["path"], row["present"], row["versions"]) for row in rows]
+            finally:
+                registry.close()
+        except (CloneError, sqlite3.Error, OSError) as exc:
+            if not worker.is_cancelled:
+                self.app.call_from_thread(self._error, str(exc))
+            return
+        if not worker.is_cancelled:
+            self.app.call_from_thread(self._show_page, page, entries)
+
+    def _show_page(self, page: int, entries: list[Difference]) -> None:
+        if page != self.page:
+            return
+        self.entries = entries
+        options = self.query_one("#difference-paths", OptionList)
+        options.add_options([
+            Option(Text(f"{item.path}  ({item.present}/{len(self.result.members)}; {item.versions} versions)"))
+            for item in entries
+        ])
+        self.query_one("#difference-previous", Button).disabled = page == 0
+        self.query_one("#difference-next", Button).disabled = (page + 1) * self.PAGE_SIZE >= self.result.count
+        self.query_one("#difference-status", Static).update(
+            "Select a path. Results may become stale; the source is checked again before queueing."
+            if entries else "No differences remain in this page; compare again."
+        )
+        if entries:
+            options.highlighted = 0
+            self.load_details(entries[0].path)
+
+    @on(Button.Pressed, "#difference-previous")
+    def previous(self) -> None:
+        if not self.queueing and self.page:
+            self.load_page(self.page - 1)
+
+    @on(Button.Pressed, "#difference-next")
+    def next(self) -> None:
+        if not self.queueing and (self.page + 1) * self.PAGE_SIZE < self.result.count:
+            self.load_page(self.page + 1)
+
+    @on(OptionList.OptionHighlighted, "#difference-paths")
+    def select_path(self, event: OptionList.OptionHighlighted) -> None:
+        if not self.queueing and event.option_index < len(self.entries):
+            self.load_details(self.entries[event.option_index].path)
+
+    def load_details(self, path: str) -> None:
+        self.current_path = path
+        self.sources = []
+        self.query_one("#difference-members", OptionList).clear_options()
+        self.query_one("#difference-queue", Button).disabled = True
+        self._read_details(path)
+
+    @work(thread=True, exclusive=True, group="difference-details", exit_on_error=False)
+    def _read_details(self, path: str) -> None:
+        worker = get_current_worker()
+        try:
+            registry = CloneRegistry(self.registry_path)
+            try:
+                rows = self._comparison(registry).details(path)
+                sources = [
+                    DifferenceMember(row["drive_id"], row["relative_path"], row["drive_name"],
+                                     row["kind"], row["size"], row["digest"])
+                    for row in rows
+                ]
+            finally:
+                registry.close()
+        except (CloneError, sqlite3.Error, OSError) as exc:
+            if not worker.is_cancelled:
+                self.app.call_from_thread(self._error, str(exc))
+            return
+        if not worker.is_cancelled:
+            self.app.call_from_thread(self._show_details, path, sources)
+
+    def _show_details(self, path: str, sources: list[DifferenceMember]) -> None:
+        if path != self.current_path or self.queueing:
+            return
+        self.sources = sources
+        options = self.query_one("#difference-members", OptionList)
+        options.clear_options()
+        for source in sources:
+            if source.kind == "file":
+                description = f"{source.size:,} bytes; SHA-256 {source.digest}"
+            else:
+                description = "directory" if source.kind == "dir" else "missing"
+            options.add_option(Option(
+                Text(f"{source.name} [{source.drive_id[:8]}]: {description}"),
+                disabled=source.kind != "file",
+            ))
+        options.highlighted = next((index for index, source in enumerate(sources)
+                                    if source.kind == "file"), None)
+        self.query_one("#difference-queue", Button).disabled = options.highlighted is None
+
+    @on(OptionList.OptionHighlighted, "#difference-members")
+    def select_source(self, event: OptionList.OptionHighlighted) -> None:
+        self.query_one("#difference-queue", Button).disabled = (
+            self.queueing or event.option_index >= len(self.sources)
+            or self.sources[event.option_index].kind != "file"
+        )
+
+    @on(Button.Pressed, "#difference-queue")
+    def queue_file(self) -> None:
+        index = self.query_one("#difference-members", OptionList).highlighted
+        if self.queueing or self.current_path is None or index is None or index >= len(self.sources):
+            return
+        source = self.sources[index]
+        if source.kind != "file" or source.digest is None:
+            return
+        path = self.current_path
+
+        def confirmed(accept: bool) -> None:
+            if accept:
+                self.queueing = True
+                for selector in ("#difference-paths", "#difference-members", "#difference-previous",
+                                 "#difference-next", "#difference-queue", "#difference-back"):
+                    self.query_one(selector).disabled = True
+                self.query_one("#difference-status", Static).update("Hashing source before queueing...")
+                self._queue_file(path, source)
+
+        self.app.push_screen(ConfirmQueueScreen(path, source), confirmed)
+
+    @work(thread=True, exclusive=True, group="queue-difference", exit_on_error=False)
+    def _queue_file(self, path: str, source: DifferenceMember) -> None:
+        worker = get_current_worker()
+        last_report = time.monotonic()
+
+        def report() -> None:
+            nonlocal last_report
+            if worker.is_cancelled:
+                raise ScanCancelled()
+            now = time.monotonic()
+            if now - last_report >= 5:
+                self.app.call_from_thread(self._queue_status, "Still hashing source before queueing...")
+                last_report = now
+
+        try:
+            registry = CloneRegistry(self.registry_path)
+            try:
+                with clone_queue.job_lock(registry):
+                    self._comparison(registry)
+                    number = self.result.members.index((source.drive_id, source.member_path)) + 1
+                    job_id = clone_queue.add_file(
+                        registry, self.result.name, number, path, progress=report,
+                        expected_member=(source.drive_id, source.member_path), expected_digest=source.digest,
+                    )
+            finally:
+                registry.close()
+            message = f"Queued {job_id}. No files copied; apply the job separately after confirmation."
+        except ScanCancelled:
+            return
+        except (CloneError, sqlite3.Error, OSError) as exc:
+            message = f"Could not queue file: {exc}"
+        if not worker.is_cancelled:
+            self.app.call_from_thread(self._queue_finished, message)
+
+    def _queue_status(self, message: str) -> None:
+        self.query_one("#difference-status", Static).update(Text(message))
+
+    def _queue_finished(self, message: str) -> None:
+        self.queueing = False
+        self.query_one("#difference-paths", OptionList).disabled = False
+        self.query_one("#difference-members", OptionList).disabled = False
+        self.query_one("#difference-back", Button).disabled = False
+        self.query_one("#difference-previous", Button).disabled = self.page == 0
+        self.query_one("#difference-next", Button).disabled = (self.page + 1) * self.PAGE_SIZE >= self.result.count
+        self.query_one("#difference-queue", Button).disabled = (
+            self.query_one("#difference-members", OptionList).highlighted is None
+        )
+        self._queue_status(message)
+
+    def _error(self, message: str) -> None:
+        self.query_one("#difference-queue", Button).disabled = True
+        self._queue_status(f"Cannot load comparison results: {message}")
+
+    @on(Button.Pressed, "#difference-back")
+    def action_back(self) -> None:
+        if not self.queueing:
+            self.app.pop_screen()
+
+
 class ScanCancelled(Exception):
     pass
 
@@ -255,7 +551,16 @@ class DsyncApp(App):
     .pane-controls Button { min-width: 1; margin-right: 1; }
     .directory-status { height: 2; }
     .directory-entries { height: 1fr; }
-    CreateSetScreen, AddMemberScreen { align: center middle; }
+    #difference-title { height: 1; text-style: bold; }
+    #difference-columns { height: 1fr; }
+    #difference-paths-column, #difference-members-column {
+        width: 1fr; border: solid $primary; padding: 0 1;
+    }
+    #difference-paths, #difference-members { height: 1fr; }
+    #difference-status { height: auto; max-height: 6; overflow-y: auto; }
+    .difference-controls { height: auto; }
+    .difference-controls Button { min-width: 1; margin-right: 1; }
+    CreateSetScreen, AddMemberScreen, ConfirmQueueScreen { align: center middle; }
     .dialog { width: 80; max-width: 90%; height: auto; background: $surface;
               border: solid $primary; padding: 1 2; }
     .dialog-error { height: auto; min-height: 1; color: $error; }
@@ -423,7 +728,11 @@ class DsyncApp(App):
                 last_report = now
 
         try:
+            members = tuple((row["drive_id"], row["relative_path"]) for row in registry.members(name))
             comparison = compare_set(registry, name, progress=report)
+            current_members = tuple((row["drive_id"], row["relative_path"]) for row in registry.members(name))
+            if members != current_members or len(members) != comparison.members:
+                raise CloneError("Clone membership changed during comparison; compare again.")
             count = 0
             examples = []
             for row in comparison.differences():
@@ -436,23 +745,28 @@ class DsyncApp(App):
             if examples:
                 message += "\n" + "\n".join(examples)
                 if count > len(examples):
-                    message += "\nUse `dsync clones compare NAME --paths` for all differences."
+                    message += "\nOpen the results to see all differences."
+            result = ComparisonResult(name, comparison.set_id, members, count) if count else None
         except ScanCancelled:
             return
         except (CloneError, sqlite3.Error, OSError) as exc:
             message = f"Comparison failed for {name}: {exc}"
+            result = None
         finally:
             registry.close()
         if not worker.is_cancelled:
-            self.call_from_thread(self._scan_finished, message)
+            self.call_from_thread(self._scan_finished, message, result)
 
     def _scan_message(self, message: str) -> None:
         self.query_one("#scan-status", Static).update(Text(message))
 
-    def _scan_finished(self, message: str) -> None:
+    def _scan_finished(self, message: str, result: ComparisonResult | None = None) -> None:
         self._scan_message(message)
         self.comparing = False
         self.query_one("#browse", Button).disabled = False
         self.query_one("#new-set", Button).disabled = False
         self.query_one("#sets", OptionList).disabled = False
         self.action_refresh_dashboard()
+        if result is not None:
+            self.push_screen(DifferenceScreen(self.registry_path, result),
+                             lambda _: self.action_refresh_dashboard())

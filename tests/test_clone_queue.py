@@ -52,6 +52,19 @@ def test_queue_never_overwrites_different_target(clone_set):
     assert clone_queue.targets(registry, job)[0]["status"] == "pending"
 
 
+def test_queue_rejects_source_or_member_changed_since_comparison(clone_set):
+    registry, roots = clone_set
+    member = registry.members("Photos")[0]
+    with pytest.raises(CloneError, match="membership changed"):
+        clone_queue.add_file(registry, "Photos", 1, "new.bin", expected_member=("other", "."))
+    with pytest.raises(CloneError, match="changed since comparison"):
+        clone_queue.add_file(registry, "Photos", 1, "new.bin",
+                             expected_member=(member["drive_id"], member["relative_path"]),
+                             expected_digest="0" * 64)
+    assert clone_queue.jobs(registry) == []
+    assert not (roots[1] / "photos" / "new.bin").exists()
+
+
 def test_queue_refuses_changed_source(clone_set):
     registry, roots = clone_set
     job = clone_queue.add_file(registry, "Photos", 1, "new.bin")

@@ -13,6 +13,14 @@ from .clones import CloneError, CloneRegistry
 from .inventory import InventoryError, marker
 
 
+_DIFFERENCES_SQL = """SELECT path, SUM(copies) AS present, COUNT(*) AS versions
+                      FROM (SELECT path, kind, size, digest, COUNT(*) AS copies
+                            FROM clone_entries WHERE set_id=?
+                            GROUP BY path, kind, size, digest)
+                      GROUP BY path HAVING present != ? OR versions != 1
+                      ORDER BY path"""
+
+
 @dataclass
 class Comparison:
     registry: CloneRegistry
@@ -20,14 +28,11 @@ class Comparison:
     members: int
 
     def differences(self) -> sqlite3.Cursor:
+        return self.registry.conn.execute(_DIFFERENCES_SQL, (self.set_id, self.members))
+
+    def differences_page(self, limit: int, offset: int) -> sqlite3.Cursor:
         return self.registry.conn.execute(
-            """SELECT path, SUM(copies) AS present, COUNT(*) AS versions
-               FROM (SELECT path, kind, size, digest, COUNT(*) AS copies
-                     FROM clone_entries WHERE set_id=?
-                     GROUP BY path, kind, size, digest)
-               GROUP BY path HAVING present != ? OR versions != 1
-               ORDER BY path""",
-            (self.set_id, self.members),
+            _DIFFERENCES_SQL + " LIMIT ? OFFSET ?", (self.set_id, self.members, limit, offset)
         )
 
     def details(self, path: str) -> sqlite3.Cursor:
