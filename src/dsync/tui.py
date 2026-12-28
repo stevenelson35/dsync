@@ -331,9 +331,9 @@ class DirectoryPane(Vertical):
         quarantine = self.query_one(".quarantine-entry", Button)
         quarantine.label = "Restore" if original_name(name) is not None else "Quarantine"
         quarantine.disabled = link or directory or self.set_name is None
-        self.query_one(".quarantine-clones", Button).disabled = (
-            link or directory or self.set_name is None or original_name(name) is not None
-        )
+        quarantine_clones = self.query_one(".quarantine-clones", Button)
+        quarantine_clones.label = "Restore clones" if original_name(name) is not None else "Quarantine clones"
+        quarantine_clones.disabled = link or directory or self.set_name is None
         self.query_one(".delete-entry", Button).disabled = (
             link or directory or self.set_name is None or original_name(name) is None
         )
@@ -396,15 +396,19 @@ class DirectoryPane(Vertical):
             return
         try:
             anchor = rename_anchor(self.current, self.selected_entry)
-            name = quarantine_name(anchor)
-            screen = CloneRenameScreen(self.registry_path, self.set_name, anchor, quarantine_name=name)
+            original = original_name(anchor.name)
+            name = original if original is not None else quarantine_name(anchor)
+            screen = CloneRenameScreen(
+                self.registry_path, self.set_name, anchor, quarantine_destination=name, restoring=original is not None
+            )
         except CloneError as exc:
             self.query_one(".directory-status", Static).update(Text(str(exc)))
             return
 
         def quarantined(path: Path | None) -> None:
             if path is not None:
-                self.notify("Quarantined locally; review pending targets under Renames.")
+                action = "Restored" if screen.restoring else "Quarantined"
+                self.notify(f"{action} locally; review pending targets under Renames.")
             if path is not None or screen.rename_id is not None:
                 self.load_directory(anchor.directory.root)
 

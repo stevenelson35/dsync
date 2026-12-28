@@ -250,6 +250,13 @@ are renamed, existing names are never overwritten, and missing or offline target
 Interrupted source or target renames can be resumed under **Renames**. This is reversible
 preparation, not permanent or propagated deletion; no file is deleted by this action.
 
+Select a quarantined clone file and choose **Restore clones** to preview a journaled return to
+its original name. Confirming restores the selected copy and queues the others for separate
+confirmation under **Renames**. Only matching files with the exact same quarantine name are
+eligible; independently quarantined copies with different names remain pending and are not
+guessed. Existing originals are never overwritten, and a pending conflicting quarantine must
+be resolved first. Interrupted source and target renames can be resumed under **Renames**.
+
 To permanently delete a quarantined regular file, select it and choose **Delete...**. Review the
 exact path and type `DELETE` to confirm. This removes only the selected copy, with no recycle bin
 or undo; it does not queue or propagate deletion to other members. The file is first renamed to

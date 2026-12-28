@@ -1907,6 +1907,230 @@ def test_clone_quarantine_job_keeps_offline_target_pending(browser_move_environm
     assert (roots[1] / name).read_bytes() == b"photo data"
 
 
+def make_quarantined_clones(roots):
+    name = ".dsync-quarantine-" + "a" * 32 + "--photo.jpg"
+    for root in roots:
+        (root / "photo.jpg").rename(root / name)
+    return name
+
+
+async def open_clone_restore_job(app, pilot, name):
+    await pilot.click("#browse")
+    await app.workers.wait_for_complete()
+    await pilot.pause()
+    pane = list(app.screen.query(DirectoryPane))[0]
+    pane.query_one(".directory-entries").highlighted = next(
+        i for i, entry in enumerate(pane.entries) if entry[0] == name
+    )
+    await pilot.pause()
+    button = pane.query_one(".quarantine-clones")
+    assert str(button.label) == "Restore clones"
+    await pilot.click(button)
+    assert isinstance(app.screen, CloneRenameScreen)
+    assert app.screen.query_one("#clone-rename-name", Input).disabled
+    await pilot.click("#clone-rename-preview-button")
+    await pilot.pause()
+    return pane
+
+
+@pytest.mark.parametrize("size", [(80, 24), (120, 40)])
+def test_clone_restore_job_requires_separate_target_confirmation(browser_move_environment, size):
+    registry_path, roots = browser_move_environment
+    name = make_quarantined_clones(roots)
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=size) as pilot:
+            pane = await open_clone_restore_job(app, pilot, name)
+            preview = str(app.screen.query_one("#clone-rename-preview", Static).content)
+            assert "exact quarantine name" in preview and "separate confirmation" in preview
+            assert app.screen.preview.new_name == "photo.jpg"
+            await pilot.press("escape")
+            assert all((root / name).exists() and not (root / "photo.jpg").exists() for root in roots)
+            await pilot.pause(0.25)
+            await pilot.click(pane.query_one(".quarantine-clones"))
+            await pilot.click("#clone-rename-preview-button")
+            assert await pilot.click("#clone-rename-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert (roots[0] / "photo.jpg").read_bytes() == b"photo data"
+            assert not (roots[0] / name).exists()
+            assert (roots[1] / name).exists() and not (roots[1] / "photo.jpg").exists()
+            await pilot.press("escape")
+            await pilot.click("#rename-jobs")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await pilot.click("#rename-jobs-apply")
+            await pilot.press("escape")
+            assert (roots[1] / name).exists() and not (roots[1] / "photo.jpg").exists()
+            await pilot.click("#rename-jobs-apply")
+            await pilot.click("#rename-job-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert all((root / "photo.jpg").read_bytes() == b"photo data" for root in roots)
+            assert all(not (root / name).exists() for root in roots)
+
+    asyncio.run(exercise())
+
+
+def test_clone_restore_job_never_overwrites_existing_target(browser_move_environment):
+    registry_path, roots = browser_move_environment
+    name = make_quarantined_clones(roots)
+    (roots[1] / "photo.jpg").write_bytes(b"newer")
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await open_clone_restore_job(app, pilot, name)
+            await pilot.click("#clone-rename-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+
+    asyncio.run(exercise())
+    registry = CloneRegistry(registry_path)
+    try:
+        job_id = clone_rename.renames(registry)[0]["id"]
+        with pytest.raises(CloneError, match="Both names exist"):
+            clone_rename.apply_file_rename(registry, job_id)
+        assert clone_rename.targets(registry, job_id)[0]["status"] == "pending"
+    finally:
+        registry.close()
+    assert (roots[1] / "photo.jpg").read_bytes() == b"newer"
+    assert (roots[1] / name).read_bytes() == b"photo data"
+
+
+def test_clone_restore_job_rejects_existing_local_original(browser_move_environment):
+    registry_path, roots = browser_move_environment
+    name = make_quarantined_clones(roots)
+    (roots[0] / "photo.jpg").write_bytes(b"newer")
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(80, 24)) as pilot:
+            await open_clone_restore_job(app, pilot, name)
+            assert "Destination already exists" in str(app.screen.query_one("#clone-rename-preview", Static).content)
+            assert app.screen.query_one("#clone-rename-confirm").disabled
+            assert (roots[0] / "photo.jpg").read_bytes() == b"newer"
+            assert (roots[0] / name).read_bytes() == b"photo data"
+
+    asyncio.run(exercise())
+
+
+def test_clone_restore_job_does_not_guess_other_quarantine_names(browser_move_environment):
+    registry_path, roots = browser_move_environment
+    name = make_quarantined_clones(roots)
+    different_name = ".dsync-quarantine-" + "b" * 32 + "--photo.jpg"
+    (roots[1] / name).rename(roots[1] / different_name)
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await open_clone_restore_job(app, pilot, name)
+            await pilot.click("#clone-rename-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+
+    asyncio.run(exercise())
+    registry = CloneRegistry(registry_path)
+    try:
+        job_id = clone_rename.renames(registry)[0]["id"]
+        assert clone_rename.apply_file_rename(registry, job_id) == 1
+        assert clone_rename.targets(registry, job_id)[0]["status"] == "pending"
+    finally:
+        registry.close()
+    assert (roots[1] / different_name).read_bytes() == b"photo data"
+    assert not (roots[1] / "photo.jpg").exists()
+
+
+def test_clone_restore_job_accepts_completed_quarantine(browser_move_environment):
+    registry_path, roots = browser_move_environment
+    name = ".dsync-quarantine-" + "a" * 32 + "--photo.jpg"
+    registry = CloneRegistry(registry_path)
+    try:
+        quarantine_id = clone_rename.start_file_rename(registry, "Photos", 1, "photo.jpg", name)
+        clone_rename.finish_file_rename(registry, quarantine_id)
+        assert clone_rename.apply_file_rename(registry, quarantine_id) == 0
+    finally:
+        registry.close()
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await open_clone_restore_job(app, pilot, name)
+            await pilot.click("#clone-rename-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+
+    asyncio.run(exercise())
+    registry = CloneRegistry(registry_path)
+    try:
+        jobs = clone_rename.renames(registry)
+        restore = next(job for job in jobs if job["id"] != quarantine_id)
+        assert clone_rename.apply_file_rename(registry, restore["id"]) == 0
+    finally:
+        registry.close()
+    assert all((root / "photo.jpg").read_bytes() == b"photo data" for root in roots)
+
+
+def test_clone_restore_job_refuses_pending_quarantine(browser_move_environment):
+    registry_path, roots = browser_move_environment
+    name = ".dsync-quarantine-" + "a" * 32 + "--photo.jpg"
+    registry = CloneRegistry(registry_path)
+    try:
+        job_id = clone_rename.start_file_rename(registry, "Photos", 1, "photo.jpg", name)
+        clone_rename.finish_file_rename(registry, job_id)
+    finally:
+        registry.close()
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await open_clone_restore_job(app, pilot, name)
+            assert "pending rename" in str(app.screen.query_one("#clone-rename-preview", Static).content)
+            assert app.screen.query_one("#clone-rename-confirm").disabled
+            assert (roots[0] / name).exists() and (roots[1] / "photo.jpg").exists()
+
+    asyncio.run(exercise())
+
+
+def test_clone_restore_job_resumes_interrupted_source(browser_move_environment, monkeypatch):
+    registry_path, roots = browser_move_environment
+    name = make_quarantined_clones(roots)
+    rename_one = clone_rename._rename_one
+
+    def interrupt(*args, **kwargs):
+        rename_one(*args, **kwargs)
+        raise CloneError("simulated interruption")
+
+    monkeypatch.setattr(clone_rename, "_rename_one", interrupt)
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await open_clone_restore_job(app, pilot, name)
+            await pilot.click("#clone-rename-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert "Journaled job" in str(app.screen.query_one("#clone-rename-preview", Static).content)
+            job_id = app.screen.rename_id
+            assert job_id and (roots[0] / "photo.jpg").exists()
+            return job_id
+
+    job_id = asyncio.run(exercise())
+    monkeypatch.setattr(clone_rename, "_rename_one", rename_one)
+    registry = CloneRegistry(registry_path)
+    try:
+        assert clone_rename.describe_rename(registry, job_id)["status"] == "local_pending"
+        clone_rename.finish_file_rename(registry, job_id)
+        assert clone_rename.targets(registry, job_id)[0]["status"] == "pending"
+    finally:
+        registry.close()
+    assert (roots[0] / "photo.jpg").read_bytes() == b"photo data"
+    assert (roots[1] / name).exists()
+
+
 @pytest.mark.parametrize("change", ["source", "symlink", "destination", "pending"])
 def test_quarantine_rechecks_before_changing_file(browser_move_environment, change):
     registry_path, roots = browser_move_environment
