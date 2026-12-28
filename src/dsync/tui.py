@@ -9,7 +9,7 @@ from pathlib import Path
 from rich.text import Text
 from textual import on, work
 from textual.app import App, ComposeResult
-from textual.containers import Horizontal, Vertical
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.message import Message
 from textual.screen import ModalScreen, Screen
 from textual.widgets import Button, Footer, Header, Input, OptionList, Static
@@ -549,6 +549,55 @@ class ConfirmQueueScreen(ModalScreen[bool]):
         self.dismiss(False)
 
 
+class ConfirmBulkQueueScreen(ModalScreen[bool]):
+    BINDINGS = [("escape", "cancel", "Cancel")]
+    DEFAULT_CSS = """
+    ConfirmBulkQueueScreen { align: center middle; }
+    ConfirmBulkQueueScreen #bulk-queue-dialog {
+        width: 90%; max-width: 100; height: 80%; max-height: 28;
+        background: $surface; border: solid $primary; padding: 1 2;
+    }
+    ConfirmBulkQueueScreen #bulk-queue-preview { height: 1fr; }
+    ConfirmBulkQueueScreen #bulk-queue-actions { height: auto; }
+    ConfirmBulkQueueScreen #bulk-queue-actions Button { margin-right: 1; }
+    """
+
+    def __init__(self, marked: tuple[tuple[str, DifferenceMember], ...],
+                 members: tuple[tuple[str, str], ...]):
+        super().__init__()
+        self.marked = marked
+        self.members = members
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="bulk-queue-dialog"):
+            yield Static(Text(f"Review {len(self.marked):,} marked file(s)"))
+            with VerticalScroll(id="bulk-queue-preview"):
+                yield Static(
+                    "These jobs target the other clone members. Queueing does not copy files; "
+                    "applying requires separate confirmation. Queueing stops on the first error; "
+                    "earlier jobs remain queued."
+                )
+                details = Text("\nClone members (each source queues to the others):\n")
+                for drive_id, member_path in self.members:
+                    details.append(f"  [{drive_id[:8]}]:{member_path}\n")
+                for path, source in self.marked:
+                    assert source.size is not None and source.digest is not None
+                    details.append(f"\n{path}\n  Source: {source.name} [{source.drive_id[:8]}]:"
+                                   f"{source.member_path}\n  {source.size:,} bytes; SHA-256 {source.digest}\n")
+                yield Static(details, id="bulk-queue-details")
+            with Horizontal(id="bulk-queue-actions"):
+                yield Button("Queue marked", id="confirm-bulk-queue", variant="warning")
+                yield Button("Cancel", id="cancel-bulk-queue")
+
+    @on(Button.Pressed, "#confirm-bulk-queue")
+    def confirm(self) -> None:
+        self.dismiss(True)
+
+    @on(Button.Pressed, "#cancel-bulk-queue")
+    def action_cancel(self) -> None:
+        self.dismiss(False)
+
+
 class DifferenceScreen(Screen):
     PAGE_SIZE = 100
     BINDINGS = [("escape", "back", "Dashboard")]
@@ -561,6 +610,8 @@ class DifferenceScreen(Screen):
         self.entries: list[Difference] = []
         self.sources: list[DifferenceMember] = []
         self.current_path: str | None = None
+        self.marked: dict[str, DifferenceMember] = {}
+        self.details_loading = True
         self.queueing = False
 
     def compose(self) -> ComposeResult:
@@ -580,6 +631,10 @@ class DifferenceScreen(Screen):
                 with Horizontal(classes="difference-controls"):
                     yield Button("Queue file", id="difference-queue", compact=True, disabled=True)
                     yield Button("Back", id="difference-back", compact=True)
+                yield Static("0 marked", id="difference-mark-count")
+                with Horizontal(classes="difference-controls"):
+                    yield Button("Mark", id="difference-mark", compact=True, disabled=True)
+                    yield Button("Queue marked", id="difference-queue-marked", compact=True, disabled=True)
         yield Footer()
 
     def on_mount(self) -> None:
@@ -594,12 +649,15 @@ class DifferenceScreen(Screen):
 
     def load_page(self, page: int) -> None:
         self.page = page
+        self.details_loading = True
         self.entries = []
         self.sources = []
         self.current_path = None
         self.query_one("#difference-paths", OptionList).clear_options()
         self.query_one("#difference-members", OptionList).clear_options()
         self.query_one("#difference-queue", Button).disabled = True
+        self.query_one("#difference-mark", Button).disabled = True
+        self.query_one("#difference-queue-marked", Button).disabled = True
         self.query_one("#difference-previous", Button).disabled = True
         self.query_one("#difference-next", Button).disabled = True
         self.query_one("#difference-status", Static).update("Loading differences...")
@@ -628,7 +686,7 @@ class DifferenceScreen(Screen):
         self.entries = entries
         options = self.query_one("#difference-paths", OptionList)
         options.add_options([
-            Option(Text(f"{item.path}  ({item.present}/{len(self.result.members)}; {item.versions} versions)"))
+            Option(self._path_label(item))
             for item in entries
         ])
         self.query_one("#difference-previous", Button).disabled = page == 0
@@ -640,6 +698,9 @@ class DifferenceScreen(Screen):
         if entries:
             options.highlighted = 0
             self.load_details(entries[0].path)
+        else:
+            self.details_loading = False
+            self._mark_controls()
 
     @on(Button.Pressed, "#difference-previous")
     def previous(self) -> None:
@@ -657,10 +718,13 @@ class DifferenceScreen(Screen):
             self.load_details(self.entries[event.option_index].path)
 
     def load_details(self, path: str) -> None:
+        self.details_loading = True
         self.current_path = path
         self.sources = []
         self.query_one("#difference-members", OptionList).clear_options()
         self.query_one("#difference-queue", Button).disabled = True
+        self.query_one("#difference-mark", Button).disabled = True
+        self.query_one("#difference-queue-marked", Button).disabled = True
         self._read_details(path)
 
     @work(thread=True, exclusive=True, group="difference-details", exit_on_error=False)
@@ -687,6 +751,7 @@ class DifferenceScreen(Screen):
     def _show_details(self, path: str, sources: list[DifferenceMember]) -> None:
         if path != self.current_path or self.queueing:
             return
+        self.details_loading = False
         self.sources = sources
         options = self.query_one("#difference-members", OptionList)
         options.clear_options()
@@ -699,16 +764,129 @@ class DifferenceScreen(Screen):
                 Text(f"{source.name} [{source.drive_id[:8]}]: {description}"),
                 disabled=source.kind != "file",
             ))
-        options.highlighted = next((index for index, source in enumerate(sources)
-                                    if source.kind == "file"), None)
-        self.query_one("#difference-queue", Button).disabled = options.highlighted is None
+        marked = self.marked.get(path)
+        options.highlighted = next((index for index, source in enumerate(sources) if source == marked), None)
+        if options.highlighted is None:
+            options.highlighted = next((index for index, source in enumerate(sources)
+                                        if source.kind == "file"), None)
+        self._mark_controls()
 
     @on(OptionList.OptionHighlighted, "#difference-members")
-    def select_source(self, event: OptionList.OptionHighlighted) -> None:
-        self.query_one("#difference-queue", Button).disabled = (
-            self.queueing or event.option_index >= len(self.sources)
-            or self.sources[event.option_index].kind != "file"
+    def select_source(self, _event: OptionList.OptionHighlighted) -> None:
+        self._mark_controls()
+
+    def _selected_source(self) -> DifferenceMember | None:
+        index = self.query_one("#difference-members", OptionList).highlighted
+        if index is None or index >= len(self.sources):
+            return None
+        source = self.sources[index]
+        return source if source.kind == "file" and source.digest is not None and source.size is not None else None
+
+    def _path_label(self, item: Difference) -> Text:
+        marked = "[x] " if item.path in self.marked else "[ ] "
+        return Text(f"{marked}{item.path}  ({item.present}/{len(self.result.members)}; {item.versions} versions)")
+
+    def _mark_controls(self) -> None:
+        source = self._selected_source()
+        self.query_one("#difference-queue", Button).disabled = self.queueing or source is None
+        button = self.query_one("#difference-mark", Button)
+        button.disabled = self.queueing or source is None or self.current_path is None
+        marked = self.marked.get(self.current_path) if self.current_path is not None else None
+        button.label = "Unmark" if marked is not None and marked == source else "Update" if marked else "Mark"
+        self.query_one("#difference-queue-marked", Button).disabled = (
+            self.queueing or self.details_loading or not self.marked
         )
+        self.query_one("#difference-mark-count", Static).update(f"{len(self.marked):,} marked")
+
+    def _update_marked_paths(self) -> None:
+        options = self.query_one("#difference-paths", OptionList)
+        for index, item in enumerate(self.entries):
+            options.replace_option_prompt_at_index(index, self._path_label(item))
+        self._mark_controls()
+
+    @on(Button.Pressed, "#difference-mark")
+    def mark_file(self) -> None:
+        source, path = self._selected_source(), self.current_path
+        if self.queueing or source is None or path is None:
+            return
+        if self.marked.get(path) == source:
+            del self.marked[path]
+        else:
+            self.marked[path] = source
+        self._update_marked_paths()
+
+    @on(Button.Pressed, "#difference-queue-marked")
+    def queue_marked(self) -> None:
+        if self.queueing or not self.marked:
+            return
+        marked = tuple(self.marked.items())
+
+        def confirmed(accept: bool) -> None:
+            if accept:
+                self._start_queueing()
+                self._queue_marked(marked)
+
+        self.app.push_screen(ConfirmBulkQueueScreen(marked, self.result.members), confirmed)
+
+    def _start_queueing(self) -> None:
+        self.queueing = True
+        for selector in ("#difference-paths", "#difference-members", "#difference-previous",
+                         "#difference-next", "#difference-queue", "#difference-mark",
+                         "#difference-queue-marked", "#difference-back"):
+            self.query_one(selector).disabled = True
+        self.query_one("#difference-status", Static).update("Hashing source before queueing...")
+
+    @work(thread=True, exclusive=True, group="queue-difference", exit_on_error=False)
+    def _queue_marked(self, marked: tuple[tuple[str, DifferenceMember], ...]) -> None:
+        worker = get_current_worker()
+        completed: list[tuple[str, DifferenceMember]] = []
+        current_path = ""
+        last_report = time.monotonic()
+
+        def report() -> None:
+            nonlocal last_report
+            if worker.is_cancelled:
+                raise ScanCancelled()
+            now = time.monotonic()
+            if now - last_report >= 5:
+                self.app.call_from_thread(
+                    self._queue_status, f"Still hashing {len(completed) + 1}/{len(marked)}: {current_path}"
+                )
+                last_report = now
+
+        try:
+            registry = CloneRegistry(self.registry_path)
+            try:
+                with clone_queue.job_lock(registry):
+                    for current_path, source in marked:
+                        report()
+                        self.app.call_from_thread(
+                            self._queue_status, f"Hashing {len(completed) + 1}/{len(marked)}: {current_path}"
+                        )
+                        self._comparison(registry)
+                        number = self.result.members.index((source.drive_id, source.member_path)) + 1
+                        clone_queue.add_file(
+                            registry, self.result.name, number, current_path, progress=report,
+                            expected_member=(source.drive_id, source.member_path), expected_digest=source.digest,
+                            expected_members=self.result.members,
+                        )
+                        completed.append((current_path, source))
+            finally:
+                registry.close()
+            message = f"Queued {len(completed)}/{len(marked)} jobs. No files copied; apply separately."
+        except ScanCancelled:
+            return
+        except (CloneError, sqlite3.Error, OSError) as exc:
+            message = (f"Queued {len(completed)}/{len(marked)} jobs; stopped at {current_path}: {exc}. "
+                       "Earlier jobs remain queued; remaining marks are kept. No files copied.")
+        if not worker.is_cancelled:
+            self.app.call_from_thread(self._bulk_queue_finished, tuple(completed), message)
+
+    def _bulk_queue_finished(self, completed: tuple[tuple[str, DifferenceMember], ...], message: str) -> None:
+        for path, source in completed:
+            if self.marked.get(path) == source:
+                del self.marked[path]
+        self._queue_finished(message)
 
     @on(Button.Pressed, "#difference-queue")
     def queue_file(self) -> None:
@@ -722,11 +900,7 @@ class DifferenceScreen(Screen):
 
         def confirmed(accept: bool) -> None:
             if accept:
-                self.queueing = True
-                for selector in ("#difference-paths", "#difference-members", "#difference-previous",
-                                 "#difference-next", "#difference-queue", "#difference-back"):
-                    self.query_one(selector).disabled = True
-                self.query_one("#difference-status", Static).update("Hashing source before queueing...")
+                self._start_queueing()
                 self._queue_file(path, source)
 
         self.app.push_screen(ConfirmQueueScreen(path, source), confirmed)
@@ -754,34 +928,39 @@ class DifferenceScreen(Screen):
                     job_id = clone_queue.add_file(
                         registry, self.result.name, number, path, progress=report,
                         expected_member=(source.drive_id, source.member_path), expected_digest=source.digest,
+                        expected_members=self.result.members,
                     )
             finally:
                 registry.close()
             message = f"Queued {job_id}. No files copied; apply the job separately after confirmation."
+            queued = (path, source)
         except ScanCancelled:
             return
         except (CloneError, sqlite3.Error, OSError) as exc:
             message = f"Could not queue file: {exc}"
+            queued = None
         if not worker.is_cancelled:
-            self.app.call_from_thread(self._queue_finished, message)
+            self.app.call_from_thread(self._queue_finished, message, queued)
 
     def _queue_status(self, message: str) -> None:
         self.query_one("#difference-status", Static).update(Text(message))
 
-    def _queue_finished(self, message: str) -> None:
+    def _queue_finished(self, message: str, queued: tuple[str, DifferenceMember] | None = None) -> None:
+        if queued is not None and self.marked.get(queued[0]) == queued[1]:
+            del self.marked[queued[0]]
         self.queueing = False
         self.query_one("#difference-paths", OptionList).disabled = False
         self.query_one("#difference-members", OptionList).disabled = False
         self.query_one("#difference-back", Button).disabled = False
         self.query_one("#difference-previous", Button).disabled = self.page == 0
         self.query_one("#difference-next", Button).disabled = (self.page + 1) * self.PAGE_SIZE >= self.result.count
-        self.query_one("#difference-queue", Button).disabled = (
-            self.query_one("#difference-members", OptionList).highlighted is None
-        )
+        self._update_marked_paths()
         self._queue_status(message)
 
     def _error(self, message: str) -> None:
         self.query_one("#difference-queue", Button).disabled = True
+        self.query_one("#difference-mark", Button).disabled = True
+        self.query_one("#difference-queue-marked", Button).disabled = True
         self._queue_status(f"Cannot load comparison results: {message}")
 
     @on(Button.Pressed, "#difference-back")

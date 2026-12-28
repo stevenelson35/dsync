@@ -141,6 +141,10 @@ registered with `dsync init`. Select a set to compare it or open a two-pane
 file browser. Comparison scans and updates the local comparison index; it does not change
 the files being compared. For a differing regular file, select a member's version and queue it for
 propagation. Queueing asks for confirmation and rechecks the selected source; it does not copy files.
+To queue several differences, select the desired source version for each file and use **Mark**.
+Marks persist across result pages, but not after leaving the results screen; choose **Queue marked**
+to review them and their clone membership.
+Queueing stops on the first error: earlier jobs remain queued and unqueued files stay marked for retry.
 Select **Jobs** on the dashboard to review and apply jobs, or use
 `dsync clones queue-apply <job-id>`. Applying requires a separate confirmation showing the source
 and pending targets. Conflicting destinations are not overwritten; offline targets remain pending.

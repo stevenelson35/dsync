@@ -6,7 +6,7 @@ from textual.widgets import Input, OptionList, Static
 from dsync import clone_queue
 from dsync.clones import CloneError, CloneRegistry
 from dsync.inventory import initialize
-from dsync.tui import BrowserScreen, ConfirmQueueScreen, DifferenceScreen, DirectoryPane, DsyncApp
+from dsync.tui import BrowserScreen, ConfirmBulkQueueScreen, ConfirmQueueScreen, DifferenceScreen, DirectoryPane, DsyncApp
 from dsync.tui_picker import DirectoryPicker
 
 
@@ -420,6 +420,233 @@ def test_browser_paginates_large_directories(tmp_path, monkeypatch):
     asyncio.run(exercise())
 
 
+@pytest.fixture
+def bulk_difference_environment(tmp_path):
+    registry_path = tmp_path / "state.sqlite3"
+    registry = CloneRegistry(registry_path)
+    registry.create("Photos")
+    roots = [tmp_path / "a", tmp_path / "b"]
+    for root in roots:
+        root.mkdir()
+        initialize(root, root.name)
+        registry.add_member("Photos", root, root)
+        (root / "first.jpg").write_text(f"first-{root.name}")
+        (root / "second.jpg").write_text(f"second-{root.name}")
+    registry.close()
+    return registry_path, roots
+
+
+async def open_differences(app, pilot):
+    await pilot.click("#compare")
+    await app.workers.wait_for_complete()
+    await pilot.pause()
+    await app.workers.wait_for_complete()
+    await pilot.pause()
+    assert isinstance(app.screen, DifferenceScreen)
+
+
+async def choose_difference(app, pilot, path, source_name):
+    screen = app.screen
+    index = next(i for i, entry in enumerate(screen.entries) if entry.path == path)
+    screen.query_one("#difference-paths", OptionList).highlighted = index
+    await pilot.pause()
+    await app.workers.wait_for_complete()
+    await pilot.pause()
+    index = next(i for i, source in enumerate(screen.sources) if source.name == source_name)
+    screen.query_one("#difference-members", OptionList).highlighted = index
+    await pilot.pause()
+
+
+@pytest.mark.parametrize("size", [(80, 24), (120, 40)])
+def test_difference_bulk_marks_versions_and_queues_after_review(bulk_difference_environment, size):
+    registry_path, roots = bulk_difference_environment
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=size) as pilot:
+            await open_differences(app, pilot)
+            assert app.screen.query_one("#difference-paths").region.height > 0
+            assert app.screen.query_one("#difference-members").region.height > 0
+            await choose_difference(app, pilot, "first.jpg", "a")
+            await pilot.click("#difference-mark")
+            assert app.screen.marked["first.jpg"].name == "a"
+            await choose_difference(app, pilot, "first.jpg", "b")
+            await pilot.pause(0.25)
+            await pilot.click("#difference-mark")
+            assert app.screen.marked["first.jpg"].name == "b"
+            await pilot.pause(0.25)
+            await pilot.click("#difference-mark")
+            assert not app.screen.marked
+            await pilot.pause(0.25)
+            await pilot.click("#difference-mark")
+            await choose_difference(app, pilot, "second.jpg", "a")
+            await pilot.click("#difference-mark")
+            assert set(app.screen.marked) == {"first.jpg", "second.jpg"}
+            assert "[x]" in str(app.screen.query_one("#difference-paths", OptionList).get_option_at_index(0).prompt)
+            await pilot.click("#difference-queue-marked")
+            assert isinstance(app.screen, ConfirmBulkQueueScreen)
+            details = str(app.screen.query_one("#bulk-queue-details", Static).content)
+            assert all(value in details for value in ("first.jpg", "second.jpg", "Source: b", "Source: a", "SHA-256"))
+            await pilot.press("escape")
+            registry = CloneRegistry(registry_path)
+            assert clone_queue.jobs(registry) == []
+            registry.close()
+            await pilot.pause(0.25)
+            await pilot.click("#difference-queue-marked")
+            await pilot.click("#confirm-bulk-queue")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert "Queued 2/2 jobs. No files copied" in str(app.screen.query_one("#difference-status", Static).content)
+            assert not app.screen.marked
+            assert (roots[0] / "first.jpg").read_text() == "first-a"
+            assert (roots[1] / "second.jpg").read_text() == "second-b"
+
+    asyncio.run(exercise())
+    registry = CloneRegistry(registry_path)
+    try:
+        assert [(job["path"], job["source_name"]) for job in clone_queue.jobs(registry)] == [
+            ("first.jpg", "b"), ("second.jpg", "a")
+        ]
+    finally:
+        registry.close()
+
+
+def test_difference_bulk_stops_on_stale_source_and_keeps_remaining_marks(bulk_difference_environment):
+    registry_path, roots = bulk_difference_environment
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await open_differences(app, pilot)
+            for path in ("first.jpg", "second.jpg"):
+                await choose_difference(app, pilot, path, "a")
+                await pilot.click("#difference-mark")
+            (roots[0] / "second.jpg").write_text("changed")
+            await pilot.click("#difference-queue-marked")
+            await pilot.click("#confirm-bulk-queue")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            status = str(app.screen.query_one("#difference-status", Static).content)
+            assert "Queued 1/2" in status and "changed since comparison" in status
+            assert set(app.screen.marked) == {"second.jpg"}
+            (roots[0] / "second.jpg").write_text("second-a")
+            await pilot.pause(0.25)
+            await pilot.click("#difference-queue-marked")
+            await pilot.click("#confirm-bulk-queue")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert "Queued 1/1" in str(app.screen.query_one("#difference-status", Static).content)
+            assert not app.screen.marked
+
+    asyncio.run(exercise())
+    registry = CloneRegistry(registry_path)
+    try:
+        assert [job["path"] for job in clone_queue.jobs(registry)] == ["first.jpg", "second.jpg"]
+    finally:
+        registry.close()
+
+
+def test_difference_bulk_stops_when_membership_changes_between_jobs(bulk_difference_environment, tmp_path, monkeypatch):
+    registry_path, roots = bulk_difference_environment
+    extra = tmp_path / "c"
+    extra.mkdir()
+    initialize(extra, "c")
+    add_file = clone_queue.add_file
+    added = False
+
+    def add_then_change(registry, *args, **kwargs):
+        nonlocal added
+        job_id = add_file(registry, *args, **kwargs)
+        if not added:
+            registry.add_member("Photos", extra, extra)
+            added = True
+        return job_id
+
+    monkeypatch.setattr(clone_queue, "add_file", add_then_change)
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await open_differences(app, pilot)
+            for path in ("first.jpg", "second.jpg"):
+                await choose_difference(app, pilot, path, "a")
+                await pilot.click("#difference-mark")
+            await pilot.click("#difference-queue-marked")
+            await pilot.click("#confirm-bulk-queue")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            status = str(app.screen.query_one("#difference-status", Static).content)
+            assert "Queued 1/2" in status and "membership changed" in status
+            assert set(app.screen.marked) == {"second.jpg"}
+
+    asyncio.run(exercise())
+    registry = CloneRegistry(registry_path)
+    try:
+        jobs = clone_queue.jobs(registry)
+        assert [job["path"] for job in jobs] == ["first.jpg"]
+        assert [target["drive_name"] for target in clone_queue.targets(registry, jobs[0]["id"])] == ["b"]
+        assert (roots[1] / "first.jpg").read_text() == "first-b"
+    finally:
+        registry.close()
+
+
+def test_difference_single_queue_clears_matching_mark(bulk_difference_environment):
+    registry_path, _ = bulk_difference_environment
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await open_differences(app, pilot)
+            await choose_difference(app, pilot, "first.jpg", "a")
+            await pilot.click("#difference-mark")
+            await pilot.click("#difference-queue")
+            await pilot.click("#confirm-queue")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert not app.screen.marked
+            assert app.screen.query_one("#difference-queue-marked").disabled
+
+    asyncio.run(exercise())
+
+
+def test_difference_bulk_keeps_marks_across_pages(tmp_path):
+    registry_path = tmp_path / "state.sqlite3"
+    registry = CloneRegistry(registry_path)
+    registry.create("Photos")
+    for name in ("a", "b"):
+        root = tmp_path / name
+        root.mkdir()
+        initialize(root, name)
+        registry.add_member("Photos", root, root)
+    for number in range(101):
+        (tmp_path / "a" / f"file-{number:03}").write_text("data")
+    registry.close()
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await open_differences(app, pilot)
+            await choose_difference(app, pilot, "file-000", "a")
+            await pilot.click("#difference-mark")
+            await pilot.click("#difference-next")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await choose_difference(app, pilot, "file-100", "a")
+            await pilot.click("#difference-mark")
+            assert set(app.screen.marked) == {"file-000", "file-100"}
+            await pilot.click("#difference-queue-marked")
+            assert [path for path, _ in app.screen.marked] == ["file-000", "file-100"]
+            await pilot.press("escape")
+            await pilot.click("#difference-previous")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert "[x]" in str(app.screen.query_one("#difference-paths", OptionList).get_option_at_index(0).prompt)
+
+    asyncio.run(exercise())
+
+
 @pytest.mark.parametrize("change_source", [False, True])
 def test_difference_queue_confirmed_and_rechecks_selected_version(tmp_path, change_source):
     registry_path = tmp_path / "state.sqlite3"
@@ -574,5 +801,6 @@ def test_directory_difference_cannot_be_queued_as_a_file(tmp_path):
             await pilot.pause()
             await app.workers.wait_for_complete()
             assert app.screen.query_one("#difference-queue").disabled
+            assert app.screen.query_one("#difference-mark").disabled
 
     asyncio.run(exercise())

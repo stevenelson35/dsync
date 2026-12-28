@@ -65,6 +65,27 @@ def test_queue_rejects_source_or_member_changed_since_comparison(clone_set):
     assert not (roots[1] / "photos" / "new.bin").exists()
 
 
+def test_queue_rechecks_expected_members_inside_write_transaction(clone_set, tmp_path):
+    registry, roots = clone_set
+    expected = tuple((member["drive_id"], member["relative_path"]) for member in registry.members("Photos"))
+    extra = tmp_path / "extra"
+    extra.mkdir()
+    initialize(extra, "extra")
+    changed = False
+
+    def add_member():
+        nonlocal changed
+        if not changed:
+            registry.add_member("Photos", extra, extra)
+            changed = True
+
+    with pytest.raises(CloneError, match="membership changed"):
+        clone_queue.add_file(registry, "Photos", 1, "new.bin", progress=add_member, expected_members=expected)
+    assert changed
+    assert clone_queue.jobs(registry) == []
+    assert not (roots[1] / "photos" / "new.bin").exists()
+
+
 def test_queue_refuses_changed_source(clone_set):
     registry, roots = clone_set
     job = clone_queue.add_file(registry, "Photos", 1, "new.bin")

@@ -113,7 +113,8 @@ def _insert_job(registry: CloneRegistry, job_id: str, set_id: str, source_drive:
 
 def add_file(registry: CloneRegistry, name: str, member_number: int, relative_path: str,
              progress: Callable[[], None] | None = None, *,
-             expected_member: tuple[str, str] | None = None, expected_digest: str | None = None) -> str:
+             expected_member: tuple[str, str] | None = None, expected_digest: str | None = None,
+             expected_members: tuple[tuple[str, str], ...] | None = None) -> str:
     """Remember this file's current content; do not copy it yet."""
     _schema(registry)
     set_id = registry.get_set(name)["id"]
@@ -141,6 +142,12 @@ def add_file(registry: CloneRegistry, name: str, member_number: int, relative_pa
     job_id = uuid.uuid4().hex
     with registry.conn:
         registry.conn.execute("BEGIN IMMEDIATE")
+        if expected_members is not None:
+            current = registry.conn.execute(
+                "SELECT drive_id, relative_path FROM members WHERE set_id=?", (set_id,)
+            ).fetchall()
+            if {(row["drive_id"], row["relative_path"]) for row in current} != set(expected_members):
+                raise CloneError("Clone membership changed since comparison; compare again.")
         _insert_job(registry, job_id, set_id, member["drive_id"], member["relative_path"],
                     relative.as_posix(), info.st_size, digest)
     return job_id
