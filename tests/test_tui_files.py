@@ -11,6 +11,7 @@ from dsync.inventory import initialize
 from dsync.tui import BrowserScreen, DirectoryPane, DsyncApp
 from dsync.tui_clone_rename import CloneRenameScreen
 from dsync.tui_clone_copy import CloneCopyScreen
+from dsync.tui_clone_move import CloneMoveScreen
 from dsync.tui_files import create_directory, directory_anchor, directory_parts, rename_anchor, rename_local
 
 
@@ -323,6 +324,172 @@ def test_local_rename_file_and_directory_never_replaces_existing(tmp_path):
     (folder / "child").write_text("contents")
     assert rename_local(registry_path, rename_anchor(tmp_path, "folder"), "renamed") == tmp_path / "renamed"
     assert (tmp_path / "renamed" / "child").read_text() == "contents"
+
+
+@pytest.fixture
+def browser_move_environment(tmp_path, monkeypatch):
+    registry_path = tmp_path / "state.sqlite3"
+    registry = CloneRegistry(registry_path)
+    registry.create("Photos")
+    roots = [tmp_path / "a", tmp_path / "b"]
+    for root in roots:
+        root.mkdir()
+        (root / "destination").mkdir()
+        (root / "photo.jpg").write_bytes(b"photo data")
+        initialize(root, root.name)
+        registry.add_member("Photos", root, root)
+    registry.close()
+    monkeypatch.setenv("HOME", str(roots[0]))
+    return registry_path, roots
+
+
+async def open_browser_move(app, pilot, destination):
+    await pilot.click("#browse")
+    await app.workers.wait_for_complete()
+    await pilot.pause()
+    source, target = list(app.screen.query(DirectoryPane))
+    assert source.query_one(".directory-entries").region.height > 0
+    assert target.query_one(".directory-entries").region.height > 0
+    target.query_one(".directory-path", Input).value = str(destination)
+    await pilot.click(target.query_one(".open"))
+    await app.workers.wait_for_complete()
+    await pilot.pause()
+    index = next(i for i, entry in enumerate(source.entries) if entry[0] == "photo.jpg")
+    source.query_one(".directory-entries").highlighted = index
+    await pilot.pause()
+    await pilot.click(source.query_one(".move-to-other"))
+    assert isinstance(app.screen, CloneMoveScreen)
+    return source, target
+
+
+@pytest.mark.parametrize("size", [(80, 24), (120, 40)])
+def test_browser_move_previews_then_queues_targets(browser_move_environment, size):
+    registry_path, roots = browser_move_environment
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=size) as pilot:
+            source, target = await open_browser_move(app, pilot, roots[0] / "destination")
+            details = str(app.screen.query_one("#clone-move-details", Static).content)
+            assert "moved, not copied" in details and "later confirmation" in details
+            assert (roots[0] / "photo.jpg").exists()
+            await pilot.press("escape")
+            assert (roots[0] / "photo.jpg").exists()
+            await pilot.pause(0.25)
+            await pilot.click(source.query_one(".move-to-other"))
+            await pilot.click("#clone-move-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert (roots[0] / "destination" / "photo.jpg").read_bytes() == b"photo data"
+            assert not (roots[0] / "photo.jpg").exists()
+            assert (roots[1] / "photo.jpg").exists()
+            assert not (roots[1] / "destination" / "photo.jpg").exists()
+            assert all(entry[0] != "photo.jpg" for entry in source.entries)
+            assert any(entry[0] == "photo.jpg" for entry in target.entries)
+
+    asyncio.run(exercise())
+    registry = CloneRegistry(registry_path)
+    try:
+        jobs = clone_rename.renames(registry)
+        assert len(jobs) == 1 and jobs[0]["status"] == "queued"
+        assert all(target["status"] == "pending" for target in clone_rename.targets(registry, jobs[0]["id"]))
+    finally:
+        registry.close()
+
+
+@pytest.mark.parametrize("case", ["other-member", "existing-destination", "same-directory"])
+def test_browser_move_rejects_invalid_destination(browser_move_environment, case):
+    registry_path, roots = browser_move_environment
+    destination = roots[1] / "destination" if case == "other-member" else roots[0] / "destination"
+    if case == "existing-destination":
+        (destination / "photo.jpg").write_bytes(b"keep")
+    if case == "same-directory":
+        destination = roots[0]
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await open_browser_move(app, pilot, destination)
+            assert app.screen.query_one("#clone-move-confirm").disabled
+            details = str(app.screen.query_one("#clone-move-details", Static).content)
+            assert ("same accessible clone member" if case == "other-member" else
+                    "already exists" if case == "existing-destination" else "must differ") in details
+            assert (roots[0] / "photo.jpg").read_bytes() == b"photo data"
+
+    asyncio.run(exercise())
+    if case == "existing-destination":
+        assert (destination / "photo.jpg").read_bytes() == b"keep"
+
+
+@pytest.mark.parametrize("change", ["source", "destination", "members"])
+def test_browser_move_rechecks_preview_before_starting(browser_move_environment, tmp_path, change):
+    registry_path, roots = browser_move_environment
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await open_browser_move(app, pilot, roots[0] / "destination")
+            if change == "source":
+                (roots[0] / "photo.jpg").write_bytes(b"changed")
+            elif change == "destination":
+                (roots[0] / "destination").rename(roots[0] / "former")
+                (roots[0] / "destination").mkdir()
+            else:
+                root = tmp_path / "c"
+                root.mkdir()
+                initialize(root, root.name)
+                registry = CloneRegistry(registry_path)
+                registry.add_member("Photos", root, root)
+                registry.close()
+            await pilot.click("#clone-move-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert "changed" in str(app.screen.query_one("#clone-move-status", Static).content)
+            assert (roots[0] / "photo.jpg").exists()
+            assert not (roots[0] / "destination" / "photo.jpg").exists()
+
+    asyncio.run(exercise())
+    registry = CloneRegistry(registry_path)
+    try:
+        assert clone_rename.renames(registry) == []
+    finally:
+        registry.close()
+
+
+def test_browser_move_reports_journal_and_supports_resume(browser_move_environment, monkeypatch):
+    registry_path, roots = browser_move_environment
+    finish = clone_rename.finish_file_rename
+
+    def interrupt(*args, **kwargs):
+        raise CloneError("simulated failure")
+
+    monkeypatch.setattr(clone_rename, "finish_file_rename", interrupt)
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await open_browser_move(app, pilot, roots[0] / "destination")
+            await pilot.click("#clone-move-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            message = str(app.screen.query_one("#clone-move-status", Static).content)
+            assert "simulated failure" in message and "rename-resume" in message
+            assert (roots[0] / "photo.jpg").exists()
+
+    asyncio.run(exercise())
+    registry = CloneRegistry(registry_path)
+    try:
+        jobs = clone_rename.renames(registry)
+        assert len(jobs) == 1 and jobs[0]["status"] == "local_pending"
+        move_id = jobs[0]["id"]
+    finally:
+        registry.close()
+    monkeypatch.setattr(clone_rename, "finish_file_rename", finish)
+    monkeypatch.setattr("dsync.cli._registry", lambda: CloneRegistry(registry_path))
+    resumed = CliRunner().invoke(cli_app, ["clones", "rename-resume", move_id], input="y\n")
+    assert resumed.exit_code == 0, resumed.output
+    assert (roots[0] / "destination" / "photo.jpg").read_bytes() == b"photo data"
+    assert (roots[1] / "photo.jpg").exists()
 
 
 def test_browser_clone_rename_previews_then_queues_targets(tmp_path):

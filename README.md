@@ -165,7 +165,10 @@ selected clone set. Review and confirm the copy; the source remains in place and
 queued for separate confirmation under **Jobs**. Interrupted copies can be reviewed and resumed
 under **Copies** on the dashboard. Resuming shows the current destination mapping and members for
 review. Different destination files are not overwritten.
-The browser does not yet move or delete files, or copy files outside clone sets.
+To move a regular file, select it in one pane, open a directory in the same clone member in the other,
+and choose **Move to other pane**. Review and confirm the move; the selected file is moved, not copied,
+and the other members are queued for separate confirmation under **Renames**. Interrupted moves can
+be reviewed and resumed there. The browser does not yet delete files or copy files outside clone sets.
 Press Escape in the browser or comparison results to return to the dashboard.
 
 Definitions and local path mappings are stored in `~/.local/share/dsync/clones.sqlite3`. Keep this
@@ -292,7 +295,7 @@ uv run dsync clones rename-apply <rename-id>
 
 Moves use the same journal, recovery, confirmation, and conflict checks as renames. A missing target
 directory leaves that target pending; dsync does not create it. Moves cannot cross filesystems or
-overwrite a destination, and are not yet initiated from the TUI browser. Renames and moves require
+overwrite a destination. Renames and moves require
 Linux or WSL with atomic no-replace rename and directory-fsync support. Avoid changing files or
 remounting drives during operations.
 
@@ -308,7 +311,7 @@ snapshot contains moves; older versions reject those jobs. Imported targets star
 confirmation. Reimporting does not reset local completion. Snapshots do not synchronize automatically;
 keep the live database local and do not operate on the same drives from multiple computers at once.
 
-Moving and bulk operations are not implemented in the TUI yet.
+Bulk operations are not implemented in the TUI yet.
 
 ## Verify
 
