@@ -186,6 +186,14 @@ blocked while clone drives are unavailable or unmapped. The active local registr
 directories cannot be renamed. Safe renaming requires Linux or WSL and
 filesystem support for atomic no-replace renames and directory fsync. Avoid changing files or
 remounting drives during these operations.
+
+To rename several unrelated local files or directories, mark them and choose **Rename marked**.
+Enter a prefix and/or suffix (the suffix is appended after the complete name), then preview the
+exact names before confirming. The entire selection is rechecked before starting, and each entry
+is rechecked before its rename. Existing destinations are never overwritten. The batch stops at
+the first error without undoing earlier renames and is not journaled or resumable; inspect the
+reported paths before retrying. Clone paths and other protected paths cannot be renamed this way.
+
 For paths outside clone sets, **Local move to other pane** previews and moves one file or directory
 to the directory open in the other pane. It never overwrites a destination and does not create clone
 jobs. The source and destination must be on the same filesystem; cross-filesystem moves are not

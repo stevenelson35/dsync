@@ -21,6 +21,7 @@ from .clone_compare import Comparison, _member_path, compare_set
 from .clones import CloneError, CloneRegistry
 from .inventory import InventoryError, marker
 from .tui_bulk_local_delete import BulkLocalDeleteScreen
+from .tui_bulk_local_rename import BulkLocalRenameScreen
 from .tui_bulk_local_transfer import BulkLocalCopyScreen, BulkLocalMoveScreen
 from .tui_clone_copy import CloneCopyScreen
 from .tui_clone_delete import CloneDeleteScreen
@@ -122,6 +123,8 @@ class DirectoryPane(Vertical):
         with Horizontal(classes="pane-controls"):
             yield Button("Clear marks", classes="clear-marks", compact=True, disabled=True)
             yield Button("Quarantine clones", classes="quarantine-clones", compact=True, disabled=True)
+        with Horizontal(classes="pane-controls"):
+            yield Button("Rename marked", classes="rename-marked", compact=True, disabled=True)
         yield Static("Loading...", classes="directory-status")
         yield OptionList(classes="directory-entries", markup=False)
 
@@ -208,6 +211,7 @@ class DirectoryPane(Vertical):
         self.query_one(".move-marked", Button).disabled = not self.marked
         self.query_one(".copy-marked", Button).disabled = not self.marked
         self.query_one(".delete-marked", Button).disabled = not self.marked
+        self.query_one(".rename-marked", Button).disabled = not self.marked
         self.query_one(".clear-marks", Button).disabled = not self.marked
 
     def _update_marks(self) -> None:
@@ -268,6 +272,22 @@ class DirectoryPane(Vertical):
                 self.load_directory(screen.entries[0][0].directory.root)
 
         self.app.push_screen(screen, deleted)
+
+    @on(Button.Pressed, ".rename-marked")
+    def rename_marked(self) -> None:
+        if not self.marked:
+            return
+        screen = BulkLocalRenameScreen(self.registry_path, tuple(self.marked.values()))
+
+        def renamed(success: bool | None) -> None:
+            for name in screen.completed:
+                self.marked.pop(name, None)
+            if success:
+                self.notify(f"Renamed {len(screen.completed):,} entries locally; no clone job was created.")
+            if screen.started:
+                self.load_directory(screen.sources[0].directory.root)
+
+        self.app.push_screen(screen, renamed)
 
     @on(Input.Submitted)
     def submitted(self, event: Input.Submitted) -> None:

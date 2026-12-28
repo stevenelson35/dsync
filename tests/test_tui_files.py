@@ -16,6 +16,7 @@ from dsync.clones import CloneError, CloneRegistry
 from dsync.inventory import initialize
 from dsync.tui import BrowserScreen, DirectoryPane, DsyncApp
 from dsync.tui_bulk_local_delete import BulkLocalDeleteScreen, _validate_batch as _validate_delete_batch
+from dsync.tui_bulk_local_rename import BulkLocalRenameScreen, _validate_batch as _validate_rename_batch
 from dsync.tui_bulk_local_transfer import BulkLocalCopyScreen, BulkLocalMoveScreen, _validate_batch
 from dsync.tui_clone_rename import CloneRenameScreen
 from dsync.tui_clone_copy import CloneCopyScreen
@@ -693,6 +694,118 @@ async def open_marked_local_delete(app, pilot, names):
     await pilot.pause()
     assert isinstance(app.screen, BulkLocalDeleteScreen)
     return pane
+
+
+@pytest.mark.parametrize("size", [(80, 24), (120, 40)])
+def test_bulk_local_rename_previews_and_renames_only_marked(tmp_path, monkeypatch, size):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "file").write_text("contents")
+    (source / "folder").mkdir()
+    (source / "keep").write_text("keep")
+    monkeypatch.setenv("HOME", str(source))
+
+    async def exercise():
+        app = DsyncApp(tmp_path / "state.sqlite3")
+        async with app.run_test(size=size) as pilot:
+            await pilot.click("#browse")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            pane = list(app.screen.query(DirectoryPane))[0]
+            assert pane.query_one(".directory-entries").region.height > 0
+            for name in ("folder", "file"):
+                pane.query_one(".directory-entries").highlighted = next(
+                    i for i, item in enumerate(pane.entries) if item[0] == name
+                )
+                await pilot.pause()
+                await pilot.click(pane.query_one(".mark-entry"))
+                await pilot.pause(0.25)
+            await pilot.click(pane.query_one(".rename-marked"))
+            assert isinstance(app.screen, BulkLocalRenameScreen)
+            assert {anchor.name for anchor in app.screen.sources} == {"file", "folder"}
+            app.screen.query_one("#bulk-rename-prefix", Input).value = "new-"
+            await pilot.click("#bulk-local-rename-preview")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            details = str(app.screen.query_one("#bulk-local-rename-details", Static).content)
+            assert str(source / "new-file") in details and str(source / "new-folder") in details
+            assert (source / "file").exists() and (source / "folder").exists()
+            await pilot.click("#bulk-local-rename-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert (source / "new-file").read_text() == "contents"
+            assert (source / "new-folder").is_dir()
+            assert (source / "keep").read_text() == "keep"
+            assert not pane.marked
+
+    asyncio.run(exercise())
+
+
+def test_bulk_local_rename_rejects_collisions_and_changed_sources(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "a").write_text("one")
+    (source / "b").write_text("two")
+    anchors = (rename_anchor(source, "a"), rename_anchor(source, "b"))
+    (source / "new-b").write_text("keep")
+    with pytest.raises(CloneError, match="Destination already exists"):
+        _validate_rename_batch(tmp_path / "state.sqlite3", anchors, "new-", "")
+    assert (source / "a").exists() and (source / "new-b").read_text() == "keep"
+    (source / "new-b").unlink()
+    (source / "b").write_text("changed")
+    with pytest.raises(CloneError, match="changed since preview"):
+        _validate_rename_batch(tmp_path / "state.sqlite3", anchors, "new-", "")
+    assert (source / "a").exists() and (source / "b").read_text() == "changed"
+
+
+def test_bulk_local_rename_stops_after_first_failure(tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "a").write_text("a")
+    (source / "b").write_text("b")
+    (source / "c").write_text("c")
+    monkeypatch.setenv("HOME", str(source))
+    from dsync.tui_bulk_local_rename import rename_local as real_rename
+
+    def interrupt(registry_path, anchor, name):
+        if anchor.name == "b":
+            raise CloneError("test failure")
+        return real_rename(registry_path, anchor, name)
+
+    monkeypatch.setattr("dsync.tui_bulk_local_rename.rename_local", interrupt)
+
+    async def exercise():
+        app = DsyncApp(tmp_path / "state.sqlite3")
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.click("#browse")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            pane = list(app.screen.query(DirectoryPane))[0]
+            for name in ("a", "b", "c"):
+                pane.query_one(".directory-entries").highlighted = next(
+                    i for i, item in enumerate(pane.entries) if item[0] == name
+                )
+                await pilot.pause()
+                await pilot.click(pane.query_one(".mark-entry"))
+                await pilot.pause(0.25)
+            await pilot.click(pane.query_one(".rename-marked"))
+            app.screen.query_one("#bulk-rename-prefix", Input).value = "new-"
+            await pilot.click("#bulk-local-rename-preview")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await pilot.click("#bulk-local-rename-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            status = str(app.screen.query_one("#bulk-local-rename-status", Static).content)
+            assert "Renamed 1/3" in status and "stopped at b" in status
+            assert (source / "new-a").read_text() == "a"
+            assert (source / "b").read_text() == "b" and (source / "c").read_text() == "c"
+            await pilot.press("escape")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert set(pane.marked) == {"b", "c"}
+
+    asyncio.run(exercise())
 
 
 @pytest.mark.parametrize("size", [(80, 24), (120, 40)])

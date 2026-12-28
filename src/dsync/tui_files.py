@@ -188,6 +188,7 @@ def rename_local(registry_path: Path, anchor: RenameAnchor, new_name: str) -> Pa
                 with registry.conn:
                     registry.conn.execute("BEGIN IMMEDIATE")
                     _check_local_rename(registry, source, stat.S_ISDIR(anchor.mode))
+                    _check_local_rename(registry, anchor.directory.root / new_name, stat.S_ISDIR(anchor.mode))
                     fd = os.open(anchor.directory.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
                     root_info = os.fstat(fd)
                     if (root_info.st_dev, root_info.st_ino) != (anchor.directory.device, anchor.directory.inode):
