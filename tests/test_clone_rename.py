@@ -1,3 +1,4 @@
+import json
 import os
 import sqlite3
 
@@ -201,6 +202,94 @@ def test_rename_locks_registry_during_file_changes(rename_environment, tmp_path)
         other.close()
     assert attempts
     assert (roots[0] / "photos" / "new.jpg").exists()
+
+
+def test_export_import_renames_preserves_definitions_not_completion(rename_environment, tmp_path):
+    registry, roots = rename_environment
+    rename_id = clone_rename.start_file_rename(registry, "Photos", 1, "old.jpg", "new.jpg")
+    export = tmp_path / "renames.json"
+    with pytest.raises(CloneError, match="local-pending"):
+        clone_rename.export_renames(registry, export)
+    assert not export.exists()
+    clone_rename.finish_file_rename(registry, rename_id)
+    roots[2].rename(tmp_path / "offline")
+    assert clone_rename.apply_file_rename(registry, rename_id) == 1
+    (tmp_path / "offline").rename(roots[2])
+    clone_rename.export_renames(registry, export)
+    sets_export = tmp_path / "sets.json"
+    registry.export_file(sets_export)
+
+    other = CloneRegistry(tmp_path / "other.sqlite3")
+    try:
+        other.import_file(sets_export)
+        clone_rename.import_renames(other, export)
+        assert all(target["status"] == "pending" for target in clone_rename.targets(other, rename_id))
+        for root in roots:
+            other.map_drive(root)
+        assert clone_rename.apply_file_rename(other, rename_id) == 0
+        clone_rename.import_renames(other, export)
+        assert all(target["status"] == "completed" for target in clone_rename.targets(other, rename_id))
+        assert all((root / "photos" / "new.jpg").read_bytes() == b"photo data" for root in roots)
+    finally:
+        other.close()
+
+
+def test_import_rename_rejects_bad_paths(rename_environment, tmp_path):
+    registry, _ = rename_environment
+    rename_id = clone_rename.start_file_rename(registry, "Photos", 1, "old.jpg", "new.jpg")
+    clone_rename.finish_file_rename(registry, rename_id)
+    export = tmp_path / "renames.json"
+    sets_export = tmp_path / "sets.json"
+    clone_rename.export_renames(registry, export)
+    registry.export_file(sets_export)
+    data = json.loads(export.read_text())
+    invalid = dict(data["renames"][0], id="a" * 32, new_path="../outside")
+    data["renames"].append(invalid)
+    export.write_text(json.dumps(data))
+    other = CloneRegistry(tmp_path / "other.sqlite3")
+    try:
+        other.import_file(sets_export)
+        with pytest.raises(CloneError, match="Unsafe file path"):
+            clone_rename.import_renames(other, export)
+        assert clone_rename.renames(other) == []
+    finally:
+        other.close()
+
+
+def test_import_rename_rolls_back_all_jobs_if_a_target_is_missing(rename_environment, tmp_path):
+    registry, _ = rename_environment
+    rename_id = clone_rename.start_file_rename(registry, "Photos", 1, "old.jpg", "new.jpg")
+    clone_rename.finish_file_rename(registry, rename_id)
+    export = tmp_path / "renames.json"
+    sets_export = tmp_path / "sets.json"
+    clone_rename.export_renames(registry, export)
+    registry.export_file(sets_export)
+    data = json.loads(export.read_text())
+    invalid = dict(data["renames"][0], id="a" * 32, targets=data["renames"][0]["targets"][:1])
+    data["renames"].append(invalid)
+    export.write_text(json.dumps(data))
+    other = CloneRegistry(tmp_path / "other.sqlite3")
+    try:
+        other.import_file(sets_export)
+        with pytest.raises(CloneError, match="Target members do not match"):
+            clone_rename.import_renames(other, export)
+        assert clone_rename.renames(other) == []
+    finally:
+        other.close()
+
+
+def test_import_rename_rejects_conflicting_local_job(rename_environment, tmp_path):
+    registry, _ = rename_environment
+    rename_id = clone_rename.start_file_rename(registry, "Photos", 1, "old.jpg", "new.jpg")
+    clone_rename.finish_file_rename(registry, rename_id)
+    export = tmp_path / "renames.json"
+    clone_rename.export_renames(registry, export)
+    data = json.loads(export.read_text())
+    data["renames"][0]["digest"] = "0" * 64
+    export.write_text(json.dumps(data))
+    with pytest.raises(CloneError, match="Conflicting local rename"):
+        clone_rename.import_renames(registry, export)
+    assert clone_rename.renames(registry)[0]["digest"] != "0" * 64
 
 
 @pytest.mark.parametrize("name", ["", "../escape", "/absolute", ".dsync", "old.jpg"])

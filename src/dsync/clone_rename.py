@@ -1,6 +1,7 @@
 """Journaled, no-overwrite file renames across clone members."""
 
 import hashlib
+import json
 import os
 import re
 import sqlite3
@@ -221,7 +222,8 @@ def _validate_targets(registry: CloneRegistry, rename: sqlite3.Row, members: lis
     targets = registry.conn.execute(
         "SELECT drive_id, member_path FROM clone_file_rename_targets WHERE rename_id=?", (rename["id"],)
     ).fetchall()
-    if source not in keys or keys - {source} != {(target["drive_id"], target["member_path"]) for target in targets}:
+    if (len(keys) < 2 or source not in keys
+            or keys - {source} != {(target["drive_id"], target["member_path"]) for target in targets}):
         raise CloneError("Clone membership changed since the rename was queued; review the job.")
 
 
@@ -325,6 +327,112 @@ def targets(registry: CloneRegistry, rename_id: str) -> list[sqlite3.Row]:
            WHERE t.rename_id=? ORDER BY m.drive_name, m.relative_path""",
         (rename["set_id"], rename["id"]),
     ).fetchall()
+
+
+def export_renames(registry: CloneRegistry, path: Path) -> None:
+    """Export completed source renames without local target completion state."""
+    _schema(registry)
+    jobs = []
+    with registry.conn:
+        registry.conn.execute("BEGIN")
+        for row in registry.conn.execute("SELECT * FROM clone_file_renames ORDER BY id"):
+            if row["status"] != "queued":
+                raise CloneError("Finish all local-pending renames before exporting rename jobs.")
+            name = registry.conn.execute(
+                "SELECT name FROM clone_sets WHERE id=?", (row["set_id"],)
+            ).fetchone()["name"]
+            _validate_targets(registry, row, registry.members(name))
+            job = {key: row[key] for key in (
+                "id", "set_id", "source_drive", "source_member", "old_path", "new_path", "size", "digest"
+            )}
+            job["targets"] = [
+                dict(target) for target in registry.conn.execute(
+                    """SELECT id, drive_id, member_path FROM clone_file_rename_targets
+                       WHERE rename_id=? ORDER BY id""", (row["id"],)
+                )
+            ]
+            jobs.append(job)
+    with path.expanduser().open("x", encoding="utf-8") as stream:
+        json.dump({"version": 1, "renames": jobs}, stream, indent=2)
+        stream.write("\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def import_renames(registry: CloneRegistry, path: Path) -> None:
+    """Import rename definitions as pending without trusting remote completion state."""
+    _schema(registry)
+    try:
+        data = json.loads(path.expanduser().read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise CloneError(f"Cannot read rename export {path}: {exc}") from exc
+    if not isinstance(data, dict) or data.get("version") != 1 or not isinstance(data.get("renames"), list):
+        raise CloneError("Invalid or unsupported rename export.")
+    validated = []
+    for item in data["renames"]:
+        if not isinstance(item, dict):
+            raise CloneError("Invalid rename in export.")
+        values = tuple(item.get(key) for key in (
+            "id", "set_id", "source_drive", "source_member", "old_path", "new_path", "size", "digest"
+        ))
+        rename_id, set_id, drive_id, member_path, old_value, new_value, size, digest = values
+        if not isinstance(rename_id, str) or not re.fullmatch(r"[0-9a-f]{32}", rename_id):
+            raise CloneError("Invalid rename ID in export.")
+        if not all(isinstance(value, str) and value for value in (set_id, drive_id, member_path, old_value, new_value)):
+            raise CloneError(f"Invalid source or path for rename {rename_id}.")
+        if type(size) is not int or size < 0 or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise CloneError(f"Invalid size or digest for rename {rename_id}.")
+        old, new = _relative(old_value), _relative(new_value)
+        if old.as_posix() != old_value or new.as_posix() != new_value or _new_path(old, new.name) != new:
+            raise CloneError(f"Invalid paths for rename {rename_id}.")
+        target_data = item.get("targets")
+        if not isinstance(target_data, list) or not target_data:
+            raise CloneError(f"Invalid targets for rename {rename_id}.")
+        entries = []
+        for target in target_data:
+            if not isinstance(target, dict):
+                raise CloneError(f"Invalid target for rename {rename_id}.")
+            target_id, target_drive, target_member = (target.get(key) for key in ("id", "drive_id", "member_path"))
+            if not isinstance(target_id, str) or not re.fullmatch(r"[0-9a-f]{32}", target_id):
+                raise CloneError(f"Invalid target ID for rename {rename_id}.")
+            if not all(isinstance(value, str) and value for value in (target_drive, target_member)):
+                raise CloneError(f"Invalid target member for rename {rename_id}.")
+            entries.append((target_id, rename_id, target_drive, target_member))
+        validated.append((values, entries))
+    try:
+        with registry.conn:
+            registry.conn.execute("BEGIN IMMEDIATE")
+            for values, entries in validated:
+                rename_id, set_id, drive_id, member_path = values[:4]
+                clone_queue._member(registry, set_id, drive_id, member_path)
+                expected = {
+                    (row["drive_id"], row["relative_path"])
+                    for row in registry.conn.execute(
+                        "SELECT drive_id, relative_path FROM members WHERE set_id=?", (set_id,)
+                    )
+                } - {(drive_id, member_path)}
+                actual = {(entry[2], entry[3]) for entry in entries}
+                if expected != actual or len(actual) != len(entries):
+                    raise CloneError(f"Target members do not match the clone set for rename {rename_id}.")
+                existing = registry.conn.execute(
+                    "SELECT * FROM clone_file_renames WHERE id=?", (rename_id,)
+                ).fetchone()
+                if existing:
+                    old_targets = registry.conn.execute(
+                        "SELECT id, rename_id, drive_id, member_path FROM clone_file_rename_targets WHERE rename_id=?",
+                        (rename_id,),
+                    ).fetchall()
+                    if tuple(existing) != (*values, "queued") or {tuple(row) for row in old_targets} != set(entries):
+                        raise CloneError(f"Conflicting local rename {rename_id}.")
+                    continue
+                registry.conn.execute(
+                    "INSERT INTO clone_file_renames VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued')", values
+                )
+                registry.conn.executemany(
+                    "INSERT INTO clone_file_rename_targets VALUES (?, ?, ?, ?, 'pending')", entries
+                )
+    except sqlite3.IntegrityError as exc:
+        raise CloneError(f"Invalid or duplicate rename in export: {exc}") from exc
 
 
 def apply_file_rename(registry: CloneRegistry, rename_id: str,
