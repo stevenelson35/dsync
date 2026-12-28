@@ -19,12 +19,13 @@ from textual.worker import get_current_worker
 from . import clone_queue, clone_rename
 from .clone_compare import Comparison, _member_path, compare_set
 from .clones import CloneError, CloneRegistry
-from .inventory import InventoryError
+from .inventory import InventoryError, marker
 from .tui_clone_copy import CloneCopyScreen
 from .tui_clone_rename import CloneRenameScreen
 from .tui_copy_jobs import CopyJobsScreen
-from .tui_files import CreateDirectoryScreen, RenameAnchor, RenameScreen, directory_anchor, rename_anchor
+from .tui_files import DirectoryAnchor, CreateDirectoryScreen, RenameAnchor, RenameScreen, directory_anchor, rename_anchor
 from .tui_jobs import JobsScreen
+from .tui_picker import DirectoryPicker
 from .tui_rename_jobs import RenameJobsScreen
 
 
@@ -323,41 +324,131 @@ class AddMemberScreen(ModalScreen[bool]):
         super().__init__()
         self.registry_path = registry_path
         self.set_name = name
+        self.added = False
+        self.root_selection: tuple[DirectoryAnchor, str] | None = None
+        self.directory_selection: DirectoryAnchor | None = None
 
     def compose(self) -> ComposeResult:
         with Vertical(classes="dialog"):
             yield Static(Text(f"Add member to {self.set_name}"))
             yield Static("Registered root:")
-            yield Input(placeholder="/mnt/e/archive", id="member-root")
+            with Horizontal(classes="member-path-row"):
+                yield Input(placeholder="/mnt/e/archive", id="member-root")
+                yield Button("Browse", id="browse-member-root", compact=True)
             yield Static("Directory inside root:")
-            yield Input(placeholder="/mnt/e/archive/photos", id="member-directory")
+            with Horizontal(classes="member-path-row"):
+                yield Input(placeholder="/mnt/e/archive/photos", id="member-directory")
+                yield Button("Browse", id="browse-member-directory", compact=True)
             yield Static("", classes="dialog-error")
             with Horizontal(classes="dialog-actions"):
                 yield Button("Add", id="confirm-member")
+                yield Button("Add + another", id="add-another-member")
                 yield Button("Cancel", id="cancel-member")
+
+    @on(Button.Pressed, "#browse-member-root")
+    def browse_root(self) -> None:
+        value = self.query_one("#member-root", Input).value
+        initial = Path(value).expanduser() if value else Path.home()
+        picker = DirectoryPicker(initial, registered_root=True)
+
+        def selected(path: Path | None) -> None:
+            if path is not None:
+                try:
+                    anchor = directory_anchor(path)
+                    drive_id = marker(path)["id"]
+                    if ((anchor.device, anchor.inode) != picker.current_identity
+                            or drive_id != picker.selected_marker_id or directory_anchor(path) != anchor):
+                        raise CloneError("The selected root changed; browse it again.")
+                except (CloneError, InventoryError, OSError) as exc:
+                    self.query_one(".dialog-error", Static).update(Text(f"Cannot use registered root: {exc}"))
+                    return
+                self.root_selection = (anchor, drive_id)
+                self.query_one("#member-root", Input).value = str(path)
+                if not self.query_one("#member-directory", Input).value:
+                    self.query_one("#member-directory", Input).value = str(path)
+                    self.directory_selection = anchor
+
+        self.app.push_screen(picker, selected)
+
+    @on(Button.Pressed, "#browse-member-directory")
+    def browse_directory(self) -> None:
+        value = self.query_one("#member-root", Input).value
+        if not value:
+            self.query_one(".dialog-error", Static).update("Choose a registered root first.")
+            return
+        try:
+            root = Path(value).expanduser().resolve(strict=True)
+            info = marker(root)
+            self._check_root_selection(value, root, info["id"])
+        except (CloneError, InventoryError, OSError, RuntimeError) as exc:
+            self.query_one(".dialog-error", Static).update(Text(f"Cannot use registered root: {exc}"))
+            return
+
+        picker = DirectoryPicker(root, boundary=root)
+
+        def selected(path: Path | None) -> None:
+            if path is not None:
+                try:
+                    anchor = directory_anchor(path)
+                    if (anchor.device, anchor.inode) != picker.current_identity:
+                        raise CloneError("The selected directory changed; browse it again.")
+                    self.directory_selection = anchor
+                except CloneError as exc:
+                    self.query_one(".dialog-error", Static).update(Text(str(exc)))
+                    return
+                self.query_one("#member-directory", Input).value = str(path)
+
+        self.app.push_screen(picker, selected)
 
     @on(Input.Submitted, "#member-directory")
     @on(Button.Pressed, "#confirm-member")
     def add(self) -> None:
+        self._add(another=False)
+
+    @on(Button.Pressed, "#add-another-member")
+    def add_another(self) -> None:
+        self._add(another=True)
+
+    def _check_root_selection(self, value: str, root: Path, drive_id: str) -> None:
+        if self.root_selection is not None and Path(value).expanduser() == self.root_selection[0].root:
+            anchor, expected_id = self.root_selection
+            if root != anchor.root or directory_anchor(anchor.root) != anchor or drive_id != expected_id:
+                raise CloneError("The selected root changed; browse it again.")
+
+    def _add(self, *, another: bool) -> None:
         root = self.query_one("#member-root", Input).value
         directory = self.query_one("#member-directory", Input).value
         if not root or not directory:
             self.query_one(".dialog-error", Static).update("Both paths are required.")
             return
         try:
+            resolved_root = Path(root).expanduser().resolve(strict=True)
+            self._check_root_selection(root, resolved_root, marker(resolved_root)["id"])
+            if self.directory_selection is not None and Path(directory).expanduser() == self.directory_selection.root:
+                if (self.directory_selection.root.resolve(strict=True) != self.directory_selection.root
+                        or directory_anchor(self.directory_selection.root) != self.directory_selection):
+                    raise CloneError("The selected directory changed; browse it again.")
             registry = CloneRegistry(self.registry_path)
             try:
                 registry.add_member(self.set_name, Path(root), Path(directory))
             finally:
                 registry.close()
-        except (CloneError, InventoryError, sqlite3.Error, OSError) as exc:
+        except (CloneError, InventoryError, sqlite3.Error, OSError, RuntimeError) as exc:
             self.query_one(".dialog-error", Static).update(Text(str(exc)))
             return
-        self.dismiss(True)
+        self.added = True
+        if another:
+            self.query_one("#member-root", Input).value = ""
+            self.query_one("#member-directory", Input).value = ""
+            self.root_selection = None
+            self.directory_selection = None
+            self.query_one(".dialog-error", Static).update("Member added. Choose another or cancel to finish.")
+        else:
+            self.dismiss(True)
 
     @on(Button.Pressed, "#cancel-member")
     def action_cancel(self) -> None:
-        self.dismiss(False)
+        self.dismiss(self.added)
 
 
 @dataclass(frozen=True)
@@ -694,6 +785,9 @@ class DsyncApp(App):
     .dialog-error { height: auto; min-height: 1; color: $error; }
     .dialog-actions { height: auto; }
     .dialog-actions Button { margin-right: 1; }
+    .member-path-row { height: auto; }
+    .member-path-row Input { width: 1fr; }
+    .member-path-row Button { min-width: 1; }
     """
 
     def __init__(self, registry_path: Path):

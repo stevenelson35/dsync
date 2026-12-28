@@ -134,8 +134,10 @@ uv run dsync clones export ~/photos-clones.json
 ```
 
 For an interactive view, run `uv run dsync tui`. The initial dashboard lists clone sets, member
-availability, and pending propagation-job counts. Create sets and add members by entering paths to
-previously registered roots and their directories. Select a set to compare it or open a two-pane
+availability, and pending propagation-job counts. Create sets and add members by typing paths or
+using **Browse** to choose a previously registered root and a directory inside it. The picker omits
+directory symlinks and `.dsync`; use **Add + another** to add multiple members. Roots must first be
+registered with `dsync init`. Select a set to compare it or open a two-pane
 file browser. Comparison scans and updates the local comparison index; it does not change
 the files being compared. For a differing regular file, select a member's version and queue it for
 propagation. Queueing asks for confirmation and rechecks the selected source; it does not copy files.

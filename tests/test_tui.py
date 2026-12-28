@@ -7,6 +7,7 @@ from dsync import clone_queue
 from dsync.clones import CloneError, CloneRegistry
 from dsync.inventory import initialize
 from dsync.tui import BrowserScreen, ConfirmQueueScreen, DifferenceScreen, DirectoryPane, DsyncApp
+from dsync.tui_picker import DirectoryPicker
 
 
 def test_dashboard_compares_selected_set_and_browses_files(tmp_path, monkeypatch):
@@ -116,6 +117,234 @@ def test_tui_creates_set_and_adds_registered_member(tmp_path):
     registry = CloneRegistry(registry_path)
     assert len(registry.members("Photos")) == 1
     registry.close()
+
+
+async def open_picker_directory(app, pilot, name):
+    picker = app.screen
+    assert isinstance(picker, DirectoryPicker)
+    options = picker.query_one("#picker-list", OptionList)
+    index = picker.entries.index(name) - picker.page * picker.PAGE_SIZE
+    options.highlighted = index
+    options.focus()
+    await pilot.press("enter")
+    await app.workers.wait_for_complete()
+    await pilot.pause()
+
+
+@pytest.mark.parametrize("size", [(80, 24), (120, 40)])
+def test_tui_browses_and_adds_multiple_members(tmp_path, monkeypatch, size):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    roots = [tmp_path / "drive-a", tmp_path / "drive-b"]
+    for root in roots:
+        root.mkdir()
+        initialize(root, root.name)
+    (roots[0] / "photos" / "2025").mkdir(parents=True)
+    (roots[0] / "linked").symlink_to(tmp_path, target_is_directory=True)
+    registry_path = tmp_path / "state.sqlite3"
+    registry = CloneRegistry(registry_path)
+    registry.create("Photos")
+    registry.close()
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=size) as pilot:
+            await pilot.click("#add-member")
+            await pilot.click("#browse-member-root")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await open_picker_directory(app, pilot, "drive-a")
+            assert ".dsync" not in app.screen.entries
+            assert "linked" not in app.screen.entries
+            await pilot.click("#picker-select")
+            await pilot.pause()
+            assert app.screen.query_one("#member-root", Input).value == str(roots[0])
+            await pilot.click("#browse-member-directory")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await open_picker_directory(app, pilot, "photos")
+            await open_picker_directory(app, pilot, "2025")
+            await pilot.click("#picker-select")
+            await pilot.pause()
+            assert app.screen.query_one("#member-directory", Input).value == str(roots[0] / "photos" / "2025")
+            await pilot.click("#add-another-member")
+            assert "Member added" in str(app.screen.query_one(".dialog-error", Static).content)
+            assert app.screen.query_one("#member-root", Input).value == ""
+            await pilot.click("#browse-member-root")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await open_picker_directory(app, pilot, "drive-b")
+            await pilot.click("#picker-select")
+            await pilot.pause()
+            await pilot.click("#confirm-member")
+            await pilot.pause()
+            assert str(roots[1]) in str(app.query_one("#details", Static).content)
+
+    asyncio.run(exercise())
+    registry = CloneRegistry(registry_path)
+    try:
+        assert {row["relative_path"] for row in registry.members("Photos")} == {".", "photos/2025"}
+    finally:
+        registry.close()
+
+
+def test_tui_picker_requires_registered_root_and_confines_member(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    root = tmp_path / "drive"
+    root.mkdir()
+    initialize(root, "Drive")
+    (root / "inside").mkdir()
+    registry_path = tmp_path / "state.sqlite3"
+    registry = CloneRegistry(registry_path)
+    registry.create("Photos")
+    registry.close()
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.click("#add-member")
+            await pilot.click("#browse-member-root")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await pilot.click("#picker-select")
+            assert "Cannot select directory" in str(app.screen.query_one("#picker-status", Static).content)
+            await open_picker_directory(app, pilot, "drive")
+            await pilot.pause(0.25)
+            await pilot.click("#picker-select")
+            await pilot.pause()
+            await pilot.click("#browse-member-directory")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            app.screen.query_one("#picker-path", Input).value = str(tmp_path)
+            await pilot.click("#picker-open")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert "inside" in str(app.screen.query_one("#picker-status", Static).content)
+            assert app.screen.query_one("#picker-select").disabled
+            await pilot.press("escape")
+            await pilot.press("escape")
+
+    asyncio.run(exercise())
+    registry = CloneRegistry(registry_path)
+    try:
+        assert registry.members("Photos") == []
+    finally:
+        registry.close()
+
+
+def test_tui_add_another_then_cancel_refreshes_dashboard(tmp_path):
+    root = tmp_path / "drive"
+    root.mkdir()
+    initialize(root, "Drive")
+    registry_path = tmp_path / "state.sqlite3"
+    registry = CloneRegistry(registry_path)
+    registry.create("Photos")
+    registry.close()
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.click("#add-member")
+            app.screen.query_one("#member-root", Input).value = str(root)
+            app.screen.query_one("#member-directory", Input).value = str(root)
+            await pilot.click("#add-another-member")
+            await pilot.press("escape")
+            await pilot.pause()
+            assert str(root) in str(app.query_one("#details", Static).content)
+
+    asyncio.run(exercise())
+
+
+def test_tui_directory_picker_paginates_and_selects_later_entry(tmp_path):
+    root = tmp_path / "drive"
+    root.mkdir()
+    initialize(root, "Drive")
+    for number in range(251):
+        (root / f"dir-{number:03}").mkdir()
+    registry_path = tmp_path / "state.sqlite3"
+    registry = CloneRegistry(registry_path)
+    registry.create("Photos")
+    registry.close()
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.click("#add-member")
+            app.screen.query_one("#member-root", Input).value = str(root)
+            await pilot.click("#browse-member-directory")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert app.screen.query_one("#picker-list", OptionList).option_count == 250
+            await pilot.click("#picker-next")
+            assert app.screen.query_one("#picker-list", OptionList).option_count == 1
+            await open_picker_directory(app, pilot, "dir-250")
+            await pilot.click("#picker-select")
+            await pilot.pause()
+            assert app.screen.query_one("#member-directory", Input).value == str(root / "dir-250")
+            await pilot.press("escape")
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("change", ["picker", "root", "root-symlink", "member", "member-ancestor"])
+def test_tui_rejects_replaced_browsed_directory(tmp_path, monkeypatch, change):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    root = tmp_path / "drive"
+    root.mkdir()
+    initialize(root, "Drive")
+    (root / "photos").mkdir()
+    (root / "photos" / "2025").mkdir()
+    registry_path = tmp_path / "state.sqlite3"
+    registry = CloneRegistry(registry_path)
+    registry.create("Photos")
+    registry.close()
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.click("#add-member")
+            await pilot.click("#browse-member-root")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await open_picker_directory(app, pilot, "drive")
+            if change == "picker":
+                root.rename(tmp_path / "moved")
+                root.mkdir()
+                initialize(root, "Other")
+                await pilot.click("#picker-select")
+                assert "directory changed" in str(app.screen.query_one("#picker-status", Static).content)
+                return
+            await pilot.click("#picker-select")
+            await pilot.pause()
+            if change in ("member", "member-ancestor"):
+                await pilot.click("#browse-member-directory")
+                await app.workers.wait_for_complete()
+                await pilot.pause()
+                await open_picker_directory(app, pilot, "photos")
+                if change == "member-ancestor":
+                    await open_picker_directory(app, pilot, "2025")
+                await pilot.click("#picker-select")
+                await pilot.pause()
+                (root / "photos").rename(root / "old-photos")
+                if change == "member-ancestor":
+                    (root / "photos").symlink_to(root / "old-photos", target_is_directory=True)
+                else:
+                    (root / "photos").mkdir()
+            else:
+                root.rename(tmp_path / "moved")
+                if change == "root-symlink":
+                    root.symlink_to(tmp_path / "moved", target_is_directory=True)
+                else:
+                    root.mkdir()
+                    initialize(root, "Other")
+            await pilot.click("#confirm-member")
+            assert "changed" in str(app.screen.query_one(".dialog-error", Static).content)
+
+    asyncio.run(exercise())
+    registry = CloneRegistry(registry_path)
+    try:
+        assert registry.members("Photos") == []
+    finally:
+        registry.close()
 
 
 def test_comparison_reports_unavailable_members(tmp_path, monkeypatch):
