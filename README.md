@@ -307,6 +307,11 @@ eligible; independently quarantined copies with different names remain pending a
 guessed. Existing originals are never overwritten, and a pending conflicting quarantine must
 be resolved first. Interrupted source and target renames can be resumed under **Renames**.
 
+For clone directories, **Quarantine clones** and **Restore clones** use the directory-move journal
+instead. The selected tree is renamed first; separately review and confirm matching trees under
+**Directory moves**. Empty directories are retained. Nothing is deleted, and permanent propagated
+directory deletion is not yet supported.
+
 To permanently delete a quarantined regular file, select it and choose **Delete...**. Review the
 exact path and type `DELETE` to confirm. This removes only the selected copy, with no recycle bin
 or undo; it does not queue or propagate deletion to other members. The file is first renamed to

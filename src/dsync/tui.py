@@ -429,7 +429,7 @@ class DirectoryPane(Vertical):
         quarantine.disabled = link or directory or self.set_name is None
         quarantine_clones = self.query_one(".quarantine-clones", Button)
         quarantine_clones.label = "Restore clones" if original_name(name) is not None else "Quarantine clones"
-        quarantine_clones.disabled = link or directory or self.set_name is None
+        quarantine_clones.disabled = link or self.set_name is None
         self.query_one(".delete-entry", Button).disabled = (
             link or directory or self.set_name is None or original_name(name) is None
         )
@@ -502,6 +502,20 @@ class DirectoryPane(Vertical):
             anchor = rename_anchor(self.current, self.selected_entry)
             original = original_name(anchor.name)
             name = original if original is not None else quarantine_name(anchor)
+            if stat.S_ISDIR(anchor.mode):
+                directory_screen = CloneDirectoryMoveScreen(
+                    self.registry_path, self.set_name, anchor, quarantine_name=name, restoring=original is not None
+                )
+
+                def directory_quarantined(path: Path | None) -> None:
+                    if path is not None:
+                        action = "Restored" if original is not None else "Quarantined"
+                        self.notify(f"{action} locally; review pending targets under Directory moves.")
+                    if path is not None or directory_screen.move_id is not None:
+                        self.load_directory(anchor.directory.root)
+
+                self.app.push_screen(directory_screen, directory_quarantined)
+                return
             screen = CloneRenameScreen(
                 self.registry_path, self.set_name, anchor, quarantine_destination=name, restoring=original is not None
             )

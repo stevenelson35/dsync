@@ -6,6 +6,7 @@ from textual.widgets import Input, Static
 
 from dsync import clone_directory
 from dsync.clones import CloneRegistry
+from dsync.clone_quarantine import original_name
 from dsync.inventory import initialize
 from dsync.tui import BrowserScreen, DirectoryPane, DsyncApp
 from dsync.tui_clone_directory import (
@@ -14,6 +15,98 @@ from dsync.tui_clone_directory import (
     ConfirmDirectoryMoveJobScreen,
     DirectoryMoveJobsScreen,
 )
+
+
+@pytest.mark.parametrize("size", [(80, 24), (120, 40)])
+def test_browser_quarantines_and_restores_clone_directory(tmp_path, size):
+    registry_path = tmp_path / "state.sqlite3"
+    registry = CloneRegistry(registry_path)
+    registry.create("Photos")
+    roots = [tmp_path / name for name in ("a", "b")]
+    for root in roots:
+        root.mkdir()
+        (root / "event" / "empty").mkdir(parents=True)
+        (root / "event" / "photo.jpg").write_bytes(b"photo data")
+        initialize(root, root.name)
+        registry.add_member("Photos", root, root)
+    registry.close()
+
+    async def apply_targets(app, pilot):
+        await pilot.press("escape")
+        await pilot.click("#directory-move-jobs")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        await pilot.click("#directory-move-jobs-apply-targets")
+        await pilot.click("#bulk-directory-move-confirm")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=size) as pilot:
+            await pilot.click("#browse")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            pane = list(app.screen.query(DirectoryPane))[1]
+            pane.query_one(".directory-entries").highlighted = next(
+                i for i, entry in enumerate(pane.entries) if entry[0] == "event"
+            )
+            await pilot.pause()
+            button = pane.query_one(".quarantine-clones")
+            assert not button.disabled
+            await pilot.click(button)
+            assert isinstance(app.screen, CloneDirectoryMoveScreen)
+            destination = app.screen.query_one("#clone-directory-destination", Input)
+            assert destination.disabled and original_name(destination.value) == "event"
+            hidden = destination.value
+            assert (roots[0] / "event" / "photo.jpg").exists()
+            await pilot.click("#clone-directory-preview-button")
+            await pilot.click("#clone-directory-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert (roots[0] / hidden / "photo.jpg").read_bytes() == b"photo data"
+            assert (roots[0] / hidden / "empty").is_dir()
+            assert (roots[1] / "event").is_dir() and not (roots[1] / hidden).exists()
+
+            await apply_targets(app, pilot)
+            assert (roots[1] / hidden / "photo.jpg").read_bytes() == b"photo data"
+            await pilot.press("escape")
+            await pilot.click("#browse")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            pane = list(app.screen.query(DirectoryPane))[1]
+            pane.query_one(".directory-entries").highlighted = next(
+                i for i, entry in enumerate(pane.entries) if entry[0] == hidden
+            )
+            await pilot.pause()
+            assert str(pane.query_one(".quarantine-clones").label) == "Restore clones"
+            await pilot.click(pane.query_one(".quarantine-clones"))
+            destination = app.screen.query_one("#clone-directory-destination", Input)
+            assert destination.disabled and destination.value == "event"
+            (roots[0] / "event").mkdir()
+            (roots[0] / "event" / "keep").write_text("keep")
+            await pilot.click("#clone-directory-preview-button")
+            assert app.screen.query_one("#clone-directory-confirm").disabled
+            assert (roots[0] / "event" / "keep").read_text() == "keep"
+            (roots[0] / "event" / "keep").unlink()
+            (roots[0] / "event").rmdir()
+            await pilot.pause(0.3)
+            await pilot.click("#clone-directory-preview-button")
+            assert not app.screen.query_one("#clone-directory-confirm").disabled, str(
+                app.screen.query_one("#clone-directory-preview", Static).content
+            )
+            await pilot.click("#clone-directory-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert (roots[0] / "event" / "photo.jpg").read_bytes() == b"photo data"
+            assert (roots[1] / hidden).is_dir()
+            await apply_targets(app, pilot)
+            assert all((root / "event" / "empty").is_dir() for root in roots)
+            assert all(not (root / hidden).exists() for root in roots)
+
+    asyncio.run(exercise())
 
 
 def test_browser_directory_move_and_dashboard_target_recovery(tmp_path):

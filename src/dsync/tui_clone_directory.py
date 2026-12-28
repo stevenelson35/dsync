@@ -6,7 +6,7 @@ import stat
 import threading
 import time
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Literal
 
 from rich.text import Text
@@ -36,8 +36,8 @@ class DirectoryMovePreview:
     result: Path
 
 
-def _preview(registry: CloneRegistry, set_name: str, anchor: RenameAnchor,
-             destination: str) -> DirectoryMovePreview:
+def _source_member(registry: CloneRegistry, set_name: str, anchor: RenameAnchor
+                   ) -> tuple[int, sqlite3.Row, str]:
     if not stat.S_ISDIR(anchor.mode):
         raise CloneError("Select a directory for a clone-directory move.")
     if directory_anchor(anchor.directory.root) != anchor.directory:
@@ -54,7 +54,14 @@ def _preview(registry: CloneRegistry, set_name: str, anchor: RenameAnchor,
             matches.append((number, member, source.relative_to(root).as_posix()))
     if len(matches) != 1:
         raise CloneError("Select a directory in exactly one accessible member of the selected clone set.")
-    number, member, old_path = matches[0]
+    return matches[0]
+
+
+def _preview(registry: CloneRegistry, set_name: str, anchor: RenameAnchor,
+             destination: str) -> DirectoryMovePreview:
+    number, member, old_path = _source_member(registry, set_name, anchor)
+    source = anchor.directory.root / anchor.name
+    members = registry.members(set_name)
     selected, root, info = clone_directory.inspect_directory_change(
         registry, set_name, number, old_path, destination
     )
@@ -98,31 +105,65 @@ class CloneDirectoryMoveScreen(ModalScreen[Path | None]):
     DEFAULT_CSS = """
     CloneDirectoryMoveScreen { align: center middle; }
     CloneDirectoryMoveScreen #clone-directory-dialog {
-        width: 90%; max-width: 100; height: auto; max-height: 90%;
+        width: 90%; max-width: 100; height: 80%; max-height: 28;
         background: $surface; border: solid $primary; padding: 1 2;
     }
-    CloneDirectoryMoveScreen #clone-directory-preview { height: auto; max-height: 10; overflow-y: auto; }
+    CloneDirectoryMoveScreen #clone-directory-preview-scroll { height: 1fr; }
     CloneDirectoryMoveScreen #clone-directory-actions { height: auto; }
     CloneDirectoryMoveScreen #clone-directory-actions Button { min-width: 1; margin-right: 1; }
     """
 
-    def __init__(self, registry_path: Path, set_name: str, anchor: RenameAnchor):
+    def __init__(self, registry_path: Path, set_name: str, anchor: RenameAnchor, *,
+                 quarantine_name: str | None = None, restoring: bool = False):
         super().__init__()
         self.registry_path, self.set_name, self.anchor = registry_path, set_name, anchor
+        self.quarantine_name, self.restoring = quarantine_name, restoring
+        self.fixed_destination: str | None = None
         self.preview: DirectoryMovePreview | None = None
         self.moving = False
         self.move_id: str | None = None
 
     def compose(self) -> ComposeResult:
         with Vertical(id="clone-directory-dialog"):
-            yield Static(Text(f"Clone-directory move: {self.anchor.directory.root / self.anchor.name}"))
+            action = ("restore" if self.restoring else "quarantine") if self.quarantine_name else "move"
+            yield Static(Text(f"Clone-directory {action}: {self.anchor.directory.root / self.anchor.name}"))
+            if self.quarantine_name:
+                yield Static(
+                    "This does not delete data or free space. Only the selected member changes now; "
+                    "other members require separate confirmation under Directory moves."
+                )
             yield Input(placeholder="Destination path relative to clone member",
-                        id="clone-directory-destination")
-            yield Static("Enter a destination path, then preview it.", id="clone-directory-preview")
+                        id="clone-directory-destination", disabled=self.quarantine_name is not None)
+            with VerticalScroll(id="clone-directory-preview-scroll"):
+                yield Static(
+                    "Preview the selected destination." if self.quarantine_name else
+                    "Enter a destination path, then preview it.",
+                    id="clone-directory-preview",
+                )
             with Horizontal(id="clone-directory-actions"):
                 yield Button("Preview", id="clone-directory-preview-button", compact=True)
-                yield Button("Move selected", id="clone-directory-confirm", compact=True, disabled=True)
+                yield Button(
+                    "Restore selected" if self.quarantine_name and self.restoring else
+                    "Quarantine selected" if self.quarantine_name else "Move selected",
+                    id="clone-directory-confirm", compact=True, disabled=True,
+                )
                 yield Button("Cancel", id="clone-directory-cancel", compact=True)
+
+    def on_mount(self) -> None:
+        if self.quarantine_name is None:
+            return
+        try:
+            registry = CloneRegistry(self.registry_path)
+            try:
+                _, _, source = _source_member(registry, self.set_name, self.anchor)
+            finally:
+                registry.close()
+            destination = PurePosixPath(source).with_name(self.quarantine_name)
+            self.fixed_destination = destination.as_posix()
+            self.query_one("#clone-directory-destination", Input).value = self.fixed_destination
+        except (CloneError, sqlite3.Error, OSError, ValueError) as exc:
+            self.query_one("#clone-directory-preview-button", Button).disabled = True
+            self.query_one("#clone-directory-preview", Static).update(Text(str(exc)))
 
     @on(Input.Changed, "#clone-directory-destination")
     def input_changed(self) -> None:
@@ -133,12 +174,12 @@ class CloneDirectoryMoveScreen(ModalScreen[Path | None]):
     @on(Button.Pressed, "#clone-directory-preview-button")
     def preview_move(self) -> None:
         try:
+            destination = self.query_one("#clone-directory-destination", Input).value
+            if self.quarantine_name is not None and destination != self.fixed_destination:
+                raise CloneError("The quarantine destination changed; cancel and review again.")
             registry = CloneRegistry(self.registry_path)
             try:
-                preview = _preview(
-                    registry, self.set_name, self.anchor,
-                    self.query_one("#clone-directory-destination", Input).value,
-                )
+                preview = _preview(registry, self.set_name, self.anchor, destination)
             finally:
                 registry.close()
         except (CloneError, sqlite3.Error, OSError) as exc:
@@ -216,9 +257,9 @@ class CloneDirectoryMoveScreen(ModalScreen[Path | None]):
     def _failed(self, message: str) -> None:
         self.moving = False
         self.preview = None
-        for selector in ("#clone-directory-destination", "#clone-directory-preview-button",
-                         "#clone-directory-cancel"):
+        for selector in ("#clone-directory-preview-button", "#clone-directory-cancel"):
             self.query_one(selector).disabled = False
+        self.query_one("#clone-directory-destination", Input).disabled = self.quarantine_name is not None
         self._status(message)
 
     @on(Button.Pressed, "#clone-directory-cancel")
@@ -665,6 +706,6 @@ class DirectoryMoveJobsScreen(Screen):
             self.load_jobs()
 
     @on(Button.Pressed, "#directory-move-jobs-back")
-    def back(self) -> None:
+    def action_back(self) -> None:
         if not self.running:
             self.app.pop_screen()
