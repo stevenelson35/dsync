@@ -286,7 +286,8 @@ def reconcile_missing(registry: CloneRegistry, deletion_id: str, target_id: str)
 
 
 def apply_deletion(registry: CloneRegistry, deletion_id: str,
-                   progress: Callable[[str], None] | None = None) -> int:
+                   progress: Callable[[str], None] | None = None, *,
+                   checkpoint: Callable[[], None] | None = None) -> int:
     """Delete verified quarantined copies; missing and offline members remain pending."""
     if os.unlink not in os.supports_dir_fd:
         raise CloneError("Safe deletion requires directory-relative unlink support.")
@@ -328,7 +329,9 @@ def apply_deletion(registry: CloneRegistry, deletion_id: str,
                     continue
                 if progress:
                     progress(f"Verifying and staging {member['drive_name']}:{path}")
-                if not clone_rename._rename_one(root, path, staged, deletion["size"], deletion["digest"]):
+                if not clone_rename._rename_one(
+                    root, path, staged, deletion["size"], deletion["digest"], progress=checkpoint
+                ):
                     if progress:
                         progress(f"Pending {member['drive_name']}: quarantined file or directory is missing.")
                     continue
@@ -367,7 +370,7 @@ def apply_deletion(registry: CloneRegistry, deletion_id: str,
                         "or the file may have been moved. Inspect all names and reconcile this target."
                     )
                 if staged_info is not None:
-                    verified, digest = clone_rename._hash_at(fd, staged.name)
+                    verified, digest = clone_rename._hash_at(fd, staged.name, progress=checkpoint)
                     if verified.st_size != deletion["size"] or digest != deletion["digest"]:
                         raise CloneError("The staged file differs from the queued deletion; it was not deleted.")
                     clone_rename._check_parent(root, path.parts[:-1], fd)

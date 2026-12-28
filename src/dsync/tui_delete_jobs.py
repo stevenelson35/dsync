@@ -1,6 +1,8 @@
 """Review and confirm journaled clone deletions."""
 
 import sqlite3
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -70,6 +72,10 @@ Action = Literal["apply", "cancel", "reconcile"]
 
 
 class DeletionStopped(Exception):
+    pass
+
+
+class DeletionPaused(Exception):
     pass
 
 
@@ -159,6 +165,7 @@ class DeletionJobsScreen(Screen):
         self.preview: DeletionPreview | None = None
         self.selected_id: str | None = None
         self.running = False
+        self.pause_requested = threading.Event()
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -174,6 +181,7 @@ class DeletionJobsScreen(Screen):
                 with Horizontal(classes="deletion-actions"):
                     yield Button("Apply...", id="deletion-apply", compact=True, disabled=True)
                     yield Button("Cancel job...", id="deletion-cancel", compact=True, disabled=True)
+                    yield Button("Pause", id="deletion-pause", compact=True, disabled=True)
                 with Horizontal(classes="deletion-actions"):
                     yield Button("Reconcile...", id="deletion-reconcile", compact=True, disabled=True)
                     yield Button("Refresh", id="deletion-refresh", compact=True)
@@ -283,9 +291,11 @@ class DeletionJobsScreen(Screen):
         def confirmed(target: str | None) -> None:
             if target is not None:
                 self.running = True
+                self.pause_requested.clear()
                 for selector in ("#deletion-list", "#deletion-apply", "#deletion-cancel", "#deletion-reconcile",
                                  "#deletion-refresh", "#deletion-back"):
                     self.query_one(selector).disabled = True
+                self.query_one("#deletion-pause", Button).disabled = action != "apply"
                 self._status("Working...")
                 self._run(preview, action, target)
 
@@ -294,10 +304,21 @@ class DeletionJobsScreen(Screen):
     @work(thread=True, exclusive=True, group="deletion-run", exit_on_error=False)
     def _run(self, preview: DeletionPreview, action: Action, target: str) -> None:
         worker = get_current_worker()
+        last_report = time.monotonic()
 
-        def progress(message: str) -> None:
+        def checkpoint() -> None:
+            nonlocal last_report
             if worker.is_cancelled:
                 raise DeletionStopped()
+            if self.pause_requested.is_set():
+                raise DeletionPaused()
+            now = time.monotonic()
+            if now - last_report >= 5:
+                self.app.call_from_thread(self._status, "Still verifying; pause is available.")
+                last_report = now
+
+        def progress(message: str) -> None:
+            checkpoint()
             self.app.call_from_thread(self._status, message)
 
         try:
@@ -309,7 +330,9 @@ class DeletionJobsScreen(Screen):
                     if _preview(registry, preview.id) != preview:
                         raise CloneError("Deletion or mappings changed since preview; refresh and review again.")
                     if action == "apply":
-                        remaining = clone_delete.apply_deletion(registry, preview.id, progress=progress)
+                        remaining = clone_delete.apply_deletion(
+                            registry, preview.id, progress=progress, checkpoint=checkpoint
+                        )
                         result = (f"{remaining} target(s) remain pending; inspect and retry."
                                   if remaining else "All targets resolved.")
                     elif action == "cancel":
@@ -322,6 +345,8 @@ class DeletionJobsScreen(Screen):
                 registry.close()
         except DeletionStopped:
             return
+        except DeletionPaused:
+            result = "Paused. Review target states and names; applying again requires confirmation."
         except (CloneError, sqlite3.Error, OSError) as exc:
             result = f"Could not complete deletion operation: {exc}"
         if not worker.is_cancelled:
@@ -332,6 +357,7 @@ class DeletionJobsScreen(Screen):
 
     def _finished(self, message: str) -> None:
         self.running = False
+        self.query_one("#deletion-pause", Button).disabled = True
         for selector in ("#deletion-list", "#deletion-refresh", "#deletion-back"):
             self.query_one(selector).disabled = False
         self._status(message)
@@ -345,6 +371,13 @@ class DeletionJobsScreen(Screen):
     def refresh_jobs(self) -> None:
         if not self.running:
             self.load_jobs()
+
+    @on(Button.Pressed, "#deletion-pause")
+    def pause(self) -> None:
+        if self.running:
+            self.pause_requested.set()
+            self.query_one("#deletion-pause", Button).disabled = True
+            self._status("Pause requested; stopping at a safe checkpoint...")
 
     @on(Button.Pressed, "#deletion-back")
     def action_back(self) -> None:

@@ -270,7 +270,9 @@ rename to the desired members. Select the quarantined file, choose **Delete...**
 members and type `QUEUE` to queue the job without changing files. On the dashboard, **Deletions**
 shows each job, its three names, and per-target state. **Apply...** requires typing `DELETE`;
 **Cancel job...** and **Reconcile...** each have their own confirmation. Reconciliation also
-requires the target ID shown in the job details.
+requires the target ID shown in the job details. During application, **Pause** requests a stop
+at a safe checkpoint; review the target states and confirm again to resume. A file being verified
+may already have been staged when the pause takes effect.
 
 Alternatively, use the CLI to preview and queue the exact quarantined name:
 

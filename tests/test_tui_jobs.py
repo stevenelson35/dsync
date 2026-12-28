@@ -1,4 +1,5 @@
 import asyncio
+import threading
 
 import pytest
 from textual.widgets import Static
@@ -173,6 +174,66 @@ def test_deletion_job_reconcile_requires_target_and_confirmation(tmp_path):
             assert app.screen.preview is not None
             assert app.screen.preview.targets[0].status == "completed"
             assert (roots[1] / name).exists()
+
+    asyncio.run(exercise())
+
+
+def test_deletion_job_can_pause_during_verification_and_resume(tmp_path, monkeypatch):
+    registry_path = tmp_path / "state.sqlite3"
+    registry = CloneRegistry(registry_path)
+    registry.create("Photos")
+    roots = [tmp_path / name for name in ("a", "b")]
+    name = ".dsync-quarantine-" + "a" * 32 + "--photo.jpg"
+    for root in roots:
+        root.mkdir()
+        initialize(root, root.name)
+        registry.add_member("Photos", root, root)
+        (root / name).write_bytes(b"photo data")
+    job = clone_delete.queue_deletion(registry, "Photos", 1, name)
+    registry.close()
+    entered, release = threading.Event(), threading.Event()
+    original_hash = clone_rename._hash_at
+
+    def wait_then_hash(fd, filename, progress=None):
+        if not entered.is_set():
+            entered.set()
+            if not release.wait(10):
+                raise RuntimeError("Timed out waiting for pause test")
+        return original_hash(fd, filename, progress)
+
+    monkeypatch.setattr(clone_rename, "_hash_at", wait_then_hash)
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.click("#deletion-jobs")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await pilot.click("#deletion-apply")
+            app.screen.query_one("#deletion-confirmation").value = "DELETE"
+            await pilot.pause()
+            await pilot.click("#deletion-confirm")
+            try:
+                assert await asyncio.to_thread(entered.wait, 5)
+                await pilot.click("#deletion-pause")
+            finally:
+                release.set()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert "Paused" in str(app.screen.query_one("#deletion-status", Static).content)
+            assert all((root / name).exists() for root in roots)
+            assert app.screen.preview is not None and app.screen.preview.id == job
+            await pilot.click("#deletion-apply")
+            app.screen.query_one("#deletion-confirmation").value = "DELETE"
+            await pilot.pause()
+            await pilot.click("#deletion-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert all(not (root / name).exists() for root in roots)
 
     asyncio.run(exercise())
 

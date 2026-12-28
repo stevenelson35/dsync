@@ -256,3 +256,25 @@ def test_stopping_after_staging_leaves_resumable_job(deletion_environment):
     assert (roots[0] / stage).read_bytes() == b"photo data"
     assert clone_delete.targets(registry, job)[0]["status"] == "staged"
     assert clone_delete.apply_deletion(registry, job) == 0
+
+
+def test_stopping_during_post_rename_verification_leaves_resumable_staging(deletion_environment):
+    registry, roots, name = deletion_environment
+    job = clone_delete.queue_deletion(registry, "Photos", 1, name)
+    stage = clone_delete.describe_deletion(registry, job)["staging_path"]
+    calls = 0
+
+    class Stop(Exception):
+        pass
+
+    def checkpoint():
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise Stop()
+
+    with pytest.raises(Stop):
+        clone_delete.apply_deletion(registry, job, checkpoint=checkpoint)
+    assert (roots[0] / stage).read_bytes() == b"photo data"
+    assert clone_delete.targets(registry, job)[0]["status"] == "pending"
+    assert clone_delete.apply_deletion(registry, job) == 0
