@@ -41,6 +41,7 @@ from .tui_clone_rename import CloneRenameScreen
 from .tui_copy_jobs import CopyJobsScreen
 from .tui_delete_jobs import DeletionJobsScreen
 from .tui_files import DirectoryAnchor, CreateDirectoryScreen, RenameAnchor, RenameScreen, directory_anchor, rename_anchor
+from .tui_groups import GroupScreen
 from .tui_jobs import JobsScreen
 from .tui_local_copy import LocalCopyScreen
 from .tui_local_delete import LocalDeleteScreen
@@ -1770,6 +1771,7 @@ class DsyncApp(App):
                     yield Button("New set", id="new-set", compact=True)
                     yield Button("Add member", id="add-member", compact=True)
                     yield Button("Remove member", id="remove-member", compact=True)
+                    yield Button("Groups", id="groups", compact=True)
                 with Horizontal(id="operation-actions"):
                     yield Button("Compare", id="compare", compact=True)
                     yield Button("Browse", id="browse", compact=True)
@@ -1913,6 +1915,10 @@ class DsyncApp(App):
     def browse(self) -> None:
         self.push_screen(BrowserScreen(Path.home(), self.browse_root, self.registry_path, self.selected_name))
 
+    @on(Button.Pressed, "#groups")
+    def show_groups(self) -> None:
+        self.push_screen(GroupScreen(self.registry_path), lambda _: self.action_refresh_dashboard())
+
     @on(Button.Pressed, "#new-set")
     def create_set(self) -> None:
         def created(name: str | None) -> None:
@@ -1985,6 +1991,7 @@ class DsyncApp(App):
             self.query_one("#compare", Button).disabled = True
             self.query_one("#browse", Button).disabled = True
             self.query_one("#new-set", Button).disabled = True
+            self.query_one("#groups", Button).disabled = True
             self.query_one("#add-member", Button).disabled = True
             self.query_one("#remove-member", Button).disabled = True
             self.query_one("#jobs", Button).disabled = True
@@ -2058,6 +2065,7 @@ class DsyncApp(App):
         self.comparing = False
         self.query_one("#browse", Button).disabled = False
         self.query_one("#new-set", Button).disabled = False
+        self.query_one("#groups", Button).disabled = False
         self.query_one("#sets", OptionList).disabled = False
         self.action_refresh_dashboard()
         if result is not None:

@@ -2,7 +2,7 @@ import asyncio
 import threading
 
 import pytest
-from textual.widgets import Input, OptionList, Static
+from textual.widgets import Input, OptionList, SelectionList, Static
 
 from dsync import clone_queue
 from dsync.clones import CloneError, CloneRegistry
@@ -12,6 +12,7 @@ from dsync.tui import (
     DifferenceScreen, DirectoryPane, DsyncApp,
 )
 from dsync.tui_picker import DirectoryPicker
+from dsync.tui_groups import GroupEditor, GroupScreen
 
 
 def test_dashboard_compares_selected_set_and_browses_files(tmp_path, monkeypatch):
@@ -82,6 +83,91 @@ def test_empty_dashboard_disables_comparison(tmp_path):
             assert isinstance(app.screen, BrowserScreen)
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("size", [(80, 24), (120, 40)])
+def test_group_editor_and_subset_comparison(tmp_path, size):
+    registry_path = tmp_path / "state.sqlite3"
+    registry = CloneRegistry(registry_path)
+    roots = [tmp_path / "a", tmp_path / "b"]
+    for root in roots:
+        root.mkdir()
+        initialize(root, root.name)
+    ids = {}
+    for name in ("A", "B", "C"):
+        ids[name] = registry.create(name)
+        for root in roots:
+            (root / name).mkdir()
+            registry.add_member(name, root, root / name)
+    (roots[0] / "A" / "only").write_text("only")
+    (roots[0] / "B").rename(roots[0] / "B-offline")
+    registry.close()
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=size) as pilot:
+            await pilot.click("#groups")
+            assert isinstance(app.screen, GroupScreen)
+            await pilot.click("#group-new")
+            assert isinstance(app.screen, GroupEditor)
+            app.screen.query_one("#group-name", Input).value = "Inbox sets"
+            choices = app.screen.query_one("#group-editor-sets", SelectionList)
+            choices.select_all()
+            await pilot.click("#group-save")
+            await pilot.pause()
+            screen = app.screen
+            assert isinstance(screen, GroupScreen)
+            selected = screen.query_one("#group-selection", SelectionList)
+            assert set(selected.selected) == set(ids.values())
+            await pilot.click("#group-clear-all")
+            await pilot.pause()
+            assert not selected.selected
+            assert screen.query_one("#group-compare").disabled
+            await pilot.click("#group-select-all")
+            await pilot.pause()
+            assert set(selected.selected) == set(ids.values())
+            selected.highlighted = 1
+            selected.focus()
+            await pilot.press("space")
+            await pilot.pause()
+            assert set(selected.selected) == {ids["A"], ids["C"]}
+            await pilot.click("#group-compare")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            result = str(screen.query_one("#group-results", Static).content)
+            assert "A: 1 differing path(s)" in result and "only" in result
+            assert "C: matching" in result and "B:" not in result
+            assert "Processed 2/2" in str(screen.query_one("#group-status", Static).content)
+            selected.select_all()
+            await pilot.click("#group-compare")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            result = str(screen.query_one("#group-results", Static).content)
+            assert "B: ERROR:" in result and "C: matching" in result
+            assert result.index("A:") < result.index("B: ERROR:") < result.index("C:")
+            await pilot.click("#group-edit")
+            choices = app.screen.query_one("#group-editor-sets", SelectionList)
+            choices.deselect(ids["B"])
+            await pilot.click("#group-save")
+            await pilot.pause()
+            assert set(screen.query_one("#group-selection", SelectionList).selected) == {ids["A"], ids["C"]}
+            await pilot.click("#group-new")
+            app.screen.query_one("#group-name", Input).value = "Second group"
+            app.screen.query_one("#group-editor-sets", SelectionList).select(ids["B"])
+            await pilot.click("#group-save")
+            await pilot.pause()
+            assert screen.query_one("#group-selection", SelectionList).selected == [ids["B"]]
+
+    asyncio.run(exercise())
+    assert (roots[0] / "A" / "only").read_text() == "only"
+    assert not (roots[1] / "A" / "only").exists()
+    registry = CloneRegistry(registry_path)
+    try:
+        groups = {row["name"]: row["id"] for row in registry.groups()}
+        assert [row["name"] for row in registry.group_sets(groups["Inbox sets"])] == ["A", "C"]
+        assert [row["name"] for row in registry.group_sets(groups["Second group"])] == ["B"]
+    finally:
+        registry.close()
 
 
 @pytest.mark.parametrize("size", [(80, 24), (120, 40)])

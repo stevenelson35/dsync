@@ -42,6 +42,15 @@ class CloneRegistry:
                 drive_id TEXT PRIMARY KEY,
                 root TEXT NOT NULL UNIQUE
             );
+            CREATE TABLE IF NOT EXISTS clone_groups (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL UNIQUE
+            );
+            CREATE TABLE IF NOT EXISTS clone_group_sets (
+                group_id TEXT NOT NULL REFERENCES clone_groups(id),
+                set_id TEXT NOT NULL REFERENCES clone_sets(id),
+                PRIMARY KEY (group_id, set_id)
+            );
         """)
 
     def close(self) -> None:
@@ -154,6 +163,39 @@ class CloneRegistry:
 
     def sets(self) -> list[sqlite3.Row]:
         return self.conn.execute("SELECT id, name FROM clone_sets ORDER BY name").fetchall()
+
+    def groups(self) -> list[sqlite3.Row]:
+        return self.conn.execute("SELECT id, name FROM clone_groups ORDER BY name").fetchall()
+
+    def group_sets(self, group_id: str) -> list[sqlite3.Row]:
+        if not self.conn.execute("SELECT 1 FROM clone_groups WHERE id=?", (group_id,)).fetchone():
+            raise CloneError("Clone group no longer exists.")
+        return self.conn.execute(
+            """SELECT s.id, s.name FROM clone_sets s JOIN clone_group_sets g ON g.set_id=s.id
+               WHERE g.group_id=? ORDER BY s.name""", (group_id,)
+        ).fetchall()
+
+    def save_group(self, name: str, set_ids: tuple[str, ...], *, group_id: str | None = None) -> str:
+        name = name.strip()
+        if not name or not set_ids or len(set(set_ids)) != len(set_ids):
+            raise CloneError("A group needs a name and at least one distinct clone set.")
+        try:
+            with self.conn:
+                self.conn.execute("BEGIN IMMEDIATE")
+                if group_id is None:
+                    group_id = uuid.uuid4().hex
+                    self.conn.execute("INSERT INTO clone_groups VALUES (?, ?)", (group_id, name))
+                else:
+                    result = self.conn.execute("UPDATE clone_groups SET name=? WHERE id=?", (name, group_id))
+                    if not result.rowcount:
+                        raise CloneError("Clone group no longer exists.")
+                    self.conn.execute("DELETE FROM clone_group_sets WHERE group_id=?", (group_id,))
+                self.conn.executemany(
+                    "INSERT INTO clone_group_sets VALUES (?, ?)", [(group_id, set_id) for set_id in set_ids]
+                )
+        except sqlite3.IntegrityError as exc:
+            raise CloneError(f"Cannot save clone group; its name or selected sets are invalid: {exc}") from exc
+        return group_id
 
     def members(self, name: str) -> list[sqlite3.Row]:
         row = self.get_set(name)
@@ -400,8 +442,9 @@ class CloneRegistry:
             )
 
     def export_file(self, path: Path) -> None:
+        groups = self.groups()
         data = {
-            "version": 1,
+            "version": 2 if groups else 1,
             "sets": [
                 {"id": row["id"], "name": row["name"],
                  "members": [
@@ -411,6 +454,12 @@ class CloneRegistry:
                 for row in self.sets()
             ],
         }
+        if groups:
+            data["groups"] = [
+                {"id": row["id"], "name": row["name"],
+                 "set_ids": [item["id"] for item in self.group_sets(row["id"])]}
+                for row in groups
+            ]
         with path.expanduser().open("x", encoding="utf-8") as stream:
             json.dump(data, stream, indent=2)
             stream.write("\n")
@@ -422,7 +471,7 @@ class CloneRegistry:
             data = json.loads(path.expanduser().read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
             raise CloneError(f"Cannot read clone-set export {path}: {exc}") from exc
-        if not isinstance(data, dict) or data.get("version") != 1 or not isinstance(data.get("sets"), list):
+        if not isinstance(data, dict) or data.get("version") not in (1, 2) or not isinstance(data.get("sets"), list):
             raise CloneError("Invalid or unsupported clone-set export.")
         validated = []
         for item in data["sets"]:
@@ -453,6 +502,21 @@ class CloneRegistry:
                         raise CloneError("Clone members on the same drive must not overlap.")
                 entries.append((set_id, drive_id, drive_name, relative_path.as_posix()))
             validated.append((set_id, name, entries))
+        groups = data.get("groups") if data["version"] == 2 else []
+        if not isinstance(groups, list):
+            raise CloneError("Invalid clone groups in export.")
+        exported_ids = {item[0] for item in validated}
+        validated_groups = []
+        for group in groups:
+            if not isinstance(group, dict):
+                raise CloneError("Invalid clone group in export.")
+            group_id, name, set_ids = group.get("id"), group.get("name"), group.get("set_ids")
+            if (not isinstance(group_id, str) or not group_id or not isinstance(name, str) or not name.strip()
+                    or not isinstance(set_ids, list) or not set_ids
+                    or any(not isinstance(item, str) or item not in exported_ids for item in set_ids)
+                    or len(set(set_ids)) != len(set_ids)):
+                raise CloneError("Invalid clone group definition in export.")
+            validated_groups.append((group_id, name, set_ids))
         try:
             with self.conn:
                 for set_id, name, entries in validated:
@@ -470,5 +534,20 @@ class CloneRegistry:
                         continue
                     self.conn.execute("INSERT INTO clone_sets VALUES (?, ?)", (set_id, name))
                     self.conn.executemany("INSERT INTO members VALUES (?, ?, ?, ?)", entries)
+                for group_id, name, set_ids in validated_groups:
+                    old = self.conn.execute(
+                        "SELECT id, name FROM clone_groups WHERE id=? OR name=?", (group_id, name)
+                    ).fetchall()
+                    if old:
+                        if len(old) != 1 or old[0]["id"] != group_id or old[0]["name"] != name:
+                            raise CloneError(f"Conflicting clone-group identity or name: {name!r}.")
+                        saved = self.group_sets(group_id)
+                        if {row["id"] for row in saved} != set(set_ids):
+                            raise CloneError(f"Clone group {name!r} differs from the local definition.")
+                        continue
+                    self.conn.execute("INSERT INTO clone_groups VALUES (?, ?)", (group_id, name))
+                    self.conn.executemany(
+                        "INSERT INTO clone_group_sets VALUES (?, ?)", [(group_id, set_id) for set_id in set_ids]
+                    )
         except sqlite3.IntegrityError as exc:
             raise CloneError(f"Invalid or duplicate entries in clone-set export: {exc}") from exc

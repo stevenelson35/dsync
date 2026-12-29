@@ -154,6 +154,20 @@ file browser. Comparison scans and updates the local comparison index; it does n
 the files being compared. For a differing regular file, select a member's version and queue it for
 propagation. Queueing asks for confirmation and rechecks the selected source; it does not copy files.
 
+Use **Groups** on the dashboard to create a named group of existing clone sets, such as the
+13 psort inbox sets. Choose **New**, enter a name, check its sets, and save; **Edit** changes the
+group definition. Selecting a group checks all its sets by default. Uncheck individual sets or use
+**Select all** and **Clear all**, then choose **Compare selected**. The checked sets are compared
+sequentially; **Full rehash** reads every file instead of reusing cached checksums. Results identify
+matching sets, differing paths (up to five examples), and errors; a failed set does not prevent
+subsequent sets from being compared. For complete details or to queue copies, compare an individual
+set from the dashboard. Comparison changes the local comparison index, not the compared files.
+
+Clone-set exports include group definitions when groups exist; these exports use format version 2,
+which older dsync versions cannot import. The current version still imports version 1 exports.
+Imports do not overwrite conflicting group definitions, and group membership changes are not
+automatically synchronized between computers.
+
 In either browser path field, type a directory prefix to see a suggested directory. Press the
 right-arrow key at the end of the field to accept it, then Enter or **Open** to browse it.
 Suggestions are case-sensitive; type `.` to include hidden directories. Tab still moves focus.
@@ -457,8 +471,8 @@ Definitions and local path mappings are stored in `~/.local/share/dsync/clones.s
 live SQLite database on local storage, not in OneDrive. Copy the exported JSON to the other computer,
 then run `uv run dsync clones import <file>` and `uv run dsync clones map <registered-root>` for
 each connected root. The export contains drive identities and relative paths, not local mount paths.
-Import refuses conflicting definitions instead of overwriting them. This export contains only clone-set
-definitions, not inventories or jobs.
+Import refuses conflicting definitions instead of overwriting them. This export contains clone-set
+and group definitions, not inventories or jobs.
 
 To locate known drives after their mount paths change, search a directory containing the mount points:
 

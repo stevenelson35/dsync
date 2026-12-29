@@ -46,6 +46,60 @@ def test_clone_sets_export_without_mounts_and_import_on_another_machine(tmp_path
     other.close()
 
 
+def test_clone_groups_round_trip_and_reject_conflicts(tmp_path):
+    registry = CloneRegistry(tmp_path / "source.sqlite3")
+    first = registry.create("Inbox")
+    second = registry.create("Inbox 2")
+    group = registry.save_group("Inbox sets", (first, second))
+    path = tmp_path / "groups.json"
+    registry.export_file(path)
+    assert json.loads(path.read_text())["version"] == 2
+    remote = CloneRegistry(tmp_path / "remote.sqlite3")
+    try:
+        remote.import_file(path)
+        remote.import_file(path)
+        assert [row["name"] for row in remote.group_sets(group)] == ["Inbox", "Inbox 2"]
+        remote.save_group("Inbox sets", (first,), group_id=group)
+        with pytest.raises(CloneError, match="differs from the local definition"):
+            remote.import_file(path)
+        assert [row["name"] for row in remote.group_sets(group)] == ["Inbox"]
+    finally:
+        registry.close()
+        remote.close()
+
+
+def test_clone_group_save_rolls_back_invalid_membership(tmp_path):
+    registry = CloneRegistry(tmp_path / "state.sqlite3")
+    first = registry.create("Inbox")
+    group = registry.save_group("Inbox sets", (first,))
+    try:
+        with pytest.raises(CloneError, match="invalid"):
+            registry.save_group("Changed", ("missing",), group_id=group)
+        assert registry.groups()[0]["name"] == "Inbox sets"
+        assert [row["id"] for row in registry.group_sets(group)] == [first]
+    finally:
+        registry.close()
+
+
+def test_group_import_rejects_unknown_set_without_partial_import(tmp_path):
+    registry = CloneRegistry(tmp_path / "source.sqlite3")
+    first = registry.create("Inbox")
+    registry.save_group("Inbox sets", (first,))
+    path = tmp_path / "groups.json"
+    registry.export_file(path)
+    registry.close()
+    data = json.loads(path.read_text())
+    data["groups"][0]["set_ids"] = ["missing"]
+    path.write_text(json.dumps(data))
+    remote = CloneRegistry(tmp_path / "remote.sqlite3")
+    try:
+        with pytest.raises(CloneError, match="Invalid clone group"):
+            remote.import_file(path)
+        assert not remote.sets() and not remote.groups()
+    finally:
+        remote.close()
+
+
 def test_remove_offline_member_discards_only_its_cached_entries(tmp_path, registered_roots):
     a, b = registered_roots
     for root in (a, b):
