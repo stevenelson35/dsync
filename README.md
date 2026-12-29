@@ -622,7 +622,14 @@ targets for one confirmation. Source operations that still need recovery are exc
 applies the other members' targets automatically. Only the displayed jobs are applied, and the
 batch stops on the first error.
 Earlier changes remain, and an interrupted job may have completed some targets. Missing or offline
-targets remain pending for a later retry. Bulk deletion is not supported.
+targets remain pending for a later retry.
+
+**Queue deletions** reviews destinations from fully applied rename and move jobs whose files still
+match the recorded content, then queues one deletion job per file. Only the latest history entry
+for a destination is used; superseded entries and missing destinations are listed as excluded.
+Changed files stop the review. Queueing changes no files, does not remove rename history, and
+permanent deletion still requires a separate review and `DELETE` confirmation under **Deletions**.
+If queueing stops partway through, earlier deletion jobs remain queued.
 
 ## Verify
 

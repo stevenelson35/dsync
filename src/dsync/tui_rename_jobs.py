@@ -1,23 +1,26 @@
 """Review and confirm journaled clone-file renames and moves."""
 
+import os
 import sqlite3
 import time
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Callable, Literal
 
 from rich.text import Text
 from textual import on, work
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen, Screen
-from textual.widgets import Button, Footer, Header, OptionList, Static
+from textual.widgets import Button, Footer, Header, Input, OptionList, Static
 from textual.widgets.option_list import Option
 from textual.worker import get_current_worker
 
-from . import clone_queue, clone_rename
+from . import clone_delete, clone_queue, clone_rename
+from .clone_compare import _fingerprint, _member_path
 from .clones import CloneError, CloneRegistry
+from .tui_clone_quarantine import original_name
 
 
 @dataclass(frozen=True)
@@ -45,6 +48,17 @@ class RenamePreview:
     targets: tuple[RenameTarget, ...]
 
 
+@dataclass(frozen=True)
+class RenameDeletionPreview:
+    rename: RenamePreview
+    ordinary: bool
+    member_number: int
+    member_key: tuple[str, str]
+    expected_stat: os.stat_result
+    expected_digest: str
+    members: tuple[tuple[str, str, str | None], ...]
+
+
 def _preview(registry: CloneRegistry, rename_id: str) -> RenamePreview:
     row = clone_rename.describe_rename(registry, rename_id)
     clone_rename.validate_rename_members(registry, row["id"])
@@ -56,6 +70,76 @@ def _preview(registry: CloneRegistry, rename_id: str) -> RenamePreview:
         row["id"], row["name"], row["old_path"], row["new_path"], row["size"], row["digest"],
         row["status"], row["source_drive"], row["source_name"], row["source_member"], row["source_root"], targets,
     )
+
+
+def _inspect_rename_deletion(registry: CloneRegistry, set_name: str, rename_id: str,
+                             progress: Callable[[], None] | None = None
+                             ) -> RenameDeletionPreview | None:
+    rename = _preview(registry, rename_id)
+    if rename.set_name != set_name or rename.status != "queued" or any(
+        target.status != "completed" for target in rename.targets
+    ):
+        raise CloneError("Only fully applied rename or move jobs can be queued for deletion.")
+    members = registry.members(set_name)
+    member_key = (rename.source_drive, rename.source_member)
+    member_number = next(
+        (index for index, member in enumerate(members, start=1)
+         if (member["drive_id"], member["relative_path"]) == member_key),
+        None,
+    )
+    if member_number is None:
+        raise CloneError("The source member for this rename is no longer in the clone set.")
+    path = clone_rename._relative(rename.new)
+    member = members[member_number - 1]
+    root = _member_path(member)
+    try:
+        with clone_rename._parent(root, path.parts[:-1]) as fd:
+            if clone_rename._stat_at(fd, path.name) is None:
+                return None
+    except FileNotFoundError:
+        return None
+    ordinary = original_name(path.name) is None
+    inspected_member, inspected_root, info = clone_delete.inspect_deletion(
+        registry, set_name, member_number, rename.new, ordinary=ordinary
+    )
+    if ((inspected_member["drive_id"], inspected_member["relative_path"]) != member_key
+            or inspected_root != root):
+        raise CloneError("The source member changed while preparing deletion; review again.")
+    with clone_rename._parent(root, path.parts[:-1]) as fd:
+        verified, digest = clone_rename._hash_at(fd, path.name, progress)
+        clone_rename._check_parent(root, path.parts[:-1], fd)
+    if (_fingerprint(verified) != _fingerprint(info) or verified.st_size != rename.size
+            or digest != rename.digest):
+        raise CloneError(f"The file no longer matches its completed rename job: {rename.new}")
+    snapshot = tuple((item["drive_id"], item["relative_path"], item["root"]) for item in members)
+    return RenameDeletionPreview(
+        rename, ordinary, member_number, member_key, info, digest, snapshot
+    )
+
+
+def _bulk_deletion_previews(
+    registry: CloneRegistry, set_name: str, progress: Callable[[], None] | None = None
+) -> tuple[tuple[RenameDeletionPreview, ...], tuple[str, ...]]:
+    rows = [
+        row for row in clone_rename.renames(registry)
+        if row["name"] == set_name and row["status"] == "queued" and not row["pending"]
+    ]
+    latest_by_path = {row["new_path"]: row["id"] for row in rows}
+    candidates = [row for row in rows if latest_by_path[row["new_path"]] == row["id"]]
+    previews: list[RenameDeletionPreview] = []
+    skipped = [
+        f"{row['new_path']} [{row['id'][:8]}]: superseded by a newer job for this destination"
+        for row in rows if latest_by_path[row["new_path"]] != row["id"]
+    ]
+    for row in candidates:
+        if progress:
+            progress()
+        preview = _inspect_rename_deletion(registry, set_name, row["id"], progress)
+        if preview is None:
+            skipped.append(f"{row['new_path']} [{row['id'][:8]}]: destination no longer exists")
+        else:
+            previews.append(preview)
+    return tuple(previews), tuple(skipped)
 
 
 def _describe(preview: RenamePreview) -> Text:
@@ -158,6 +242,74 @@ class ConfirmBulkRenameScreen(ModalScreen[bool]):
         self.dismiss(False)
 
 
+class ConfirmBulkRenameDeletionScreen(ModalScreen[bool]):
+    BINDINGS = [("escape", "cancel", "Cancel")]
+    DEFAULT_CSS = """
+    ConfirmBulkRenameDeletionScreen { align: center middle; }
+    ConfirmBulkRenameDeletionScreen #bulk-rename-deletion-dialog {
+        width: 90%; max-width: 100; height: 85%; max-height: 32;
+        background: $surface; border: solid $warning; padding: 1 2;
+    }
+    ConfirmBulkRenameDeletionScreen #bulk-rename-deletion-details { height: 1fr; }
+    ConfirmBulkRenameDeletionScreen #bulk-rename-deletion-actions { height: auto; }
+    ConfirmBulkRenameDeletionScreen #bulk-rename-deletion-actions Button { min-width: 1; margin-right: 1; }
+    """
+
+    def __init__(self, previews: tuple[RenameDeletionPreview, ...], skipped: tuple[str, ...]):
+        super().__init__()
+        self.previews, self.skipped = previews, skipped
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="bulk-rename-deletion-dialog"):
+            yield Static(Text(f"Review {len(self.previews):,} deletion job(s) from Renames"))
+            with VerticalScroll(id="bulk-rename-deletion-details"):
+                yield Static(
+                    "Queueing makes no filesystem changes. Applying the queued jobs under Deletions "
+                    "permanently deletes matching files and requires a separate DELETE confirmation. "
+                    "The batch stops at the first error; earlier jobs remain queued."
+                )
+                details = Text()
+                for preview in self.previews:
+                    details.append(
+                        f"\nRename {preview.rename.id[:8]}: {preview.rename.old} -> {preview.rename.new}\n"
+                        f"File: {preview.rename.size:,} bytes; SHA-256 {preview.expected_digest}\n"
+                        f"Type: {'ordinary' if preview.ordinary else 'quarantined'} deletion\n"
+                        f"Source {preview.rename.source_name} [{preview.rename.source_drive[:8]}]: "
+                        f"{preview.rename.source_root or '(not mapped)'} / {preview.rename.source_member}\n"
+                        "Targets:\n"
+                    )
+                    for target in preview.rename.targets:
+                        details.append(
+                            f"  {target.name} [{target.drive_id[:8]}]: "
+                            f"{target.root or '(not mapped)'} / {target.member_path}\n"
+                        )
+                if self.skipped:
+                    details.append("\nExcluded destinations and superseded history entries:\n")
+                    for path in self.skipped:
+                        details.append(f"  {path}\n")
+                yield Static(details, id="bulk-rename-deletion-review")
+            yield Input(placeholder="Type QUEUE", id="bulk-rename-deletion-confirmation")
+            with Horizontal(id="bulk-rename-deletion-actions"):
+                yield Button("Queue reviewed jobs", id="confirm-bulk-rename-deletion",
+                             variant="warning", compact=True, disabled=True)
+                yield Button("Cancel", id="cancel-bulk-rename-deletion", compact=True)
+
+    @on(Input.Changed, "#bulk-rename-deletion-confirmation")
+    def changed(self) -> None:
+        self.query_one("#confirm-bulk-rename-deletion", Button).disabled = (
+            self.query_one("#bulk-rename-deletion-confirmation", Input).value != "QUEUE"
+        )
+
+    @on(Button.Pressed, "#confirm-bulk-rename-deletion")
+    def confirm(self) -> None:
+        if not self.query_one("#confirm-bulk-rename-deletion", Button).disabled:
+            self.dismiss(True)
+
+    @on(Button.Pressed, "#cancel-bulk-rename-deletion")
+    def action_cancel(self) -> None:
+        self.dismiss(False)
+
+
 class RenameCancelled(Exception):
     pass
 
@@ -204,6 +356,7 @@ class RenameJobsScreen(Screen):
                     yield Button("Back", id="rename-jobs-back", compact=True)
                 with Horizontal(id="rename-jobs-bulk-actions"):
                     yield Button("Apply queued targets", id="rename-jobs-apply-pending", compact=True, disabled=True)
+                    yield Button("Queue deletions", id="rename-jobs-queue-deletions", compact=True, disabled=True)
                 with Horizontal(id="rename-jobs-recovery-actions"):
                     yield Button("Resume pending sources", id="rename-jobs-resume-pending", compact=True, disabled=True)
         yield Footer()
@@ -216,6 +369,7 @@ class RenameJobsScreen(Screen):
         self.jobs = []
         self.query_one("#rename-jobs-apply", Button).disabled = True
         self.query_one("#rename-jobs-apply-pending", Button).disabled = True
+        self.query_one("#rename-jobs-queue-deletions", Button).disabled = True
         self.query_one("#rename-jobs-resume-pending", Button).disabled = True
         self.query_one("#rename-jobs-list", OptionList).clear_options()
         self.query_one("#rename-jobs-details", Static).update("Loading renames...")
@@ -245,6 +399,9 @@ class RenameJobsScreen(Screen):
         )
         self.query_one("#rename-jobs-resume-pending", Button).disabled = not any(
             status == "local_pending" for _, _, status, _ in jobs
+        )
+        self.query_one("#rename-jobs-queue-deletions", Button).disabled = not any(
+            status == "queued" and pending == 0 for _, _, status, pending in jobs
         )
         options = self.query_one("#rename-jobs-list", OptionList)
         options.add_options([Option(Text(f"{path} ({status}, {pending} pending) [{job_id[:8]}]"))
@@ -304,7 +461,7 @@ class RenameJobsScreen(Screen):
             if accept:
                 self.running = True
                 for selector in ("#rename-jobs-list", "#rename-jobs-apply", "#rename-jobs-apply-pending",
-                                 "#rename-jobs-resume-pending",
+                                 "#rename-jobs-queue-deletions", "#rename-jobs-resume-pending",
                                  "#rename-jobs-refresh", "#rename-jobs-back"):
                     self.query_one(selector).disabled = True
                 self._status("Verifying...")
@@ -324,10 +481,137 @@ class RenameJobsScreen(Screen):
             return
         self._start_bulk("sources")
 
+    @on(Button.Pressed, "#rename-jobs-queue-deletions")
+    def queue_deletions(self) -> None:
+        if self.running or not any(
+            status == "queued" and pending == 0 for _, _, status, pending in self.jobs
+        ):
+            return
+        self.running = True
+        for selector in ("#rename-jobs-list", "#rename-jobs-apply", "#rename-jobs-apply-pending",
+                         "#rename-jobs-queue-deletions", "#rename-jobs-resume-pending",
+                         "#rename-jobs-refresh", "#rename-jobs-back"):
+            self.query_one(selector).disabled = True
+        self._status("Preparing completed rename destinations for deletion review...")
+        self._prepare_bulk_deletions()
+
+    @work(thread=True, exclusive=True, group="rename-job-delete-preview", exit_on_error=False)
+    def _prepare_bulk_deletions(self) -> None:
+        worker = get_current_worker()
+        last_report = time.monotonic()
+
+        def checkpoint() -> None:
+            nonlocal last_report
+            if worker.is_cancelled:
+                raise RenameCancelled()
+            now = time.monotonic()
+            if now - last_report >= 5:
+                self.app.call_from_thread(self._status, "Still checking completed rename destinations...")
+                last_report = now
+
+        try:
+            registry = CloneRegistry(self.registry_path)
+            try:
+                with clone_queue.job_lock(registry):
+                    previews, skipped = _bulk_deletion_previews(registry, self.set_name, checkpoint)
+            finally:
+                registry.close()
+        except RenameCancelled:
+            return
+        except (CloneError, sqlite3.Error, OSError) as exc:
+            if not worker.is_cancelled:
+                self.app.call_from_thread(self._finished, f"Could not prepare deletion jobs: {exc}")
+            return
+        if worker.is_cancelled:
+            return
+        if previews:
+            self.app.call_from_thread(self._confirm_bulk_deletions, previews, skipped)
+        else:
+            skipped_text = f" Excluded: {'; '.join(skipped)}." if skipped else ""
+            self.app.call_from_thread(
+                self._finished, f"No current file destinations are eligible for deletion.{skipped_text}"
+            )
+
+    def _confirm_bulk_deletions(
+        self, previews: tuple[RenameDeletionPreview, ...], skipped: tuple[str, ...]
+    ) -> None:
+        def confirmed(accept: bool) -> None:
+            if accept:
+                self._status("Rechecking reviewed rename destinations...")
+                self._queue_bulk_deletions(previews)
+            else:
+                self._finished("No deletion jobs queued.")
+
+        self.app.push_screen(ConfirmBulkRenameDeletionScreen(previews, skipped), confirmed)
+
+    @work(thread=True, exclusive=True, group="rename-job-delete", exit_on_error=False)
+    def _queue_bulk_deletions(self, previews: tuple[RenameDeletionPreview, ...]) -> None:
+        worker = get_current_worker()
+        current: RenameDeletionPreview | None = None
+        queued = 0
+        last_report = time.monotonic()
+
+        def checkpoint() -> None:
+            nonlocal last_report
+            if worker.is_cancelled:
+                raise RenameCancelled()
+            now = time.monotonic()
+            if now - last_report >= 5:
+                self.app.call_from_thread(self._status, "Still verifying the current file...")
+                last_report = now
+
+        try:
+            registry = CloneRegistry(self.registry_path)
+            try:
+                with clone_queue.job_lock(registry):
+                    for current in previews:
+                        checkpoint()
+                        fresh = _inspect_rename_deletion(
+                            registry, self.set_name, current.rename.id, checkpoint
+                        )
+                        if (fresh is None or fresh.rename != current.rename or fresh.ordinary != current.ordinary
+                                or fresh.member_number != current.member_number
+                                or fresh.member_key != current.member_key or fresh.members != current.members
+                                or fresh.expected_digest != current.expected_digest
+                                or _fingerprint(fresh.expected_stat) != _fingerprint(current.expected_stat)):
+                            raise CloneError("A rename or destination changed since review; refresh and review again.")
+                    for current in previews:
+                        checkpoint()
+                        self.app.call_from_thread(
+                            self._status,
+                            f"Queueing deletion {queued + 1}/{len(previews)}: {current.rename.new}",
+                        )
+                        clone_delete.queue_deletion(
+                            registry, self.set_name, current.member_number, current.rename.new, checkpoint,
+                            expected_member=current.member_key, expected_stat=current.expected_stat,
+                            expected_digest=current.expected_digest, expected_members=current.members,
+                            ordinary=current.ordinary,
+                        )
+                        queued += 1
+            finally:
+                registry.close()
+        except RenameCancelled:
+            return
+        except (CloneError, sqlite3.Error, OSError) as exc:
+            if not worker.is_cancelled:
+                location = f" at {current.rename.new}" if current is not None else ""
+                self.app.call_from_thread(
+                    self._finished,
+                    f"Queued {queued}/{len(previews)} deletion job(s); stopped{location}: {exc}. "
+                    "No files were deleted; review any queued jobs under Deletions.",
+                )
+            return
+        if not worker.is_cancelled:
+            self.app.call_from_thread(
+                self._finished,
+                f"Queued {queued} deletion job(s) from Renames; no files were deleted. Review under Deletions.",
+            )
+
     def _start_bulk(self, mode: Literal["sources", "targets"]) -> None:
         self.running = True
         for selector in ("#rename-jobs-list", "#rename-jobs-apply", "#rename-jobs-apply-pending",
-                         "#rename-jobs-resume-pending", "#rename-jobs-refresh", "#rename-jobs-back"):
+                         "#rename-jobs-queue-deletions", "#rename-jobs-resume-pending",
+                         "#rename-jobs-refresh", "#rename-jobs-back"):
             self.query_one(selector).disabled = True
         self._status("Preparing pending sources for review..." if mode == "sources" else
                      "Preparing queued targets for review...")

@@ -2,7 +2,7 @@ import asyncio
 import threading
 
 import pytest
-from textual.widgets import Static
+from textual.widgets import Input, Static
 
 from dsync import clone_copy, clone_delete, clone_queue, clone_rename
 from dsync.clones import CloneError, CloneRegistry
@@ -10,7 +10,13 @@ from dsync.inventory import initialize
 from dsync.tui import DsyncApp
 from dsync.tui_jobs import ConfirmApplyScreen, ConfirmBulkApplyScreen, ConfirmCancelJobScreen, JobsScreen
 from dsync.tui_copy_jobs import ConfirmBulkCopyResumeScreen, ConfirmCopyResumeScreen, CopyJobsScreen
-from dsync.tui_rename_jobs import ConfirmBulkRenameScreen, ConfirmRenameJobScreen, RenameJobsScreen
+from dsync.tui_rename_jobs import (
+    ConfirmBulkRenameDeletionScreen,
+    ConfirmBulkRenameScreen,
+    ConfirmRenameJobScreen,
+    RenameJobsScreen,
+    _bulk_deletion_previews,
+)
 from dsync.tui_delete_jobs import ConfirmBulkDeletionScreen, ConfirmDeletionScreen, DeletionJobsScreen
 
 
@@ -825,6 +831,88 @@ async def confirm_bulk_renames(app, pilot):
     await pilot.pause()
     await app.workers.wait_for_complete()
     await pilot.pause()
+
+
+@pytest.mark.parametrize("size", [(80, 24), (120, 40)])
+def test_renames_can_queue_deletions_for_completed_destinations(queued_renames, size):
+    registry_path, roots, first, second, recovery = queued_renames
+    registry = CloneRegistry(registry_path)
+    try:
+        clone_rename.apply_file_rename(registry, first)
+        clone_rename.apply_file_rename(registry, second)
+    finally:
+        registry.close()
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=size) as pilot:
+            await open_rename_jobs(app, pilot)
+            assert not app.screen.query_one("#rename-jobs-queue-deletions").disabled
+            await pilot.click("#rename-jobs-queue-deletions")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert isinstance(app.screen, ConfirmBulkRenameDeletionScreen)
+            assert [item.rename.id for item in app.screen.previews] == [first, second]
+            details = str(app.screen.query_one("#bulk-rename-deletion-review", Static).content)
+            assert "new.jpg" in details and "destination/second.jpg" in details
+            assert recovery not in details
+            confirmation = app.screen.query_one("#bulk-rename-deletion-confirmation", Input)
+            confirmation.value = "DELETE"
+            await pilot.pause()
+            assert app.screen.query_one("#confirm-bulk-rename-deletion").disabled
+            confirmation.value = "QUEUE"
+            await pilot.pause()
+            assert not app.screen.query_one("#confirm-bulk-rename-deletion").disabled
+            await pilot.click("#confirm-bulk-rename-deletion")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert "Queued 2 deletion job(s)" in str(app.screen.query_one("#rename-jobs-status", Static).content)
+            assert all((root / "new.jpg").read_bytes() == b"photo data" for root in roots)
+            assert all((root / "destination" / "second.jpg").read_bytes() == b"second" for root in roots)
+
+    asyncio.run(exercise())
+    registry = CloneRegistry(registry_path)
+    try:
+        deletions = clone_delete.deletions(registry)
+        assert len(deletions) == 2
+        assert all(row["path"] == row["original_path"] for row in deletions)
+        assert all(
+            target["status"] == "pending"
+            for row in deletions for target in clone_delete.targets(registry, row["id"])
+        )
+    finally:
+        registry.close()
+
+
+def test_bulk_rename_deletion_excludes_missing_destinations(queued_renames):
+    registry_path, roots, first, second, _ = queued_renames
+    registry = CloneRegistry(registry_path)
+    try:
+        clone_rename.apply_file_rename(registry, first)
+        clone_rename.apply_file_rename(registry, second)
+        (roots[0] / "new.jpg").unlink()
+        previews, skipped = _bulk_deletion_previews(registry, "Photos")
+        assert [preview.rename.id for preview in previews] == [second]
+        assert len(skipped) == 1 and "new.jpg" in skipped[0]
+        assert not clone_delete.deletions(registry)
+    finally:
+        registry.close()
+
+
+def test_bulk_rename_deletion_rejects_changed_destination(queued_renames):
+    registry_path, roots, first, second, _ = queued_renames
+    registry = CloneRegistry(registry_path)
+    try:
+        clone_rename.apply_file_rename(registry, first)
+        clone_rename.apply_file_rename(registry, second)
+        (roots[0] / "new.jpg").write_bytes(b"changed")
+        with pytest.raises(CloneError, match="no longer matches its completed rename"):
+            _bulk_deletion_previews(registry, "Photos")
+        assert not clone_delete.deletions(registry)
+    finally:
+        registry.close()
 
 
 @pytest.mark.parametrize("size", [(80, 24), (120, 40)])

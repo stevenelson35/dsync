@@ -131,6 +131,7 @@ def queue_deletion(registry: CloneRegistry, set_name: str, member_number: int, r
                    progress: Callable[[], None] | None = None, *,
                    expected_member: tuple[str, str] | None = None,
                    expected_stat: os.stat_result | None = None,
+                   expected_digest: str | None = None,
                    expected_members: tuple[tuple[str, str, str | None], ...] | None = None,
                    ordinary: bool = False) -> str:
     """Journal deletion for all members; do not delete or rename any files."""
@@ -151,6 +152,8 @@ def queue_deletion(registry: CloneRegistry, set_name: str, member_number: int, r
         raise CloneError("Clone membership or mappings changed since preview; review again.")
     if expected_stat is not None and _fingerprint(inspected) != _fingerprint(expected_stat):
         raise CloneError("The selected file changed since preview; review again.")
+    if expected_digest is not None and not re.fullmatch(r"[0-9a-f]{64}", expected_digest):
+        raise CloneError("Invalid expected file digest.")
     set_id = registry.get_set(set_name)["id"]
     clone_rename._check_other_sets(registry, set_id, members, path, original_path)
     clone_rename._check_pending(registry, set_id, members, path, original_path)
@@ -162,6 +165,8 @@ def queue_deletion(registry: CloneRegistry, set_name: str, member_number: int, r
         info, digest = clone_rename._hash_at(fd, path.name, progress)
         if _fingerprint(info) != _fingerprint(inspected):
             raise CloneError("The selected file changed during verification; review again.")
+        if expected_digest is not None and digest != expected_digest:
+            raise CloneError("The selected file contents changed since preview; review again.")
         if clone_rename._stat_at(fd, staging_path.name) is not None:
             raise CloneError("The staging name already exists; nothing was overwritten.")
         clone_rename._check_parent(root, path.parts[:-1], fd)

@@ -59,6 +59,18 @@ def test_ordinary_deletion_rejects_changed_copy(deletion_environment):
     assert (roots[1] / "photo.jpg").read_bytes() == b"different"
 
 
+def test_ordinary_deletion_queue_rejects_digest_changed_since_review(deletion_environment):
+    registry, roots, _ = deletion_environment
+    for root in roots:
+        (root / "photo.jpg").write_bytes(b"photo data")
+    with pytest.raises(CloneError, match="contents changed since preview"):
+        clone_delete.queue_deletion(
+            registry, "Photos", 1, "photo.jpg", ordinary=True, expected_digest="0" * 64
+        )
+    assert not clone_delete.deletions(registry)
+    assert all((root / "photo.jpg").read_bytes() == b"photo data" for root in roots)
+
+
 def test_ordinary_deletion_does_not_unlink_a_recreated_path(deletion_environment):
     registry, roots, _ = deletion_environment
     for root in roots:
