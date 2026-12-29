@@ -76,7 +76,18 @@ def _check_conflicts(registry: CloneRegistry, deletion: sqlite3.Row, members: li
 
 def _check_original_absent(fd: int, name: str) -> None:
     if clone_rename._stat_at(fd, name) is not None:
-        raise CloneError("The original name exists; reconcile it before deleting the quarantined copy.")
+        raise CloneError("The original name exists; reconcile it before deleting the staged copy.")
+
+
+def _original_path(path: PurePosixPath, ordinary: bool) -> PurePosixPath:
+    original = original_name(path.name)
+    if ordinary:
+        if original is not None:
+            raise CloneError("A quarantined file cannot be queued as an ordinary deletion.")
+        return path
+    if original is None:
+        raise CloneError("Only a quarantined regular file can be queued for clone deletion.")
+    return clone_rename._new_path(path, original)
 
 
 @contextmanager
@@ -88,20 +99,18 @@ def _unlink_outcome(deletion_id: str, target_id: str) -> Generator[list[bool], N
         if attempted[0]:
             raise CloneError(
                 f"Deletion may have completed for job {deletion_id}, target {target_id}; "
-                f"inspect the original, quarantined, and staged names before continuing: {exc}"
+                f"inspect the source and staged names before continuing: {exc}"
             ) from exc
         raise
 
 
 def inspect_deletion(registry: CloneRegistry, set_name: str, member_number: int,
-                     relative_path: str) -> tuple[sqlite3.Row, Path, os.stat_result]:
+                     relative_path: str, *, ordinary: bool = False
+                     ) -> tuple[sqlite3.Row, Path, os.stat_result]:
     """Validate a deletion preview without recording a job or modifying files."""
     _schema(registry)
     path = clone_rename._relative(relative_path)
-    original = original_name(path.name)
-    if original is None:
-        raise CloneError("Only a quarantined regular file can be queued for clone deletion.")
-    original_path = clone_rename._new_path(path, original)
+    original_path = _original_path(path, ordinary)
     staging_path = clone_rename._new_path(path, f".dsync-delete-{uuid.uuid4().hex}")
     member, root, info, _ = clone_rename._inspect_change(
         registry, set_name, member_number, path, staging_path
@@ -112,7 +121,8 @@ def inspect_deletion(registry: CloneRegistry, set_name: str, member_number: int,
     clone_rename._check_pending(registry, set_id, members, path, original_path)
     _check_registry_path(registry, root / original_path, False)
     with clone_rename._parent(root, path.parts[:-1]) as fd:
-        _check_original_absent(fd, original_path.name)
+        if not ordinary:
+            _check_original_absent(fd, original_path.name)
         clone_rename._check_parent(root, path.parts[:-1], fd)
     return member, root, info
 
@@ -121,14 +131,12 @@ def queue_deletion(registry: CloneRegistry, set_name: str, member_number: int, r
                    progress: Callable[[], None] | None = None, *,
                    expected_member: tuple[str, str] | None = None,
                    expected_stat: os.stat_result | None = None,
-                   expected_members: tuple[tuple[str, str, str | None], ...] | None = None) -> str:
-    """Journal a deletion for all members; do not delete or rename any files."""
+                   expected_members: tuple[tuple[str, str, str | None], ...] | None = None,
+                   ordinary: bool = False) -> str:
+    """Journal deletion for all members; do not delete or rename any files."""
     _schema(registry)
     path = clone_rename._relative(relative_path)
-    original = original_name(path.name)
-    if original is None:
-        raise CloneError("Only a quarantined regular file can be queued for clone deletion.")
-    original_path = clone_rename._new_path(path, original)
+    original_path = _original_path(path, ordinary)
     deletion_id = uuid.uuid4().hex
     staging_path = clone_rename._new_path(path, f".dsync-delete-{deletion_id}")
     member, root, inspected, _ = clone_rename._inspect_change(
@@ -149,7 +157,8 @@ def queue_deletion(registry: CloneRegistry, set_name: str, member_number: int, r
     _check_registry_path(registry, root / original_path, False)
     root_info = root.stat()
     with clone_rename._parent(root, path.parts[:-1]) as fd:
-        _check_original_absent(fd, original_path.name)
+        if not ordinary:
+            _check_original_absent(fd, original_path.name)
         info, digest = clone_rename._hash_at(fd, path.name, progress)
         if _fingerprint(info) != _fingerprint(inspected):
             raise CloneError("The selected file changed during verification; review again.")
@@ -261,6 +270,7 @@ def export_deletion(registry: CloneRegistry, deletion_id: str, path: Path) -> No
         _members(registry, deletion)
         job = {key: deletion[key] for key in ("id", "set_id", "path", "original_path", "staging_path",
                                                "size", "digest")}
+        job["kind"] = ("ordinary" if deletion["path"] == deletion["original_path"] else "quarantined")
         job["cancelled"] = bool(registry.conn.execute(
             "SELECT 1 FROM clone_deletion_cancellations WHERE deletion_id=?", (deletion["id"],)
         ).fetchone())
@@ -269,7 +279,7 @@ def export_deletion(registry: CloneRegistry, deletion_id: str, path: Path) -> No
                WHERE deletion_id=? ORDER BY id""", (deletion["id"],)
         )]
     with path.expanduser().open("x", encoding="utf-8") as stream:
-        json.dump({"version": 1, "deletion": job}, stream, indent=2)
+        json.dump({"version": 2, "deletion": job}, stream, indent=2)
         stream.write("\n")
         stream.flush()
         os.fsync(stream.fileno())
@@ -282,12 +292,14 @@ def import_deletion(registry: CloneRegistry, path: Path, *, accept_cancellation:
         data = json.loads(path.expanduser().read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise CloneError(f"Cannot read deletion export {path}: {exc}") from exc
-    if not isinstance(data, dict) or data.get("version") != 1 or not isinstance(data.get("deletion"), dict):
+    if (not isinstance(data, dict) or data.get("version") not in (1, 2)
+            or not isinstance(data.get("deletion"), dict)):
         raise CloneError("Invalid or unsupported deletion export.")
     job = data["deletion"]
     values = tuple(job.get(key) for key in ("id", "set_id", "path", "original_path", "staging_path",
                                             "size", "digest"))
     deletion_id, set_id, relative, original, staged, size, digest = values
+    kind = job.get("kind", "quarantined") if data["version"] == 2 else "quarantined"
     if not isinstance(deletion_id, str) or not re.fullmatch(r"[0-9a-f]{32}", deletion_id):
         raise CloneError("Invalid deletion ID in export.")
     if not all(isinstance(value, str) and value for value in (set_id, relative, original, staged)):
@@ -296,14 +308,20 @@ def import_deletion(registry: CloneRegistry, path: Path, *, accept_cancellation:
         raise CloneError("Invalid size or digest in deletion export.")
     if type(job.get("cancelled")) is not bool:
         raise CloneError("Invalid cancellation state in deletion export.")
+    if not isinstance(kind, str) or kind not in ("ordinary", "quarantined"):
+        raise CloneError("Invalid deletion type in export.")
     cancelled = job["cancelled"]
     if cancelled and not accept_cancellation:
         raise CloneError("This export contains a cancellation; review it and explicitly accept cancellation.")
     old, original_path, staging_path = (clone_rename._relative(value) for value in (relative, original, staged))
     expected_original = original_name(old.name)
-    if (expected_original is None or old.as_posix() != relative or original_path.as_posix() != original
-            or staging_path.as_posix() != staged or original_path != old.with_name(expected_original)
-            or staging_path != old.with_name(f".dsync-delete-{deletion_id}")):
+    ordinary = kind == "ordinary"
+    valid_original = original_path == old if ordinary else (
+        expected_original is not None and original_path == old.with_name(expected_original)
+    )
+    if (ordinary and expected_original is not None) or (
+            old.as_posix() != relative or original_path.as_posix() != original or staging_path.as_posix() != staged
+            or not valid_original or staging_path != old.with_name(f".dsync-delete-{deletion_id}")):
         raise CloneError("Invalid quarantine, original, or staging path in deletion export.")
     target_data = job.get("targets")
     if not isinstance(target_data, list) or len(target_data) < 2:
@@ -407,7 +425,7 @@ def reconcile_missing(registry: CloneRegistry, deletion_id: str, target_id: str)
 def apply_deletion(registry: CloneRegistry, deletion_id: str,
                    progress: Callable[[str], None] | None = None, *,
                    checkpoint: Callable[[], None] | None = None) -> int:
-    """Delete verified quarantined copies; missing and offline members remain pending."""
+    """Delete verified ordinary or quarantined copies; unavailable members remain pending."""
     if os.unlink not in os.supports_dir_fd:
         raise CloneError("Safe deletion requires directory-relative unlink support.")
     deletion = _deletion(registry, deletion_id)
@@ -441,7 +459,8 @@ def apply_deletion(registry: CloneRegistry, deletion_id: str,
             if target["status"] == "pending":
                 try:
                     with clone_rename._parent(root, path.parts[:-1]) as fd:
-                        _check_original_absent(fd, original.name)
+                        if original != path:
+                            _check_original_absent(fd, original.name)
                 except FileNotFoundError:
                     if progress:
                         progress(f"Pending {member['drive_name']}: a required directory is missing.")
@@ -452,7 +471,7 @@ def apply_deletion(registry: CloneRegistry, deletion_id: str,
                     root, path, staged, deletion["size"], deletion["digest"], progress=checkpoint
                 ):
                     if progress:
-                        progress(f"Pending {member['drive_name']}: quarantined file or directory is missing.")
+                        progress(f"Pending {member['drive_name']}: file is missing or changed.")
                     continue
                 if _member_path(member) != root:
                     raise CloneError("A drive changed during staging; review both names before retrying.")
@@ -481,7 +500,7 @@ def apply_deletion(registry: CloneRegistry, deletion_id: str,
             with clone_rename._parent(root, path.parts[:-1]) as fd:
                 _check_original_absent(fd, original.name)
                 if clone_rename._stat_at(fd, path.name) is not None:
-                    raise CloneError("The quarantined name was recreated; review both names before continuing.")
+                    raise CloneError("The deletion path was recreated; review both names before continuing.")
                 staged_info = clone_rename._stat_at(fd, staged.name)
                 if staged_info is None:
                     raise CloneError(
@@ -501,7 +520,7 @@ def apply_deletion(registry: CloneRegistry, deletion_id: str,
                         raise CloneError("The drive changed before deletion; the staged file was not deleted.")
                     _check_original_absent(fd, original.name)
                     if clone_rename._stat_at(fd, path.name) is not None:
-                        raise CloneError("The quarantined name was recreated; the staged file was not deleted.")
+                        raise CloneError("The deletion path was recreated; the staged file was not deleted.")
                     current = clone_rename._stat_at(fd, staged.name)
                     if current is None or _fingerprint(current) != _fingerprint(verified):
                         raise CloneError("The staged file changed before deletion.")

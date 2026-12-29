@@ -759,8 +759,11 @@ def clones_rename_apply(rename_id: str) -> None:
 
 def _show_deletion(registry: CloneRegistry, deletion_id: str) -> sqlite3.Row:
     deletion = clone_delete.describe_deletion(registry, deletion_id)
-    typer.echo(f"Deletion {deletion['id']}  {deletion['name']}: {deletion['path']}")
-    typer.echo(f"  Original: {deletion['original_path']}; staged: {deletion['staging_path']}")
+    ordinary = deletion["path"] == deletion["original_path"]
+    kind = "ordinary file" if ordinary else "quarantined file"
+    original_label = "Source" if ordinary else "Original"
+    typer.echo(f"Deletion ({kind}) {deletion['id']}  {deletion['name']}: {deletion['path']}")
+    typer.echo(f"  {original_label}: {deletion['original_path']}; staged: {deletion['staging_path']}")
     typer.echo(f"  {deletion['size']:,} bytes; SHA-256 {deletion['digest']}"
                f"{' (cancelled)' if deletion['cancelled'] else ''}")
     for target in clone_delete.targets(registry, deletion["id"]):
@@ -824,7 +827,7 @@ def clones_delete_list() -> None:
 
 @clones_app.command("delete-apply")
 def clones_delete_apply(deletion_id: str) -> None:
-    """Confirm and permanently delete available matching quarantined copies."""
+    """Confirm and permanently delete available matching file copies."""
     registry = _registry()
     try:
         with clone_queue.job_lock(registry):
@@ -834,8 +837,9 @@ def clones_delete_apply(deletion_id: str) -> None:
             if not any(row["status"] != "completed" for row in clone_delete.targets(registry, deletion["id"])):
                 typer.echo("No pending targets.")
                 return
-            typer.echo("IRREVERSIBLE: matching quarantined files on ALL available targets, including the "
-                       "selected member, will be permanently deleted without a recycle bin.")
+            typer.echo(f"IRREVERSIBLE: matching {('ordinary ' if deletion['path'] == deletion['original_path'] else '')}"
+                       "files on ALL available targets, including the selected member, will be permanently "
+                       "deleted without a recycle bin.")
             if typer.prompt("Type DELETE to continue", default="", show_default=False) != "DELETE":
                 typer.echo("No files deleted.")
                 return

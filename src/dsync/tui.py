@@ -477,7 +477,7 @@ class DirectoryPane(Vertical):
         quarantine_clones.label = "Restore clones" if original_name(name) is not None else "Quarantine clones"
         quarantine_clones.disabled = link or self.set_name is None
         self.query_one(".delete-entry", Button).disabled = (
-            link or directory or self.set_name is None or original_name(name) is None
+            link or directory or self.set_name is None
         )
         self.query_one(".queue-clone-tree", Button).disabled = link or not directory or self.set_name is None
         self.query_one(".delete-clone-tree", Button).disabled = (

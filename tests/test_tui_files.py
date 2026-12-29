@@ -3143,10 +3143,10 @@ def test_browser_refreshes_after_interrupted_permanent_delete(browser_move_envir
     asyncio.run(exercise())
 
 
-def test_permanent_delete_rejects_files_not_in_quarantine(browser_move_environment):
+def test_ordinary_file_delete_screen_only_allows_clone_queue(browser_move_environment):
     registry_path, roots = browser_move_environment
-    with pytest.raises(CloneError, match="Only a quarantined"):
-        CloneDeleteScreen(registry_path, "Photos", rename_anchor(roots[0], "photo.jpg"))
+    screen = CloneDeleteScreen(registry_path, "Photos", rename_anchor(roots[0], "photo.jpg"))
+    assert screen.ordinary
 
 
 @pytest.mark.parametrize("size", [(80, 24), (120, 40)])
@@ -3183,6 +3183,50 @@ def test_browser_can_queue_clone_deletion_without_deleting(browser_move_environm
     registry = CloneRegistry(registry_path)
     try:
         assert len(clone_delete.deletions(registry)) == 1
+    finally:
+        registry.close()
+
+
+@pytest.mark.parametrize("size", [(80, 24), (120, 40)])
+def test_browser_can_queue_ordinary_file_deletion_without_deleting(browser_move_environment, size):
+    registry_path, roots = browser_move_environment
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=size) as pilot:
+            await pilot.click("#browse")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            pane = list(app.screen.query(DirectoryPane))[0]
+            pane.query_one(".directory-entries").highlighted = next(
+                i for i, entry in enumerate(pane.entries) if entry[0] == "photo.jpg"
+            )
+            await pilot.pause()
+            assert not pane.query_one(".delete-entry").disabled
+            await pilot.click(pane.query_one(".delete-entry"))
+            screen = app.screen
+            assert isinstance(screen, CloneDeleteScreen) and screen.ordinary
+            assert screen.query_one("#delete-confirm").disabled
+            screen.query_one("#delete-confirmation", Input).value = "DELETE"
+            await pilot.pause()
+            assert screen.query_one("#delete-confirm").disabled
+            screen.query_one("#delete-confirmation", Input).value = "QUEUE"
+            await pilot.pause()
+            assert not screen.query_one("#delete-queue").disabled
+            await pilot.click("#delete-queue")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert all((root / "photo.jpg").read_bytes() == b"photo data" for root in roots)
+            return screen.queued_id
+
+    job = asyncio.run(exercise())
+    assert job is not None
+    from dsync import clone_delete
+    registry = CloneRegistry(registry_path)
+    try:
+        deletion = clone_delete.describe_deletion(registry, job)
+        assert deletion["path"] == deletion["original_path"] == "photo.jpg"
+        assert [row["status"] for row in clone_delete.targets(registry, job)] == ["pending"] * len(roots)
     finally:
         registry.close()
 

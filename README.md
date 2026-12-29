@@ -334,7 +334,7 @@ instead. The selected tree is renamed first; separately review and confirm match
 **Directory moves**. Empty directories are retained; these move operations do not delete data.
 Permanent propagated directory deletion can be queued from the browser or CLI.
 
-To permanently delete a quarantined regular file, select it and choose **Delete...**. Review the
+To permanently delete a quarantined regular file locally, select it and choose **Delete...**. Review the
 exact path and type `DELETE` to confirm. This removes only the selected copy, with no recycle bin
 or undo; it does not queue or propagate deletion to other members. The file is first renamed to
 another quarantine name and verified; if interrupted, check both displayed quarantine names before
@@ -342,10 +342,12 @@ retrying. A failure during or after unlink can leave the outcome uncertain. Pend
 block deletion. This requires Linux or WSL with atomic no-replace rename and directory-fsync support.
 Avoid changing files or remounting drives while deletion is running.
 
-For a journaled deletion across clone members, first use **Quarantine clones** and apply that
-rename to the desired members. Select the quarantined file, choose **Delete...**, review all
-members and type `QUEUE` to queue the job without changing files. On the dashboard, **Deletions**
-shows each job, its three names, and per-target state. **Apply...** requires typing `DELETE`;
+To propagate deletion of an ordinary file, select it in the browser and choose **Delete...**.
+Type `QUEUE` to record a journaled deletion for all clone members without changing any files.
+The selected file must exist in each member with matching content when the job is applied. For
+quarantined files, first use **Quarantine clones** and apply that rename to the desired members;
+then select the quarantined file and queue it the same way. On the dashboard, **Deletions** shows
+each job, its source, staging name, and per-target state. **Apply...** requires typing `DELETE`;
 **Cancel job...** and **Reconcile...** each have their own confirmation. Reconciliation also
 requires the target ID shown in the job details. During application, **Pause** requests a stop
 at a safe checkpoint; review the target states and confirm again to resume. A file being verified
@@ -368,8 +370,8 @@ uv run dsync clones delete-apply DELETION_ID
 ```
 
 Queueing changes no files. Applying is irreversible and requires typing `DELETE`; it includes
-the selected member and deletes only exact-name, content-matching quarantined regular files.
-Different contents, recreated original names, and conflicting jobs stop the operation.
+the selected member and deletes only exact-name, content-matching ordinary or quarantined regular
+files. Different contents, recreated paths, and conflicting jobs stop the operation.
 Unavailable or missing copies remain pending. A target is journaled as staged before unlink;
 after interruption, review the target states and all displayed names before retrying. If a staged
 file is missing, its outcome is uncertain: inspect it and use `delete-reconcile DELETION_ID

@@ -43,6 +43,7 @@ class DeletionPreview:
     cancelled: bool
     targets: tuple[DeletionTarget, ...]
     is_directory: bool = False
+    is_ordinary: bool = False
 
 
 def _preview(registry: CloneRegistry, deletion_id: str, is_directory: bool = False) -> DeletionPreview:
@@ -63,14 +64,20 @@ def _preview(registry: CloneRegistry, deletion_id: str, is_directory: bool = Fal
     return DeletionPreview(
         job["id"], job["name"], job["path"], job["original_path"], job["staging_path"],
         size, job["digest"], bool(job["cancelled"]), targets, is_directory,
+        not is_directory and job["path"] == job["original_path"],
     )
 
 
 def _describe(preview: DeletionPreview) -> Text:
-    kind = "Directory deletion" if preview.is_directory else "Deletion"
+    kind = (
+        "Directory deletion" if preview.is_directory
+        else "Ordinary file deletion" if preview.is_ordinary
+        else "Quarantined file deletion"
+    )
+    original_label = "Source" if preview.is_ordinary else "Original"
     result = Text(
         f"{kind} {preview.id}{' (cancelled)' if preview.cancelled else ''}\n"
-        f"{preview.set_name}: {preview.path}\nOriginal: {preview.original}\nStaged: {preview.staged}\n"
+        f"{preview.set_name}: {preview.path}\n{original_label}: {preview.original}\nStaged: {preview.staged}\n"
         f"{preview.size:,} file bytes; SHA-256 {preview.digest}\n\nTargets:\n"
     )
     for target in preview.targets:
@@ -204,8 +211,8 @@ class ConfirmBulkDeletionScreen(ModalScreen[bool]):
             yield Static(Text(f"Review {len(self.previews):,} deletion job(s)"))
             with VerticalScroll(id="bulk-deletion-confirm-details"):
                 yield Static(
-                    "IRREVERSIBLE: applying these exact jobs permanently deletes matching quarantined files "
-                    "or directory trees "
+                    "IRREVERSIBLE: applying these exact jobs permanently deletes matching ordinary or quarantined "
+                    "files, or directory trees "
                     "on their available targets, without a recycle bin. The batch stops at the first error; "
                     "earlier deletions remain. Jobs created after this preview are not included."
                 )

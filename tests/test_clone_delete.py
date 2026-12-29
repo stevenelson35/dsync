@@ -35,6 +35,47 @@ def test_deletion_queues_without_changes_and_deletes_matching_copies(deletion_en
     assert clone_delete.apply_deletion(registry, job) == 0
 
 
+def test_ordinary_deletion_queues_without_changes_and_deletes_matching_copies(deletion_environment):
+    registry, roots, _ = deletion_environment
+    for root in roots:
+        (root / "photo.jpg").write_bytes(b"photo data")
+    job = clone_delete.queue_deletion(registry, "Photos", 1, "photo.jpg", ordinary=True)
+    deletion = clone_delete.describe_deletion(registry, job)
+    assert deletion["path"] == deletion["original_path"] == "photo.jpg"
+    assert all((root / "photo.jpg").read_bytes() == b"photo data" for root in roots)
+    assert [row["status"] for row in clone_delete.targets(registry, job)] == ["pending"] * 3
+    assert clone_delete.apply_deletion(registry, job) == 0
+    assert all(not (root / "photo.jpg").exists() for root in roots)
+
+
+def test_ordinary_deletion_rejects_changed_copy(deletion_environment):
+    registry, roots, _ = deletion_environment
+    for root in roots:
+        (root / "photo.jpg").write_bytes(b"photo data")
+    job = clone_delete.queue_deletion(registry, "Photos", 1, "photo.jpg", ordinary=True)
+    (roots[1] / "photo.jpg").write_bytes(b"different")
+    with pytest.raises(CloneError, match="contents differ"):
+        clone_delete.apply_deletion(registry, job)
+    assert (roots[1] / "photo.jpg").read_bytes() == b"different"
+
+
+def test_ordinary_deletion_does_not_unlink_a_recreated_path(deletion_environment):
+    registry, roots, _ = deletion_environment
+    for root in roots:
+        (root / "photo.jpg").write_bytes(b"photo data")
+    job = clone_delete.queue_deletion(registry, "Photos", 1, "photo.jpg", ordinary=True)
+
+    def recreate_after_staging(message):
+        if message.startswith("Checking staged target"):
+            (roots[0] / "photo.jpg").write_bytes(b"new file")
+
+    with pytest.raises(CloneError, match="original name exists"):
+        clone_delete.apply_deletion(registry, job, progress=recreate_after_staging)
+    assert (roots[0] / "photo.jpg").read_bytes() == b"new file"
+    staged = clone_delete.describe_deletion(registry, job)["staging_path"]
+    assert (roots[0] / staged).read_bytes() == b"photo data"
+
+
 def test_deletion_keeps_offline_or_missing_targets_pending(deletion_environment, tmp_path):
     registry, roots, name = deletion_environment
     job = clone_delete.queue_deletion(registry, "Photos", 1, name)
@@ -297,6 +338,30 @@ def test_portable_deletion_import_does_not_trust_remote_completion(deletion_envi
         assert clone_delete.apply_deletion(remote, job) == 3
         assert clone_delete.import_deletion(remote, job_export) == job
         assert all(not (root / name).exists() for root in roots)
+    finally:
+        remote.close()
+
+
+def test_portable_ordinary_deletion_round_trip(deletion_environment, tmp_path):
+    import json
+
+    registry, roots, _ = deletion_environment
+    for root in roots:
+        (root / "photo.jpg").write_bytes(b"photo data")
+    job = clone_delete.queue_deletion(registry, "Photos", 1, "photo.jpg", ordinary=True)
+    set_export, job_export = tmp_path / "sets.json", tmp_path / "deletion.json"
+    registry.export_file(set_export)
+    clone_delete.export_deletion(registry, job, job_export)
+    assert json.loads(job_export.read_text())["deletion"]["kind"] == "ordinary"
+    remote = CloneRegistry(tmp_path / "remote.sqlite3")
+    try:
+        remote.import_file(set_export)
+        for root in roots:
+            remote.map_drive(root)
+        assert clone_delete.import_deletion(remote, job_export) == job
+        assert all((root / "photo.jpg").read_bytes() == b"photo data" for root in roots)
+        assert clone_delete.apply_deletion(remote, job) == 0
+        assert all(not (root / "photo.jpg").exists() for root in roots)
     finally:
         remote.close()
 

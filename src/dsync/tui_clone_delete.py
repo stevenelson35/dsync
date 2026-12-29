@@ -1,4 +1,4 @@
-"""Permanently delete a confirmed, quarantined clone file locally."""
+"""Review local or clone-wide deletion of a regular clone file."""
 
 import os
 import sqlite3
@@ -134,10 +134,9 @@ class CloneDeleteScreen(ModalScreen[bool]):
     def __init__(self, registry_path: Path, set_name: str, anchor: RenameAnchor):
         super().__init__()
         original = original_name(anchor.name)
-        if original is None:
-            raise CloneError("Only a quarantined regular file can be permanently deleted.")
         self.registry_path, self.set_name, self.anchor = registry_path, set_name, anchor
-        self.staging_name = f".dsync-quarantine-{uuid.uuid4().hex}--{original}"
+        self.ordinary = original is None
+        self.staging_name = f".dsync-quarantine-{uuid.uuid4().hex}--{original or anchor.name}"
         self.preview: CloneRenamePreview | None = None
         self.running = False
         self.started = False
@@ -145,20 +144,33 @@ class CloneDeleteScreen(ModalScreen[bool]):
 
     def compose(self) -> ComposeResult:
         with Vertical(id="delete-dialog"):
-            yield Static("Permanently delete quarantined file")
+            yield Static("Queue ordinary file deletion" if self.ordinary else "Delete or queue quarantined file")
             with VerticalScroll(id="delete-details-scroll"):
                 yield Static(
+                    "Queueing records a deletion for all clone members without changing files. Applying it under "
+                    "Deletions permanently deletes exact-content copies and requires separate confirmation."
+                    if self.ordinary else
                     "IRREVERSIBLE: Local deletion permanently deletes only the selected copy, without a recycle bin. "
                     "Alternatively, queue deletion for all clone members; queueing changes no files and applying "
                     "requires separate confirmation.",
                     id="delete-warning",
                 )
                 yield Static("Loading preview...", id="delete-details")
-            yield Static("Type DELETE for local deletion, or QUEUE to queue all members:")
-            yield Input(placeholder="DELETE or QUEUE", id="delete-confirmation")
+            yield Static(
+                "Type QUEUE to queue all members:" if self.ordinary
+                else "Type DELETE for local deletion, or QUEUE to queue all members:"
+            )
+            yield Input(
+                placeholder="QUEUE" if self.ordinary else "DELETE or QUEUE",
+                id="delete-confirmation",
+            )
             yield Static("", id="delete-status")
             with Horizontal(id="delete-actions"):
-                yield Button("Permanently delete", id="delete-confirm", variant="error", compact=True, disabled=True)
+                yield Button(
+                    "Local delete unavailable" if self.ordinary else "Permanently delete",
+                    id="delete-confirm", variant="error", compact=True,
+                    disabled=True,
+                )
                 yield Button("Queue clones", id="delete-queue", variant="warning", compact=True, disabled=True)
                 yield Button("Cancel", id="delete-cancel", compact=True)
 
@@ -168,9 +180,14 @@ class CloneDeleteScreen(ModalScreen[bool]):
             try:
                 preview = _preview(registry, self.set_name, self.anchor, self.staging_name)
                 original = original_name(self.anchor.name)
-                if original is None:
-                    raise CloneError("Only a quarantined regular file can be permanently deleted.")
-                _check_original_conflicts(registry, self.set_name, preview, original)
+                if self.ordinary != (original is None):
+                    raise CloneError("The selected file type changed; review again.")
+                if self.ordinary:
+                    clone_delete.inspect_deletion(
+                        registry, self.set_name, preview.member_number, preview.path, ordinary=True
+                    )
+                else:
+                    _check_original_conflicts(registry, self.set_name, preview, original)
                 members = registry.members(self.set_name)
                 self.preview = preview
             finally:
@@ -180,7 +197,8 @@ class CloneDeleteScreen(ModalScreen[bool]):
             return
         self.query_one("#delete-details", Static).update(Text(
             f"Selected: {self.anchor.directory.root / self.anchor.name}\n"
-            f"Temporary quarantine name: {self.anchor.directory.root / self.staging_name}\n"
+            f"{'Temporary staging name' if self.ordinary else 'Temporary quarantine name'}: "
+            f"{self.anchor.directory.root / self.staging_name}\n"
             f"Size: {self.preview.info.st_size:,} bytes. If interrupted, check both names.\n"
             "Queueing includes these members:\n" + "\n".join(
                 f"  {member['drive_name']} [{member['drive_id'][:8]}]: "
@@ -191,7 +209,8 @@ class CloneDeleteScreen(ModalScreen[bool]):
     @on(Input.Changed, "#delete-confirmation")
     def confirmation_changed(self) -> None:
         self.query_one("#delete-confirm", Button).disabled = (
-            self.running or self.preview is None or self.query_one("#delete-confirmation", Input).value != "DELETE"
+            self.ordinary or self.running or self.preview is None
+            or self.query_one("#delete-confirmation", Input).value != "DELETE"
         )
         self.query_one("#delete-queue", Button).disabled = (
             self.running or self.preview is None or self.query_one("#delete-confirmation", Input).value != "QUEUE"
@@ -199,7 +218,7 @@ class CloneDeleteScreen(ModalScreen[bool]):
 
     @on(Button.Pressed, "#delete-confirm")
     def confirm(self) -> None:
-        if (self.running or self.preview is None
+        if (self.ordinary or self.running or self.preview is None
                 or self.query_one("#delete-confirmation", Input).value != "DELETE"):
             return
         self.running = True
@@ -245,7 +264,7 @@ class CloneDeleteScreen(ModalScreen[bool]):
                     deletion_id = clone_delete.queue_deletion(
                         registry, self.set_name, preview.member_number, preview.path, progress,
                         expected_member=preview.member_key, expected_stat=preview.info,
-                        expected_members=preview.members,
+                        expected_members=preview.members, ordinary=self.ordinary,
                     )
             finally:
                 registry.close()
