@@ -102,6 +102,7 @@ class TreePropagationPreview:
     manifest: str
     digest: str
     files: tuple[str, ...]
+    directories: tuple[str, ...]
     description: str
 
 
@@ -131,18 +132,29 @@ def _preview_tree(registry: CloneRegistry, set_name: str, anchor: RenameAnchor,
         for record in (json.loads(line) for line in manifest.splitlines() if line)
         if record[0] == "file"
     )
+    directory_paths = clone_directory._tree_directories(
+        PurePosixPath(path),
+        (
+            record[1]
+            for record in (json.loads(line) for line in manifest.splitlines() if line)
+            if record[0] == "dir"
+        ),
+    )
+    directories = tuple(item.as_posix() for item in directory_paths)
     targets = [
         f"  {m['drive_name']} [{m['drive_id'][:8]}]: {m['root'] or '(not mapped)'} / {m['relative_path']}"
         for m in members if (m["drive_id"], m["relative_path"]) != key
     ]
     description = (
-        f"Source tree: {root / path}\n{len(files):,} files; tree SHA-256: {digest}\n\n"
-        "Files to queue:\n" + "\n".join(f"  {item}" for item in files) +
+        f"Source tree: {root / path}\n{len(files):,} files, {len(directories):,} directories; "
+        f"tree SHA-256: {digest}\n\n"
+        "Directories to queue:\n" + "\n".join(f"  {item}" for item in directories) +
+        "\n\nFiles to queue:\n" + "\n".join(f"  {item}" for item in files) +
         "\n\nTargets for separate confirmation under Jobs:\n" + "\n".join(targets) +
         "\n\nQueueing changes no files. Target extras are left in place; different files are not overwritten. "
-        "Empty directories cannot be preserved by file jobs and are refused."
+        "Directories and files are separately confirmed when their jobs are applied."
     )
-    return TreePropagationPreview(number, key, snapshot, path, manifest, digest, files, description)
+    return TreePropagationPreview(number, key, snapshot, path, manifest, digest, files, directories, description)
 
 
 class CloneDirectoryQueueScreen(ModalScreen[int]):
@@ -173,7 +185,7 @@ class CloneDirectoryQueueScreen(ModalScreen[int]):
                 yield Static("Verifying the source tree...", id="tree-queue-details")
             yield Static("", id="tree-queue-status")
             with Horizontal(id="tree-queue-actions"):
-                yield Button("Queue files", id="tree-queue-confirm", variant="warning", compact=True, disabled=True)
+                yield Button("Queue tree", id="tree-queue-confirm", variant="warning", compact=True, disabled=True)
                 yield Button("Pause", id="tree-queue-pause", compact=True, disabled=True)
                 yield Button("Cancel", id="tree-queue-cancel", compact=True)
 
@@ -242,7 +254,8 @@ class CloneDirectoryQueueScreen(ModalScreen[int]):
             now = time.monotonic()
             if now - last_report >= 5:
                 self.app.call_from_thread(
-                    self._queue_status, "Still verifying the tree; no target files have been changed..."
+                    self._queue_status,
+                    "Still verifying the tree; no target files or directories have been changed..."
                 )
                 last_report = now
 
@@ -264,7 +277,7 @@ class CloneDirectoryQueueScreen(ModalScreen[int]):
             return
         except TreeQueuePaused:
             if not worker.is_cancelled:
-                self.app.call_from_thread(self._error, "Paused; no tree file jobs were queued.")
+                self.app.call_from_thread(self._error, "Paused; no tree jobs were queued.")
             return
         except (CloneError, sqlite3.Error, OSError) as exc:
             if not worker.is_cancelled:

@@ -275,10 +275,52 @@ def test_browser_copy_outside_directory_into_clone(browser_copy_environment):
         assert (roots[0] / "event" / "photo.jpg").read_bytes() == b"outside photo"
         assert (roots[0] / "event" / "nested" / "raw.jpg").read_bytes() == b"outside raw"
         assert (source_dir / "event" / "photo.jpg").read_bytes() == b"outside photo"
-        assert {job["path"] for job in clone_queue.jobs(registry)} == {
+        assert {job["path"] for job in clone_queue.jobs(registry) if job["kind"] == "file"} == {
             "event/photo.jpg",
             "event/nested/raw.jpg",
         }
+    finally:
+        registry.close()
+
+
+def test_browser_copy_empty_directory_tree_into_clone(browser_copy_environment):
+    registry_path, source_dir, roots = browser_copy_environment
+    (source_dir / "empty-only" / "nested" / "leaf").mkdir(parents=True)
+
+    async def exercise():
+        app = DsyncApp(registry_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.click("#browse")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            pane = list(app.screen.query(DirectoryPane))[0]
+            pane.query_one(".directory-entries").highlighted = next(
+                i for i, entry in enumerate(pane.entries) if entry[0] == "empty-only"
+            )
+            await pilot.pause()
+            await pilot.click(pane.query_one(".copy-to-other"))
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert isinstance(app.screen, CloneCopyScreen)
+            assert "0 regular file(s)" in str(app.screen.query_one("#clone-copy-details", Static).content)
+            await pilot.click("#clone-copy-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert isinstance(app.screen, BrowserScreen)
+
+    asyncio.run(exercise())
+    registry = CloneRegistry(registry_path)
+    try:
+        assert (roots[0] / "empty-only" / "nested" / "leaf").is_dir()
+        jobs = clone_queue.jobs(registry)
+        assert {job["path"] for job in jobs} == {
+            "empty-only", "empty-only/nested", "empty-only/nested/leaf"
+        }
+        assert all(job["kind"] == "directory" for job in jobs)
+        for job in jobs:
+            assert clone_queue.apply_job(registry, job["id"]) == 0
+        assert (roots[1] / "empty-only" / "nested" / "leaf").is_dir()
+        assert (source_dir / "empty-only" / "nested" / "leaf").is_dir()
     finally:
         registry.close()
 
@@ -416,7 +458,7 @@ def test_bulk_clone_copy_outside_directories(browser_copy_environment):
     try:
         assert (roots[0] / "event-a" / "photo.jpg").read_bytes() == b"event-a"
         assert (roots[0] / "event-b" / "photo.jpg").read_bytes() == b"event-b"
-        assert {job["path"] for job in clone_queue.jobs(registry)} == {
+        assert {job["path"] for job in clone_queue.jobs(registry) if job["kind"] == "file"} == {
             "event-a/photo.jpg",
             "event-b/photo.jpg",
         }

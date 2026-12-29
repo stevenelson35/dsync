@@ -238,13 +238,15 @@ def test_directory_manifest_rejects_symlinks_and_metadata(directory_environment,
         clone_directory.start_directory_move(registry, "Photos", 1, "event", "archive")
 
 
-def _queue_tree(registry, expected=None):
-    member, _, manifest, digest, _ = clone_directory.inspect_tree_propagation(registry, "Photos", 1, "event")
+def _queue_tree(registry, expected=None, relative="event"):
+    member, _, manifest, digest, _ = clone_directory.inspect_tree_propagation(
+        registry, "Photos", 1, relative
+    )
     members = tuple((m["drive_id"], m["relative_path"], m["root"]) for m in registry.members("Photos"))
     if expected is not None:
         manifest, digest = expected
     return clone_directory.queue_tree_propagation(
-        registry, "Photos", 1, "event", expected_manifest=manifest, expected_digest=digest,
+        registry, "Photos", 1, relative, expected_manifest=manifest, expected_digest=digest,
         expected_member=(member["drive_id"], member["relative_path"]), expected_members=members,
     )
 
@@ -255,7 +257,8 @@ def test_queue_tree_uses_separately_confirmed_file_jobs(directory_environment):
     (roots[1] / "photos" / "event" / "photo.jpg").unlink()
     (roots[1] / "photos" / "event" / "raw" / "camera.bin").unlink()
     jobs = _queue_tree(registry)
-    assert len(jobs) == 2
+    assert sum(clone_queue.describe_job(registry, job)["kind"] == "file" for job in jobs) == 2
+    assert sum(clone_queue.describe_job(registry, job)["kind"] == "directory" for job in jobs) == 2
     assert not (roots[1] / "photos" / "event" / "photo.jpg").exists()
     for job in jobs:
         assert clone_queue.apply_job(registry, job) == 0
@@ -278,18 +281,114 @@ def test_queue_tree_preserves_conflicting_files_and_offline_targets(directory_en
     assert clone_queue.apply_job(registry, photo) == 0
 
 
-def test_queue_tree_rejects_empty_directories_and_changed_contents(directory_environment):
+def test_queue_tree_preserves_empty_directories_and_rejects_changed_contents(directory_environment):
     registry, roots = directory_environment
     source = roots[0] / "photos" / "event"
     (source / "empty").mkdir()
-    with pytest.raises(CloneError, match="empty directories"):
-        clone_directory.inspect_tree_propagation(registry, "Photos", 1, "event")
-    (source / "empty").rmdir()
     _, _, manifest, digest, _ = clone_directory.inspect_tree_propagation(registry, "Photos", 1, "event")
     (source / "photo.jpg").write_bytes(b"changed")
     with pytest.raises(CloneError, match="changed since preview"):
         _queue_tree(registry, (manifest, digest))
-    assert not clone_queue.jobs(registry)
+    (source / "photo.jpg").write_bytes(b"photo data")
+    jobs = _queue_tree(registry)
+    empty_job = next(
+        job for job in jobs
+        if clone_queue.describe_job(registry, job)["kind"] == "directory"
+        and clone_queue.describe_job(registry, job)["path"] == "event/empty"
+    )
+    assert clone_queue.apply_job(registry, empty_job) == 0
+    assert (roots[1] / "photos" / "event" / "empty").is_dir()
+
+
+def test_queue_tree_creates_empty_only_trees_and_resumes_after_interruption(directory_environment, monkeypatch):
+    registry, roots = directory_environment
+    source = roots[0] / "photos" / "empty-only"
+    (source / "nested" / "leaf").mkdir(parents=True)
+    jobs = _queue_tree(registry, relative="empty-only")
+    assert all(clone_queue.describe_job(registry, job)["kind"] == "directory" for job in jobs)
+    leaf_job = next(
+        job for job in jobs if clone_queue.describe_job(registry, job)["path"] == "empty-only/nested/leaf"
+    )
+    parent_jobs = [
+        job for job in jobs if clone_queue.describe_job(registry, job)["path"] != "empty-only/nested/leaf"
+    ]
+    for job in parent_jobs:
+        assert clone_queue.apply_job(registry, job) == 0
+    target_root = roots[1] / "photos"
+    original_fsync = os.fsync
+
+    def interrupt_fsync(_fd):
+        raise OSError("simulated interruption")
+
+    monkeypatch.setattr(os, "fsync", interrupt_fsync)
+    with pytest.raises(CloneError, match="simulated interruption"):
+        clone_queue.apply_job(registry, leaf_job)
+    assert (target_root / "empty-only" / "nested" / "leaf").is_dir()
+    assert next(row for row in clone_queue.targets(registry, leaf_job)
+                if row["member_path"] == "photos")["status"] == "pending"
+
+    monkeypatch.setattr(os, "fsync", original_fsync)
+    assert clone_queue.apply_job(registry, leaf_job) == 0
+    assert all((root / "photos" / "empty-only" / "nested" / "leaf").is_dir() for root in roots[1:])
+
+
+def test_directory_jobs_round_trip_portable(directory_environment, tmp_path):
+    registry, roots = directory_environment
+    (roots[0] / "photos" / "parent" / "tree" / "nested" / "leaf").mkdir(parents=True)
+    _queue_tree(registry, relative="parent/tree")
+    definitions = tmp_path / "sets.json"
+    jobs_file = tmp_path / "jobs.json"
+    registry.export_file(definitions)
+    clone_queue.export_jobs(registry, jobs_file)
+
+    imported = CloneRegistry(tmp_path / "imported.sqlite3")
+    try:
+        imported.import_file(definitions)
+        clone_queue.import_jobs(imported, jobs_file)
+        jobs = clone_queue.jobs(imported)
+        assert [job["path"] for job in jobs] == [
+            "parent", "parent/tree", "parent/tree/nested", "parent/tree/nested/leaf"
+        ]
+        assert all(job["kind"] == "directory" for job in jobs)
+        assert all(job["pending"] == job["targets"] == 2 for job in jobs)
+    finally:
+        imported.close()
+
+
+def test_directory_job_requires_reviewed_parent_jobs(directory_environment):
+    registry, roots = directory_environment
+    (roots[0] / "photos" / "parent" / "tree").mkdir(parents=True)
+    jobs = _queue_tree(registry, relative="parent/tree")
+    parent_job = next(job for job in jobs if clone_queue.describe_job(registry, job)["path"] == "parent")
+    tree_job = next(job for job in jobs if clone_queue.describe_job(registry, job)["path"] == "parent/tree")
+    target_parent = roots[1] / "photos" / "parent"
+
+    with pytest.raises(CloneError, match="Cannot create queued directory"):
+        clone_queue.apply_job(registry, tree_job)
+    assert not target_parent.exists()
+    assert clone_queue.apply_job(registry, parent_job) == 0
+    assert clone_queue.apply_job(registry, tree_job) == 0
+    assert (target_parent / "tree").is_dir()
+
+
+def test_directory_job_refuses_file_or_symlink_destination(directory_environment, tmp_path):
+    registry, roots = directory_environment
+    (roots[0] / "photos" / "event" / "empty").mkdir()
+    jobs = _queue_tree(registry)
+    job = next(
+        job for job in jobs if clone_queue.describe_job(registry, job)["kind"] == "directory"
+        and clone_queue.describe_job(registry, job)["path"] == "event/empty"
+    )
+    conflict = roots[1] / "photos" / "event" / "empty"
+    conflict.write_text("keep")
+    with pytest.raises(CloneError, match="Cannot create queued directory"):
+        clone_queue.apply_job(registry, job)
+    assert conflict.read_text() == "keep"
+    conflict.unlink()
+    os.symlink(tmp_path / "outside", conflict)
+    with pytest.raises(CloneError, match="Cannot create queued directory"):
+        clone_queue.apply_job(registry, job)
+    assert conflict.is_symlink()
 
 
 def test_queue_tree_rolls_back_all_jobs_if_one_insert_fails(directory_environment, monkeypatch):

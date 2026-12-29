@@ -22,6 +22,7 @@ from .clones import CloneError, CloneRegistry
 class JobSummary:
     job_id: str
     path: str
+    kind: str
     pending: int
     targets: int
     cancelled: bool
@@ -43,6 +44,7 @@ class JobPreview:
     set_id: str
     set_name: str
     path: str
+    kind: str
     size: int
     digest: str
     source_drive: str
@@ -66,17 +68,19 @@ def _preview(registry: CloneRegistry, job_id: str) -> JobPreview:
     ).fetchone()[0]
     if len(targets) != expected:
         raise CloneError("A queued target is no longer in the clone set; review the job before applying.")
-    return JobPreview(job["id"], job["set_id"], job["name"], job["path"], job["size"], job["digest"],
+    return JobPreview(job["id"], job["set_id"], job["name"], job["path"], job["kind"], job["size"], job["digest"],
                       job["source_drive"], job["source_name"], job["source_member"], source["root"], targets,
                       bool(job["cancelled"]))
 
 
 def _describe(preview: JobPreview, *, pending_only: bool = False) -> Text:
+    operation = f"{preview.kind.capitalize()}: {preview.set_name} / {preview.path}\n"
+    if preview.kind == "file":
+        operation += f"Size: {preview.size:,} bytes\nSHA-256: {preview.digest}\n"
     result = Text(
         f"Job {preview.job_id}\n"
         f"Status: {'cancelled' if preview.cancelled else 'active'}\n"
-        f"File: {preview.set_name} / {preview.path} ({preview.size:,} bytes)\n"
-        f"SHA-256: {preview.digest}\n"
+        f"{operation}"
         f"Source: {preview.source_name} [{preview.source_drive[:8]}]\n"
         f"  {preview.source_root or '(not mapped)'} / {preview.source_member}\n\n"
         f"{'Pending targets' if pending_only else 'Targets'}:\n"
@@ -108,11 +112,12 @@ class ConfirmApplyScreen(ModalScreen[bool]):
 
     def compose(self) -> ComposeResult:
         with Vertical(id="apply-dialog"):
-            yield Static("Review pending targets before copying")
+            yield Static("Review pending targets before applying")
             with VerticalScroll(id="apply-preview"):
                 yield Static(_describe(self.preview, pending_only=True))
                 yield Static(
-                    "Copy to available targets? Different files will not be overwritten. "
+                    "Apply to available targets? Different files will not be overwritten; "
+                    "directory paths must not be symlinks or files. "
                     "Offline targets remain pending."
                 )
             with Horizontal(id="apply-actions"):
@@ -147,10 +152,11 @@ class ConfirmBulkApplyScreen(ModalScreen[bool]):
 
     def compose(self) -> ComposeResult:
         with Vertical(id="bulk-apply-dialog"):
-            yield Static(Text(f"Review {len(self.previews):,} pending job(s) before copying"))
+            yield Static(Text(f"Review {len(self.previews):,} pending job(s) before applying"))
             with VerticalScroll(id="bulk-apply-preview"):
                 yield Static(
-                    "Only the jobs shown below will be applied. Different files are not overwritten. "
+                    "Only the jobs shown below will be applied. Different files are not overwritten; "
+                    "directory paths must not be symlinks or files. "
                     "Offline targets remain pending. The batch stops at the first error; earlier copies remain."
                 )
                 details = Text()
@@ -193,7 +199,7 @@ class ConfirmCancelJobScreen(ModalScreen[bool]):
             yield Static("Review propagation job cancellation")
             with VerticalScroll(id="cancel-job-preview"):
                 yield Static(
-                    "Cancel all remaining targets? Completed copies and partial files remain. "
+                    "Cancel all remaining targets? Completed copies and created directories remain. "
                     "Other computers are unchanged until they import a new cancellation snapshot."
                 )
                 yield Static(_describe(self.preview))
@@ -278,7 +284,8 @@ class JobsScreen(Screen):
             registry = CloneRegistry(self.registry_path)
             try:
                 clone_set = registry.get_set(self.set_name)
-                jobs = [JobSummary(row["id"], row["path"], row["pending"], row["targets"], bool(row["cancelled"]))
+                jobs = [JobSummary(row["id"], row["path"], row["kind"], row["pending"],
+                                   row["targets"], bool(row["cancelled"]))
                         for row in clone_queue.jobs(registry) if row["name"] == self.set_name]
                 count = registry.conn.execute(
                     "SELECT COUNT(*) FROM clone_jobs WHERE set_id=?", (clone_set["id"],)
@@ -299,7 +306,8 @@ class JobsScreen(Screen):
         self.query_one("#job-apply-pending", Button).disabled = not any(item.pending for item in jobs)
         options = self.query_one("#jobs-list", OptionList)
         options.add_options([
-            Option(Text(f"{item.path}  ({'cancelled' if item.cancelled else f'{item.pending}/{item.targets} pending'}) "
+            Option(Text(f"{item.kind.capitalize()}: {item.path}  "
+                        f"({'cancelled' if item.cancelled else f'{item.pending}/{item.targets} pending'}) "
                         f"[{item.job_id[:8]}]"))
             for item in jobs
         ])
@@ -367,7 +375,7 @@ class JobsScreen(Screen):
                 for selector in ("#jobs-list", "#job-apply", "#job-cancel", "#job-apply-pending",
                                  "#job-refresh", "#job-back"):
                     self.query_one(selector).disabled = True
-                self._status("Preparing to copy...")
+                self._status("Preparing to apply...")
                 self._apply(preview)
 
         self.app.push_screen(ConfirmApplyScreen(preview), confirmed)
@@ -412,7 +420,7 @@ class JobsScreen(Screen):
                     clone_queue.cancel_job(registry, preview.job_id)
             finally:
                 registry.close()
-            result = "Remaining targets cancelled. Completed copies and partial files remain."
+            result = "Remaining targets cancelled. Completed copies and created directories remain."
         except (CloneError, sqlite3.Error, OSError) as exc:
             result = f"Could not cancel job: {exc}"
         if not worker.is_cancelled:
@@ -453,7 +461,7 @@ class JobsScreen(Screen):
     def _confirm_bulk(self, previews: tuple[JobPreview, ...]) -> None:
         def confirmed(accept: bool) -> None:
             if accept:
-                self._status("Preparing to copy reviewed jobs...")
+                self._status("Preparing to apply reviewed jobs...")
                 self._apply_bulk(previews)
             else:
                 self._finished("No jobs applied.")
@@ -500,9 +508,12 @@ class JobsScreen(Screen):
             return
         except (CloneError, sqlite3.Error, OSError) as exc:
             job = f" at {current.path} [{current.job_id}]" if current is not None else ""
+            partial = ("The current job may have partially copied."
+                       if current is not None and current.kind == "file"
+                       else "The current directory tree may be partially created.")
             result = (f"Stopped after {finished}/{len(previews)} job(s){job}: {exc}. "
                       f"Earlier jobs have {pending_targets} pending target(s). "
-                      "The current job may have partially copied; review remaining jobs.")
+                      f"{partial} Review remaining jobs.")
         if not worker.is_cancelled:
             self.app.call_from_thread(self._finished, "\n".join([*messages, result]))
 

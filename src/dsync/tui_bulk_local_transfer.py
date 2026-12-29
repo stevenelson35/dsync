@@ -97,43 +97,63 @@ class BulkLocalTransferScreen(ModalScreen[bool]):
         copying_directories = copying and bool(self.sources) and all(
             stat.S_ISDIR(source.mode) for source in self.sources
         )
+        if self.clone_mode and copying_directories:
+            description = (
+                "Only the displayed directory trees will be copied into one clone member. Sources remain in place. "
+                "Each completed tree queues file and directory propagation jobs for separate confirmation under "
+                "Jobs. Symlinks, special files, and .dsync metadata are refused. "
+            )
+            outcome = (
+                "Earlier completed trees remain; a failed directory copy may leave a partial or completed "
+                "destination that must be inspected before retrying."
+            )
+        elif self.clone_mode and copying:
+            description = (
+                "Only the displayed regular files will be copied into one clone member. Sources remain in place. "
+                "Each copy is journaled; other members require separate confirmation under Jobs. "
+            )
+            outcome = "Earlier copies remain; interrupted copies can be reviewed and resumed under Copies."
+        elif self.clone_mode:
+            description = (
+                "Only the displayed regular files will be moved within one clone member. "
+                "Each source move is journaled; other members require separate confirmation under Renames. "
+            )
+            outcome = "Earlier completed operations remain; interrupted source jobs can be resumed under Renames."
+        elif copying_directories:
+            description = (
+                "Only the displayed directory trees will be copied, outside clone sets. Sources remain in place. "
+                "Symlinks, special files, and .dsync metadata are refused. A failed copy may leave a partial or "
+                "completed destination. "
+            )
+            outcome = (
+                "Earlier completed operations remain. The batch is not resumable and creates no clone job."
+            )
+        elif copying:
+            description = (
+                "Only the displayed regular files will be copied, outside clone sets. Sources remain in place. "
+                "A failed copy may leave a partial or completed destination. "
+            )
+            outcome = "Earlier completed operations remain. The batch is not resumable and creates no clone job."
+        elif self.sources and self.sources[0].directory.device != self.destination.device:
+            description = (
+                "Only the displayed regular files will be moved across filesystems, outside clone sets. "
+                "Each source is retained until its destination is verified. Ordinary permission bits and "
+                "modification time are preserved when supported; other metadata may not be. "
+            )
+            outcome = (
+                "Earlier moves remain; each file is journaled and interrupted moves can be reviewed under Local moves."
+            )
+        else:
+            description = "Only the displayed entries will be moved, outside clone sets and on the same filesystem. "
+            outcome = "Earlier completed operations remain. The batch is not resumable and creates no clone job."
         with Vertical(id=f"{self.prefix}-dialog", classes="bulk-local-dialog"):
             yield Static(Text(f"Review {len(self.sources):,} marked "
                               f"{'clone' if self.clone_mode else 'local'} {self.operation}(s)"))
             with VerticalScroll(id=f"{self.prefix}-details-scroll", classes="bulk-local-details-scroll"):
-                yield Static((
-                    "Only the displayed regular files will be copied into one clone member. Sources remain in place. "
-                    "Each copy is journaled; other members require separate confirmation under Jobs. "
-                    if self.clone_mode and copying else
-                    "Only the displayed regular files will be moved within one clone member. "
-                    "Each source move is journaled; other members require separate confirmation under Renames. "
-                    if self.clone_mode else
-                    (
-                        "Only the displayed directory trees will be copied, outside clone sets. Sources remain "
-                        "in place. Symlinks, special files, and .dsync metadata are refused. A failed copy may "
-                        "leave a partial or completed destination. "
-                        if copying_directories else
-                        "Only the displayed regular files will be copied, outside clone sets. Sources remain "
-                        "in place. A failed copy may leave a partial or completed destination. "
-                    )
-                    if copying else
-                    "Only the displayed regular files will be moved across filesystems, outside clone sets. "
-                    "Each source is retained until its destination is verified. Ordinary permission bits and "
-                    "modification time are preserved when supported; other metadata may not be. "
-                    if self.sources and self.sources[0].directory.device != self.destination.device else
-                    "Only the displayed entries will be moved, outside clone sets and on the same filesystem. "
-                ) + (
+                yield Static(
                     "Existing destinations are never overwritten. The batch stops at the first error; "
-                    + ("earlier copies remain; interrupted copies can be reviewed and resumed under Copies."
-                       if self.clone_mode and copying else
-                       "earlier completed operations remain; interrupted source jobs can be resumed under Renames."
-                       if self.clone_mode else
-                       "earlier moves remain; each file is journaled and interrupted moves can be reviewed "
-                       "under Local moves."
-                       if not copying and self.sources
-                       and self.sources[0].directory.device != self.destination.device else
-                       "earlier completed operations remain. The batch is not resumable and creates no clone job.")
-                ))
+                    + description + outcome
+                )
                 details = Text()
                 for source in self.sources:
                     details.append(f"From: {source.directory.root / source.name}\n"

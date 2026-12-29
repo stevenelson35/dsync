@@ -67,7 +67,10 @@ def test_browser_queue_tree_requires_confirmation_and_preserves_targets(tmp_path
     registry = CloneRegistry(registry_path)
     try:
         jobs = clone_queue.jobs(registry)
-        assert {job["path"] for job in jobs} == {"event/photo.jpg", "event/raw/image"}
+        assert {job["path"] for job in jobs if job["kind"] == "file"} == {
+            "event/photo.jpg", "event/raw/image"
+        }
+        assert {job["path"] for job in jobs if job["kind"] == "directory"} == {"event", "event/raw"}
         for job in jobs:
             assert clone_queue.apply_job(registry, job["id"]) == 0
         assert (roots[1] / "event" / "raw" / "image").read_bytes() == b"raw"
@@ -164,7 +167,7 @@ def test_browser_queue_tree_pause_rolls_back_partial_job_batch(tmp_path, monkeyp
                 release.set()
             await app.workers.wait_for_complete()
             await pilot.pause()
-            assert "no tree file jobs were queued" in str(app.screen.query_one("#tree-queue-status", Static).content)
+            assert "no tree jobs were queued" in str(app.screen.query_one("#tree-queue-status", Static).content)
 
     asyncio.run(exercise())
     registry = CloneRegistry(registry_path)

@@ -451,14 +451,16 @@ def clones_copy_resume(copy_id: str) -> None:
 
 @clones_app.command("queue-list")
 def clones_queue_list() -> None:
-    """Show queued file propagation jobs."""
+    """Show queued file and directory propagation jobs."""
     registry = _registry()
     try:
         for job in clone_queue.jobs(registry):
-            typer.echo(f"{job['id']}  {job['name']}: {job['path']} ({job['size']:,} bytes; "
+            description = (f"{job['size']:,} bytes" if job["kind"] == "file" else "directory")
+            typer.echo(f"{job['id']}  {job['name']}: {job['kind']} {job['path']} ({description}; "
                        f"{job['pending']}/{job['targets']} pending"
                        f"{'; cancelled' if job['cancelled'] else ''})")
-            typer.echo(f"  Source: {job['source_name']}:{job['source_member']}; SHA-256 {job['digest']}")
+            typer.echo(f"  Source: {job['source_name']}:{job['source_member']}"
+                       + (f"; SHA-256 {job['digest']}" if job["kind"] == "file" else ""))
             for target in clone_queue.targets(registry, job["id"]):
                 typer.echo(f"  {target['drive_name']} [{target['drive_id'][:8]}]:"
                            f"{target['member_path']} - {target['status']}")
@@ -471,25 +473,27 @@ def clones_queue_list() -> None:
 
 @clones_app.command("queue-apply")
 def clones_queue_apply(job_id: str) -> None:
-    """Confirm and copy a queued file to available clone members."""
+    """Confirm and apply a queued file or directory to available clone members."""
     registry = _registry()
     try:
         with clone_queue.job_lock(registry):
             job = clone_queue.describe_job(registry, job_id)
             if job["cancelled"]:
-                typer.echo("This propagation job was cancelled; no files copied.")
+                typer.echo("This propagation job was cancelled; no changes applied.")
                 return
             pending = [row for row in clone_queue.targets(registry, job_id) if row["status"] == "pending"]
             if not pending:
                 typer.echo("No pending targets.")
                 return
-            typer.echo(f"File: {job['name']} / {job['path']} ({job['size']:,} bytes)")
-            typer.echo(f"Source: {job['source_name']}:{job['source_member']}; SHA-256 {job['digest']}")
+            typer.echo(f"{job['kind'].capitalize()}: {job['name']} / {job['path']}"
+                       + (f" ({job['size']:,} bytes)" if job["kind"] == "file" else ""))
+            typer.echo(f"Source: {job['source_name']}:{job['source_member']}"
+                       + (f"; SHA-256 {job['digest']}" if job["kind"] == "file" else ""))
             typer.echo("Pending targets:")
             for target in pending:
                 typer.echo(f"  {target['drive_name']} [{target['drive_id'][:8]}]:{target['member_path']}")
-            if not typer.confirm("Copy the queued file to available targets?", default=False):
-                typer.echo("No files copied.")
+            if not typer.confirm("Apply the queued operation to available targets?", default=False):
+                typer.echo("No changes applied.")
                 return
             remaining = clone_queue.apply_job(registry, job_id, progress=typer.echo)
             if remaining:

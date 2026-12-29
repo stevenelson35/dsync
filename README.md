@@ -169,14 +169,17 @@ deleted, so these suggestions restore copies rather than propagate deletions. Qu
 still require separate confirmations, and changed or conflicting files are not overwritten.
 Select **Jobs** on the dashboard to review and apply jobs, or use
 `dsync clones queue-apply <job-id>`. Applying requires a separate confirmation showing the source
-and pending targets. Conflicting destinations are not overwritten; offline targets remain pending.
-Interrupted jobs can be retried. Directory differences cannot be queued this way.
+and pending targets. Conflicting files are not overwritten; directory jobs refuse symlinks and
+non-directory conflicts while preserving existing directories. Offline targets remain pending.
+Interrupted jobs can be retried.
 In **Jobs**, **Apply pending jobs** previews every currently pending propagation job and its targets
 for one confirmation. Only the jobs shown are applied. The batch stops on the first error; earlier
-copies and any partial progress remain, while offline targets stay pending for a later retry.
+copies, created directories, and any partial progress remain, while offline targets stay pending for
+a later retry.
 To abandon a propagation job, select it under **Jobs** and choose **Cancel job**, or use
 `dsync clones queue-cancel <job-id>`. Review the targets and confirm. Remaining targets are
-cancelled; completed copies and partial files are left untouched. Cancellation does not undo copies.
+cancelled; completed copies, created directories, and partial files are left untouched. Cancellation
+does not undo prior operations.
 
 The browser can create a directory tree after preview and confirmation. It creates directories only
 in the selected location; they are not automatically queued for other clones. Existing final
@@ -256,14 +259,14 @@ then select remaining directories again. A failed partial copy may leave a hidde
 was interrupted, the verified destination and hidden `.dsync-move-<id>.source` tree remain
 reviewable through **Directory moves**.
 
-For an existing directory inside a clone member, **Queue tree** verifies the tree and previews each
-regular file, then queues all files atomically for separate confirmation under **Jobs**. This does
-not copy into the selected member, overwrite different files, or delete extras on targets. File jobs
-cannot preserve empty directories, so trees containing empty directories are refused. Copying an
-outside directory into a clone member, use **Copy to other pane**. It copies only regular files
-and directories, refuses empty-directory-only trees and symlinks, and queues propagation for the
-regular files. **Pause** stops the copy/queue operation at a safe checkpoint. Tree queueing stops at a safe
-checkpoint; a stopped batch queues no files.
+For an existing directory inside a clone member, **Queue tree** verifies the tree and previews its
+directories and regular files, then queues them atomically for separate confirmation under **Jobs**.
+Directory jobs create missing directories without following symlinks or replacing files. This does
+not copy into the selected member, overwrite different files, or delete extras on targets. Copying
+an outside directory into a clone member, use **Copy to other pane**. It copies regular files and
+directories (including empty-directory-only trees), refuses symlinks, and queues propagation for
+both files and directories. **Pause** stops the copy/queue operation at a safe checkpoint. Tree
+queueing stops at a safe checkpoint; a stopped batch queues no jobs.
 
 For a file or directory outside clone sets, **Local copy >** previews and copies it to the
 other pane, including across filesystems. It retains the source, never overwrites a destination,
@@ -437,9 +440,9 @@ For several regular files, mark them and choose **Copy clone marks**. The batch 
 destination, and clone member, then journals each confirmed copy independently. Target propagation
 still requires separate confirmation under **Jobs**. The batch stops at the first error; earlier copies
 remain and an interrupted copy can be resumed under **Copies**. **Pause** stops at a safe checkpoint;
-review any interrupted copy under **Copies**, then select remaining entries again. Marked directories
-are copied as complete trees and regular-file jobs are queued for separate confirmation. Empty
-directories cannot be preserved and are refused.
+review any interrupted copy under **Copies**, then select remaining entries again. Marked directories are copied as complete trees, and file and directory jobs are queued for
+separate confirmation. Empty directories are preserved on other clone members when those jobs are
+applied.
 
 To move a regular file, select it in one pane, open a directory in the same clone member in the other,
 and choose **Move to other pane**. Review and confirm the move; the selected file is moved, not copied,

@@ -86,6 +86,20 @@ def test_queue_rechecks_expected_members_inside_write_transaction(clone_set, tmp
     assert not (roots[1] / "photos" / "new.bin").exists()
 
 
+def test_queue_schema_migrates_existing_file_jobs(clone_set):
+    registry, _ = clone_set
+    registry.conn.executescript("""
+        CREATE TABLE clone_jobs (
+            id TEXT PRIMARY KEY, set_id TEXT NOT NULL REFERENCES clone_sets(id),
+            source_drive TEXT NOT NULL, source_member TEXT NOT NULL,
+            path TEXT NOT NULL, size INTEGER NOT NULL, digest TEXT NOT NULL
+        );
+    """)
+    clone_queue._schema(registry)
+    columns = {row["name"] for row in registry.conn.execute("PRAGMA table_info(clone_jobs)")}
+    assert "kind" in columns
+
+
 def test_queue_refuses_changed_source(clone_set):
     registry, roots = clone_set
     job = clone_queue.add_file(registry, "Photos", 1, "new.bin")
@@ -323,7 +337,7 @@ def test_cancellation_snapshot_requires_acceptance_and_blocks_stale_jobs(clone_s
     clone_queue.cancel_job(registry, job)
     clone_queue.export_jobs(registry, cancelled_export)
     data = json.loads(cancelled_export.read_text())
-    assert data["version"] == 2 and data["cancelled_jobs"] == [job] and data["jobs"] == []
+    assert data["version"] == 3 and data["cancelled_jobs"] == [job] and data["jobs"] == []
 
     other = CloneRegistry(tmp_path / "other" / "state.sqlite3")
     try:

@@ -31,7 +31,8 @@ def _schema(registry: CloneRegistry) -> None:
         CREATE TABLE IF NOT EXISTS clone_jobs (
             id TEXT PRIMARY KEY, set_id TEXT NOT NULL REFERENCES clone_sets(id),
             source_drive TEXT NOT NULL, source_member TEXT NOT NULL,
-            path TEXT NOT NULL, size INTEGER NOT NULL, digest TEXT NOT NULL
+            path TEXT NOT NULL, size INTEGER NOT NULL, digest TEXT NOT NULL,
+            kind TEXT NOT NULL DEFAULT 'file' CHECK (kind IN ('file', 'directory'))
         );
         CREATE TABLE IF NOT EXISTS clone_job_targets (
             id TEXT PRIMARY KEY, job_id TEXT NOT NULL REFERENCES clone_jobs(id),
@@ -43,6 +44,12 @@ def _schema(registry: CloneRegistry) -> None:
             job_id TEXT PRIMARY KEY
         );
     """)
+    columns = {row["name"] for row in registry.conn.execute("PRAGMA table_info(clone_jobs)")}
+    if "kind" not in columns:
+        registry.conn.execute(
+            "ALTER TABLE clone_jobs ADD COLUMN kind TEXT NOT NULL DEFAULT 'file' "
+            "CHECK (kind IN ('file', 'directory'))"
+        )
 
 
 @contextmanager
@@ -95,7 +102,10 @@ def _member(registry: CloneRegistry, set_id: str, drive_id: str, relative: str) 
 
 
 def _insert_job(registry: CloneRegistry, job_id: str, set_id: str, source_drive: str,
-                source_member: str, relative: str, size: int, digest: str) -> None:
+                source_member: str, relative: str, size: int, digest: str, *,
+                kind: str = "file") -> None:
+    if kind not in ("file", "directory"):
+        raise CloneError("Invalid clone propagation job type.")
     members = registry.conn.execute(
         "SELECT drive_id, relative_path FROM members WHERE set_id=?", (set_id,)
     ).fetchall()
@@ -106,8 +116,10 @@ def _insert_job(registry: CloneRegistry, job_id: str, set_id: str, source_drive:
         raise CloneError(f"Job {job_id} was cancelled; it cannot be re-created.")
     clone_conflicts.check_pending_renames(registry, set_id, relative)
     registry.conn.execute(
-        "INSERT INTO clone_jobs VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (job_id, set_id, source_drive, source_member, relative, size, digest),
+        "INSERT INTO clone_jobs "
+        "(id, set_id, source_drive, source_member, path, size, digest, kind) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (job_id, set_id, source_drive, source_member, relative, size, digest, kind),
     )
     registry.conn.executemany(
         "INSERT INTO clone_job_targets VALUES (?, ?, ?, ?, 'pending')",
@@ -161,7 +173,7 @@ def add_file(registry: CloneRegistry, name: str, member_number: int, relative_pa
 def jobs(registry: CloneRegistry) -> list[sqlite3.Row]:
     _schema(registry)
     return registry.conn.execute(
-        """SELECT j.id, s.name, j.path, j.size, m.drive_name AS source_name,
+        """SELECT j.id, s.name, j.path, j.size, j.kind, m.drive_name AS source_name,
                   j.source_member, j.digest,
                   SUM(t.status='pending' AND c.job_id IS NULL) AS pending, COUNT(t.id) AS targets,
                   c.job_id IS NOT NULL AS cancelled
@@ -170,7 +182,11 @@ def jobs(registry: CloneRegistry) -> list[sqlite3.Row]:
              AND m.relative_path=j.source_member
            JOIN clone_job_targets t ON t.job_id=j.id
            LEFT JOIN clone_job_cancellations c ON c.job_id=j.id
-           GROUP BY j.id ORDER BY j.rowid"""
+           GROUP BY j.id
+           ORDER BY CASE WHEN j.kind='directory' THEN 0 ELSE 1 END,
+                    CASE WHEN j.kind='directory'
+                         THEN length(j.path) - length(replace(j.path, '/', '')) ELSE 0 END,
+                    j.rowid"""
     ).fetchall()
 
 
@@ -247,7 +263,7 @@ def export_jobs(registry: CloneRegistry, path: Path) -> None:
         "SELECT job_id FROM clone_job_cancellations ORDER BY job_id"
     )]
     with path.expanduser().open("x", encoding="utf-8") as stream:
-        json.dump({"version": 2, "jobs": exported, "cancelled_jobs": cancelled}, stream, indent=2)
+        json.dump({"version": 3, "jobs": exported, "cancelled_jobs": cancelled}, stream, indent=2)
         stream.write("\n")
         stream.flush()
         os.fsync(stream.fileno())
@@ -260,10 +276,10 @@ def import_jobs(registry: CloneRegistry, path: Path, *, accept_cancellations: bo
         data = json.loads(path.expanduser().read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise CloneError(f"Cannot read job export {path}: {exc}") from exc
-    if (not isinstance(data, dict) or data.get("version") not in (1, 2)
+    if (not isinstance(data, dict) or data.get("version") not in (1, 2, 3)
             or not isinstance(data.get("jobs"), list)):
         raise CloneError("Invalid or unsupported job export.")
-    cancelled = data.get("cancelled_jobs") if data["version"] == 2 else []
+    cancelled = data.get("cancelled_jobs") if data["version"] in (2, 3) else []
     if (not isinstance(cancelled, list)
             or any(not isinstance(item, str) or not re.fullmatch(r"[0-9a-f]{32}", item) for item in cancelled)
             or len(set(cancelled)) != len(cancelled)):
@@ -276,12 +292,17 @@ def import_jobs(registry: CloneRegistry, path: Path, *, accept_cancellations: bo
             raise CloneError("Invalid job in export.")
         values = [item.get(key) for key in ("id", "set_id", "source_drive", "source_member", "path", "size", "digest")]
         job_id, set_id, source_drive, source_member, relative, size, digest = values
+        kind = item.get("kind", "file")
         if not isinstance(job_id, str) or not re.fullmatch(r"[0-9a-f]{32}", job_id):
             raise CloneError("Invalid job ID in export.")
         if not all(isinstance(value, str) and value for value in (set_id, source_drive, source_member, relative)):
             raise CloneError(f"Invalid source or path for job {job_id}.")
         if type(size) is not int or size < 0 or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
             raise CloneError(f"Invalid size or digest for job {job_id}.")
+        if kind not in ("file", "directory") or not isinstance(kind, str):
+            raise CloneError(f"Invalid job type for job {job_id}.")
+        if kind == "directory" and (size != 0 or digest != hashlib.sha256(b"").hexdigest()):
+            raise CloneError(f"Invalid directory job metadata for job {job_id}.")
         _relative(relative)
         _member(registry, set_id, source_drive, source_member)
         target_data = item.get("targets")
@@ -305,8 +326,8 @@ def import_jobs(registry: CloneRegistry, path: Path, *, accept_cancellations: bo
         actual = {(entry[2], entry[3]) for entry in entries}
         if expected != actual or len(actual) != len(entries):
             raise CloneError(f"Target members do not match the clone set for job {job_id}.")
-        validated.append((tuple(values), entries))
-    if any(values[0] in cancelled for values, _ in validated):
+        validated.append((tuple(values), kind, entries))
+    if any(values[0] in cancelled for values, _, _ in validated):
         raise CloneError("A job export cannot contain both a job and its cancellation.")
     try:
         with registry.conn:
@@ -314,22 +335,29 @@ def import_jobs(registry: CloneRegistry, path: Path, *, accept_cancellations: bo
             registry.conn.executemany(
                 "INSERT OR IGNORE INTO clone_job_cancellations VALUES (?)", [(item,) for item in cancelled]
             )
-            for values, entries in validated:
+            for values, kind, entries in validated:
                 if registry.conn.execute(
                     "SELECT 1 FROM clone_job_cancellations WHERE job_id=?", (values[0],)
                 ).fetchone():
                     raise CloneError(f"Job {values[0]} was cancelled locally; refusing stale job export.")
-                existing = registry.conn.execute("SELECT * FROM clone_jobs WHERE id=?", (values[0],)).fetchone()
+                existing = registry.conn.execute(
+                    "SELECT id, set_id, source_drive, source_member, path, size, digest, kind "
+                    "FROM clone_jobs WHERE id=?", (values[0],)
+                ).fetchone()
                 if existing:
                     old_targets = registry.conn.execute(
                         "SELECT id, job_id, drive_id, member_path FROM clone_job_targets WHERE job_id=?",
                         (values[0],),
                     ).fetchall()
-                    if tuple(existing) != values or {tuple(row) for row in old_targets} != set(entries):
+                    if tuple(existing) != (*values, kind) or {tuple(row) for row in old_targets} != set(entries):
                         raise CloneError(f"Conflicting local job {values[0]}.")
                     continue
                 clone_conflicts.check_pending_renames(registry, values[1], values[4])
-                registry.conn.execute("INSERT INTO clone_jobs VALUES (?, ?, ?, ?, ?, ?, ?)", values)
+                registry.conn.execute(
+                    "INSERT INTO clone_jobs "
+                    "(id, set_id, source_drive, source_member, path, size, digest, kind) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (*values, kind)
+                )
                 registry.conn.executemany(
                     "INSERT INTO clone_job_targets VALUES (?, ?, ?, ?, 'pending')", entries
                 )
@@ -495,6 +523,72 @@ def apply_job(registry: CloneRegistry, job_id: str,
     source_root = _member_path(source_member)
     source_info = source_root.stat()
     relative = _relative(job["path"])
+    if job["kind"] not in ("file", "directory"):
+        raise CloneError("Invalid queued propagation job type.")
+    if job["kind"] == "directory":
+        if job["size"] != 0 or job["digest"] != hashlib.sha256(b"").hexdigest():
+            raise CloneError("Invalid queued directory metadata.")
+        try:
+            with _directory(source_root, relative.parts, create=False) as source_fd:
+                source_directory_info = os.fstat(source_fd)
+            for target in targets(registry, job["id"]):
+                if target["status"] != "pending":
+                    continue
+                member = _member(registry, job["set_id"], target["drive_id"], target["member_path"])
+                try:
+                    target_root = _member_path(member)
+                except CloneError as exc:
+                    if progress:
+                        progress(f"Pending {target['drive_name']}: {exc}")
+                    continue
+                if target_root == source_root or target_root in source_root.parents or source_root in target_root.parents:
+                    raise CloneError("Source and destination clone directories overlap.")
+                target_info = target_root.stat()
+                if progress:
+                    progress(f"Creating directory on {target['drive_name']}:{target['member_path']}/{relative}")
+                with _directory(target_root, relative.parts[:-1], create=False) as parent_fd:
+                    try:
+                        os.mkdir(relative.parts[-1], dir_fd=parent_fd)
+                    except FileExistsError:
+                        pass
+                    else:
+                        os.fsync(parent_fd)
+                    target_directory_fd = os.open(
+                        relative.parts[-1], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                        dir_fd=parent_fd,
+                    )
+                    try:
+                        target_directory_info = os.fstat(target_directory_fd)
+                    finally:
+                        os.close(target_directory_fd)
+                current_target_info = target_root.stat()
+                current_source_info = source_root.stat()
+                if (_member_path(member) != target_root or _member_path(source_member) != source_root
+                        or (current_target_info.st_dev, current_target_info.st_ino) !=
+                        (target_info.st_dev, target_info.st_ino)
+                        or (current_source_info.st_dev, current_source_info.st_ino) !=
+                        (source_info.st_dev, source_info.st_ino)):
+                    raise CloneError("A drive changed during directory creation; verify before retrying.")
+                with _directory(source_root, relative.parts, create=False) as source_fd:
+                    if _fingerprint(os.fstat(source_fd)) != _fingerprint(source_directory_info):
+                        raise CloneError(f"Source directory changed during propagation: {source_root / relative}")
+                with _directory(target_root, relative.parts, create=False) as target_fd:
+                    current_directory_info = os.fstat(target_fd)
+                    if (current_directory_info.st_dev, current_directory_info.st_ino) != (
+                        target_directory_info.st_dev, target_directory_info.st_ino
+                    ):
+                        raise CloneError(f"Destination directory changed during propagation: {target_root / relative}")
+                with registry.conn:
+                    registry.conn.execute(
+                        "UPDATE clone_job_targets SET status='completed' WHERE id=?", (target["id"],)
+                    )
+                if progress:
+                    progress(f"Verified directory on {target['drive_name']}:{target['member_path']}/{relative}")
+        except OSError as exc:
+            raise CloneError(f"Cannot create queued directory {relative}: {exc}") from exc
+        return registry.conn.execute(
+            "SELECT COUNT(*) FROM clone_job_targets WHERE job_id=? AND status='pending'", (job["id"],)
+        ).fetchone()[0]
     source = _file_under(source_root, relative)
     if progress:
         progress("Verifying queued source file...")
