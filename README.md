@@ -449,7 +449,8 @@ applied.
 To move a regular file, select it in one pane, open a directory in the same clone member in the other,
 and choose **Move to other pane**. Review and confirm the move; the selected file is moved, not copied,
 and the other members are queued for separate confirmation under **Renames**. Interrupted moves can
-be reviewed and resumed there. The browser does not yet propagate deletions.
+be reviewed and resumed there. Ordinary-file deletion propagation can be queued from **Delete...**
+in the browser and is reviewed separately under **Deletions**.
 Press Escape in the browser or comparison results to return to the dashboard.
 
 Definitions and local path mappings are stored in `~/.local/share/dsync/clones.sqlite3`. Keep this
