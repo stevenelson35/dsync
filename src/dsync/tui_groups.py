@@ -15,6 +15,7 @@ from textual.worker import get_current_worker
 
 from .clone_compare import compare_set
 from .clones import CloneError, CloneRegistry
+from . import clone_reconcile
 from .tui_selection import DsyncCheckbox as Checkbox, DsyncSelectionList as SelectionList
 
 
@@ -91,6 +92,60 @@ class GroupScanCancelled(Exception):
     pass
 
 
+class ConfirmGroupReconcileScreen(ModalScreen[bool]):
+    BINDINGS = [("escape", "cancel", "Cancel")]
+    DEFAULT_CSS = """
+    ConfirmGroupReconcileScreen { align: center middle; }
+    ConfirmGroupReconcileScreen #reconcile-dialog {
+        width: 90%; max-width: 100; height: 80%; max-height: 28;
+        background: $surface; border: solid $primary; padding: 1 2;
+    }
+    ConfirmGroupReconcileScreen #reconcile-details { height: 1fr; }
+    ConfirmGroupReconcileScreen #reconcile-actions { height: auto; }
+    ConfirmGroupReconcileScreen #reconcile-actions Button { margin-right: 1; }
+    """
+
+    def __init__(self, plans: tuple[object, ...]):
+        super().__init__()
+        self.plans = plans
+
+    def compose(self) -> ComposeResult:
+        missing = sum(len(plan.missing_actions) for plan in self.plans)
+        differing = sum(plan.differing for plan in self.plans)
+        conflicts = sum(len(plan.conflict_paths) for plan in self.plans)
+        details = Text(
+            f"{differing:,} differing path(s)\n"
+            f"{missing:,} missing regular-file copy action(s)\n"
+            f"{conflicts:,} conflict(s) or non-missing differences requiring review\n\n"
+        )
+        for plan in self.plans:
+            if plan.differing:
+                details.append(
+                    f"{plan.set_name}: {plan.differing:,} differing; "
+                    f"{len(plan.missing_actions):,} restore; "
+                    f"{len(plan.conflict_paths):,} review\n"
+                )
+        with Vertical(id="reconcile-dialog"):
+            yield Static("Review grouped reconciliation")
+            with VerticalScroll(id="reconcile-details"):
+                yield Static(details)
+                yield Static(
+                    "Only missing regular-file copies will be queued and applied. "
+                    "Conflicting or non-missing differences are left unchanged. "
+                    "No files are deleted."
+                )
+            with Horizontal(id="reconcile-actions"):
+                yield Button("Restore missing copies", id="confirm-reconcile", variant="warning")
+                yield Button("Cancel", id="cancel-reconcile")
+    @on(Button.Pressed, "#confirm-reconcile")
+    def confirm(self) -> None:
+        self.dismiss(True)
+
+    @on(Button.Pressed, "#cancel-reconcile")
+    def action_cancel(self) -> None:
+        self.dismiss(False)
+
+
 class GroupScreen(Screen):
     BINDINGS = [("escape", "back", "Dashboard")]
     DEFAULT_CSS = """
@@ -111,6 +166,7 @@ class GroupScreen(Screen):
         self.group_id: str | None = None
         self.members: tuple[tuple[str, str], ...] = ()
         self.running = False
+        self.reconcile_paused = False
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -130,6 +186,8 @@ class GroupScreen(Screen):
                 yield Checkbox("Full rehash", id="group-full")
                 with Horizontal(classes="group-actions"):
                     yield Button("Compare selected", id="group-compare", compact=True, disabled=True)
+                    yield Button("Check and restore missing", id="group-reconcile", compact=True, disabled=True)
+                    yield Button("Pause", id="group-reconcile-pause", compact=True, disabled=True)
                     yield Button("Back", id="group-back", compact=True)
             with Vertical(id="group-results-column"):
                 yield Static("Comparison results")
@@ -213,9 +271,9 @@ class GroupScreen(Screen):
 
     @on(SelectionList.SelectedChanged, "#group-selection")
     def selection_changed(self) -> None:
-        self.query_one("#group-compare", Button).disabled = (
-            self.running or not self.query_one("#group-selection", SelectionList).selected
-        )
+        selected = bool(self.query_one("#group-selection", SelectionList).selected)
+        self.query_one("#group-compare", Button).disabled = self.running or not selected
+        self.query_one("#group-reconcile", Button).disabled = self.running or not selected
 
     @on(Button.Pressed, "#group-compare")
     def compare_selected(self) -> None:
@@ -229,6 +287,182 @@ class GroupScreen(Screen):
             self.query_one(selector).disabled = True
         self.query_one("#group-results", Static).update("Starting comparison...")
         self._compare(self.group_id, self.members, chosen, self.query_one("#group-full", Checkbox).value)
+
+    @on(Button.Pressed, "#group-reconcile")
+    def reconcile_selected(self) -> None:
+        selected = set(self.query_one("#group-selection", SelectionList).selected)
+        if self.running or not self.group_id or not selected:
+            return
+        chosen = tuple(item for item in self.members if item[0] in selected)
+        self.running = True
+        self.reconcile_paused = False
+        for selector in ("#group-list", "#group-new", "#group-edit", "#group-selection", "#group-select-all",
+                         "#group-clear-all", "#group-full", "#group-compare", "#group-reconcile", "#group-back"):
+            self.query_one(selector).disabled = True
+        self.query_one("#group-reconcile-pause", Button).disabled = True
+        self.query_one("#group-results", Static).update("Checking selected sets...")
+        self._reconcile_preview(self.group_id, self.members, chosen, True)
+
+    @on(Button.Pressed, "#group-reconcile-pause")
+    def pause_reconcile(self) -> None:
+        if self.running:
+            self.reconcile_paused = True
+            self.query_one("#group-reconcile-pause", Button).disabled = True
+            self._status("Pause requested; stopping after the current safe checkpoint.")
+
+    @work(thread=True, exclusive=True, group="group-reconciliation", exit_on_error=False)
+    def _reconcile_preview(self, group_id: str, members: tuple[tuple[str, str], ...],
+                           chosen: tuple[tuple[str, str], ...], full: bool) -> None:
+        worker = get_current_worker()
+        plans = []
+        lines = []
+        try:
+            registry = CloneRegistry(self.registry_path)
+            try:
+                for index, (set_id, name) in enumerate(chosen, 1):
+                    if worker.is_cancelled:
+                        raise GroupScanCancelled()
+                    self.app.call_from_thread(self._status, f"Checking {index}/{len(chosen)}: {name}")
+                    current = tuple((row["id"], row["name"]) for row in registry.group_sets(group_id))
+                    if current != members:
+                        raise CloneError("Group membership changed; reload and reconcile again.")
+                    plan = clone_reconcile.plan_set(registry, name, full=full)
+                    plans.append(plan)
+                    lines.append(
+                        f"{name}: {plan.differing:,} differing; "
+                        f"{len(plan.missing_actions):,} missing-copy; "
+                        f"{len(plan.conflict_paths):,} review"
+                    )
+            finally:
+                registry.close()
+        except GroupScanCancelled:
+            if self.reconcile_paused:
+                self.app.call_from_thread(
+                    self._reconcile_finished,
+                    "",
+                    "Paused. Completed copies and queued jobs remain; rerun reconciliation to resume.",
+                )
+            return
+        except (CloneError, sqlite3.Error, OSError) as exc:
+            if not worker.is_cancelled:
+                self.app.call_from_thread(self._reconcile_error, str(exc))
+            return
+        if not worker.is_cancelled:
+            self.app.call_from_thread(self._show_reconcile_preview, tuple(plans), "\n".join(lines))
+
+    def _show_reconcile_preview(self, plans: tuple[object, ...], summary: str) -> None:
+        missing = sum(len(plan.missing_actions) for plan in plans)
+        conflicts = sum(len(plan.conflict_paths) for plan in plans)
+        self._results(summary)
+        self._status(f"{missing:,} missing-copy action(s); {conflicts:,} conflict(s) require review.")
+        if not missing:
+            self.running = False
+            self._reconcile_finished(
+                summary,
+                "Nothing can be restored automatically; review any conflicting or non-missing differences.",
+            )
+            return
+
+        def confirmed(apply: bool) -> None:
+            if apply:
+                self.reconcile_paused = False
+                self.query_one("#group-reconcile-pause", Button).disabled = False
+                self._reconcile_apply(plans)
+            else:
+                self.running = False
+                self.query_one("#group-reconcile-pause", Button).disabled = True
+                for selector in ("#group-list", "#group-new", "#group-edit", "#group-selection", "#group-select-all",
+                                 "#group-clear-all", "#group-full", "#group-compare", "#group-reconcile", "#group-back"):
+                    self.query_one(selector).disabled = False
+                self.selection_changed()
+                self._status("Reconciliation cancelled; no files changed.")
+
+        self.app.push_screen(ConfirmGroupReconcileScreen(plans), confirmed)
+
+    @work(thread=True, exclusive=True, group="group-reconciliation", exit_on_error=False)
+    def _reconcile_apply(self, plans: tuple[object, ...]) -> None:
+        worker = get_current_worker()
+        lines = []
+        queued = pending = 0
+        try:
+            registry = CloneRegistry(self.registry_path)
+            try:
+                for index, plan in enumerate(plans, 1):
+                    if worker.is_cancelled:
+                        raise GroupScanCancelled()
+                    if self.reconcile_paused:
+                        raise GroupScanCancelled()
+                    self.app.call_from_thread(
+                        self._status,
+                        f"Restoring {index}/{len(plans)}: {plan.set_name}",
+                    )
+
+                    def progress(message: str) -> None:
+                        if worker.is_cancelled:
+                            raise GroupScanCancelled()
+                        if self.reconcile_paused:
+                            raise GroupScanCancelled()
+                        self.app.call_from_thread(self._status, message)
+
+                    current_queued, current_pending = clone_reconcile.apply_plan(
+                        registry, plan, progress=progress
+                    )
+                    queued += current_queued
+                    pending += current_pending
+            finally:
+                registry.close()
+
+            registry = CloneRegistry(self.registry_path)
+            try:
+                for index, plan in enumerate(plans, 1):
+                    if worker.is_cancelled:
+                        raise GroupScanCancelled()
+                    self.app.call_from_thread(
+                        self._status,
+                        f"Verifying {index}/{len(plans)}: {plan.set_name}",
+                    )
+                    comparison = clone_reconcile.verify_set(registry, plan.set_name, full=True)
+                    count = sum(1 for _ in comparison.differences())
+                    lines.append(
+                        f"{plan.set_name}: matching"
+                        if count == 0 else f"{plan.set_name}: {count:,} differing path(s) remain"
+                    )
+            finally:
+                registry.close()
+        except GroupScanCancelled:
+            if self.reconcile_paused:
+                self.app.call_from_thread(
+                    self._reconcile_finished,
+                    "",
+                    "Paused. Completed copies and queued jobs remain; rerun reconciliation to resume.",
+                )
+            return
+        except (CloneError, sqlite3.Error, OSError) as exc:
+            if not worker.is_cancelled:
+                self.app.call_from_thread(
+                    self._reconcile_finished,
+                    "\n".join(lines),
+                    f"Reconciliation stopped: {exc}",
+                )
+            return
+        if not worker.is_cancelled:
+            summary = f"Restored {queued:,} missing-copy job(s); {pending:,} target(s) remain pending."
+            self.app.call_from_thread(self._reconcile_finished, "\n".join(lines), summary)
+
+    def _reconcile_error(self, message: str) -> None:
+        self.running = False
+        self._reconcile_finished("", f"Cannot reconcile: {message}")
+
+    def _reconcile_finished(self, message: str, summary: str) -> None:
+        self.running = False
+        self.query_one("#group-reconcile-pause", Button).disabled = True
+        for selector in ("#group-list", "#group-new", "#group-edit", "#group-selection", "#group-select-all",
+                         "#group-clear-all", "#group-full", "#group-compare", "#group-reconcile", "#group-back"):
+            self.query_one(selector).disabled = False
+        self.selection_changed()
+        if message:
+            self._results(message)
+        self._status(summary)
 
     @work(thread=True, exclusive=True, group="group-comparison", exit_on_error=False)
     def _compare(self, group_id: str, members: tuple[tuple[str, str], ...],
@@ -311,7 +545,7 @@ class GroupScreen(Screen):
     def _finished(self, message: str, summary: str) -> None:
         self.running = False
         for selector in ("#group-list", "#group-new", "#group-edit", "#group-selection", "#group-select-all",
-                         "#group-clear-all", "#group-full", "#group-back"):
+                         "#group-clear-all", "#group-full", "#group-compare", "#group-reconcile", "#group-back"):
             self.query_one(selector).disabled = False
         self.selection_changed()
         self._results(message)

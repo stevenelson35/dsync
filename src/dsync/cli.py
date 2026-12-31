@@ -17,6 +17,7 @@ from . import clone_directory_delete
 from . import clone_discovery
 from . import clone_queue
 from . import clone_rename
+from . import clone_reconcile
 from .clone_compare import compare_set
 from .clones import CloneError, CloneRegistry
 from .compare import compare
@@ -314,6 +315,121 @@ def clones_compare(
             raise typer.Exit(2)
         typer.echo("No differences found during the scans.")
     except (CloneError, sqlite3.Error) as exc:
+        typer.secho(str(exc), fg="red", err=True)
+        raise typer.Exit(1) from exc
+    finally:
+        registry.close()
+
+
+@clones_app.command("reconcile")
+def clones_reconcile(
+    name: str,
+    apply: Annotated[bool, typer.Option(help="Queue and apply missing regular-file copies.")] = False,
+    full: Annotated[bool, typer.Option(help="Rehash all files before reconciliation.")] = True,
+) -> None:
+    """Preview or apply a single-command reconciliation for a clone set."""
+    registry = _registry()
+    try:
+        plan = clone_reconcile.plan_set(registry, name, full=full)
+        typer.echo(
+            f"{name}: {plan.differing:,} differing path(s); "
+            f"{len(plan.missing_actions):,} missing-copy action(s); "
+            f"{len(plan.conflict_paths):,} conflict/action(s) requiring review."
+        )
+        for action in plan.missing_actions[:20]:
+            targets = ", ".join(action.target_names)
+            typer.echo(f"  Restore {action.path} from {action.source_name} to {targets}")
+        if len(plan.missing_actions) > 20:
+            typer.echo(f"  ... and {len(plan.missing_actions) - 20:,} more missing-copy actions")
+        for path in plan.conflict_paths[:20]:
+            typer.echo(f"  Review conflict or non-missing difference: {path}")
+        if len(plan.conflict_paths) > 20:
+            typer.echo(f"  ... and {len(plan.conflict_paths) - 20:,} more conflicts")
+
+        if not apply:
+            typer.echo("Preview only. Add --apply to queue and copy the missing regular files.")
+            if plan.differing:
+                raise typer.Exit(2)
+            return
+        if plan.missing_actions and not typer.confirm(
+            f"Queue and apply {len(plan.missing_actions)} missing-copy job(s)?"
+        ):
+            raise typer.Abort()
+
+        queued, pending = clone_reconcile.apply_plan(registry, plan)
+        typer.echo(f"Queued and applied {queued:,} missing-copy job(s); {pending:,} target(s) remain pending.")
+        comparison = clone_reconcile.verify_set(registry, name, full=full)
+        count = sum(1 for _ in comparison.differences())
+        if count:
+            typer.echo(f"{count:,} differing path(s) remain after reconciliation.")
+            raise typer.Exit(2)
+        typer.echo("Full verification passed: all clone members match.")
+    except (CloneError, sqlite3.Error, OSError) as exc:
+        typer.secho(str(exc), fg="red", err=True)
+        raise typer.Exit(1) from exc
+    finally:
+        registry.close()
+
+
+@clones_app.command("reconcile-group")
+def clones_reconcile_group(
+    group_name: str,
+    apply: Annotated[bool, typer.Option(help="Queue and apply missing regular-file copies.")] = False,
+    full: Annotated[bool, typer.Option(help="Rehash all files before reconciliation.")] = True,
+) -> None:
+    """Preview or reconcile every clone set in a named group."""
+    registry = _registry()
+    try:
+        group = next((row for row in registry.groups() if row["name"] == group_name), None)
+        if group is None:
+            raise CloneError(f"Clone-set group {group_name!r} does not exist.")
+        set_rows = registry.group_sets(group["id"])
+        plans = [clone_reconcile.plan_set(registry, row["name"], full=full) for row in set_rows]
+
+        missing = sum(len(plan.missing_actions) for plan in plans)
+        differing = sum(plan.differing for plan in plans)
+        conflicts = sum(len(plan.conflict_paths) for plan in plans)
+        typer.echo(
+            f"{group_name}: {len(plans):,} set(s); {differing:,} differing path(s); "
+            f"{missing:,} missing-copy action(s); {conflicts:,} conflict/action(s) requiring review."
+        )
+        for plan in plans:
+            if plan.differing:
+                typer.echo(
+                    f"  {plan.set_name}: {plan.differing:,} differing; "
+                    f"{len(plan.missing_actions):,} missing-copy; "
+                    f"{len(plan.conflict_paths):,} review"
+                )
+
+        if not apply:
+            typer.echo("Preview only. Add --apply to queue and copy missing regular files.")
+            if differing:
+                raise typer.Exit(2)
+            return
+        if missing and not typer.confirm(
+            f"Queue and apply {missing} missing-copy job(s) across {len(plans)} set(s)?"
+        ):
+            raise typer.Abort()
+
+        queued = pending = 0
+        for plan in plans:
+            current_queued, current_pending = clone_reconcile.apply_plan(registry, plan)
+            queued += current_queued
+            pending += current_pending
+        typer.echo(f"Queued and applied {queued:,} missing-copy job(s); {pending:,} target(s) remain pending.")
+
+        remaining = []
+        for plan in plans:
+            comparison = clone_reconcile.verify_set(registry, plan.set_name, full=full)
+            count = sum(1 for _ in comparison.differences())
+            if count:
+                remaining.append((plan.set_name, count))
+        if remaining:
+            for name, count in remaining:
+                typer.echo(f"  {name}: {count:,} differing path(s) remain")
+            raise typer.Exit(2)
+        typer.echo("Full verification passed: every selected clone set matches.")
+    except (CloneError, sqlite3.Error, OSError) as exc:
         typer.secho(str(exc), fg="red", err=True)
         raise typer.Exit(1) from exc
     finally:

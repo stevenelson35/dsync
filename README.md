@@ -586,6 +586,32 @@ Applying targets asks for separate confirmation. It checks each file against the
 does not overwrite either name, and leaves missing or offline targets pending. If interrupted before
 the source rename is recorded as complete, review `rename-list` and use `rename-resume <rename-id>`.
 The TUI dashboard's **Renames** button can also review, resume, and apply these jobs with confirmation.
+
+## Reconcile a clone set or group
+
+For a set with missing copies, preview and apply a consolidated reconciliation:
+
+```sh
+uv run dsync clones reconcile "psort inbox 1"
+uv run dsync clones reconcile "psort inbox 1" --apply
+```
+
+The preview reports differing paths, missing-copy actions, and differences that require
+manual review. `--apply` queues and applies only missing regular-file copies, does not
+delete files, leaves conflicts unchanged, and performs a final full verification.
+
+To reconcile every set in a named clone-set group:
+
+```sh
+uv run dsync clones reconcile-group "psort inboxes"
+uv run dsync clones reconcile-group "psort inboxes" --apply
+```
+
+The TUI group screen provides the same flow as **Check and restore missing**. It displays
+frequently updated set and file progress, previews all missing-copy actions and conflicts,
+then requires one confirmation before copying. **Pause** requests a stop at a safe
+checkpoint. Earlier completed copies remain, pending jobs remain retryable, and rerunning
+the reconciliation resumes from the remaining differences.
 Pending renames block conflicting copy and propagation jobs.
 
 To rename or move a directory within a clone member, browse to its parent and select the directory.

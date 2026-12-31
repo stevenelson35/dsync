@@ -6,7 +6,7 @@ import pytest
 from typer.testing import CliRunner
 
 from dsync.cli import app
-from dsync import clone_compare, clone_copy, clone_discovery, clone_queue, clone_rename
+from dsync import clone_compare, clone_copy, clone_discovery, clone_queue, clone_reconcile, clone_rename
 from dsync.clone_compare import compare_set
 from dsync.clones import CloneError, CloneRegistry
 from dsync.inventory import initialize
@@ -634,4 +634,29 @@ def test_compare_stops_if_file_changes_before_hashing(tmp_path, registered_roots
     with pytest.raises(CloneError, match="File changed"):
         compare_set(registry, "Photos")
     assert registry.conn.execute("SELECT COUNT(*) FROM clone_entries").fetchone()[0] == 0
+    registry.close()
+
+
+def test_reconcile_plans_and_applies_missing_regular_files(tmp_path, registered_roots):
+    a, b = registered_roots
+    (a / "photos" / "missing-on-b").write_text("restore me")
+
+    registry = CloneRegistry(tmp_path / "state.sqlite3")
+    registry.create("Photos")
+    for root in (a, b):
+        registry.add_member("Photos", root, root / "photos")
+
+    plan = clone_reconcile.plan_set(registry, "Photos", full=True)
+    assert plan.differing == 1
+    assert len(plan.missing_actions) == 1
+    assert plan.missing_actions[0].path == "missing-on-b"
+    assert not plan.conflict_paths
+
+    queued, pending = clone_reconcile.apply_plan(registry, plan)
+    assert queued == 1
+    assert pending == 0
+    assert (b / "photos" / "missing-on-b").read_text() == "restore me"
+
+    comparison = clone_reconcile.verify_set(registry, "Photos", full=True)
+    assert sum(1 for _ in comparison.differences()) == 0
     registry.close()
