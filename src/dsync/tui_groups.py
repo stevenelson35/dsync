@@ -9,12 +9,13 @@ from textual import on, work
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen, Screen
-from textual.widgets import Button, Checkbox, Footer, Header, Input, OptionList, SelectionList, Static
+from textual.widgets import Button, Footer, Header, Input, OptionList, Static
 from textual.widgets.option_list import Option
 from textual.worker import get_current_worker
 
 from .clone_compare import compare_set
 from .clones import CloneError, CloneRegistry
+from .tui_selection import DsyncCheckbox as Checkbox, DsyncSelectionList as SelectionList
 
 
 class GroupEditor(ModalScreen[str | None]):
@@ -39,7 +40,7 @@ class GroupEditor(ModalScreen[str | None]):
             yield Static("Create or edit a clone-set group")
             yield Input(placeholder="Group name", id="group-name")
             yield Static("Choose the clone sets belonging to this group:")
-            yield SelectionList[str](id="group-editor-sets")
+            yield SelectionList(id="group-editor-sets")
             yield Static("", id="group-editor-status")
             with Horizontal(id="group-editor-actions"):
                 yield Button("Save", id="group-save", compact=True)
@@ -122,7 +123,7 @@ class GroupScreen(Screen):
                     yield Button("Edit", id="group-edit", compact=True, disabled=True)
             with Vertical(id="group-sets-column"):
                 yield Static("Select sets to compare")
-                yield SelectionList[str](id="group-selection")
+                yield SelectionList(id="group-selection")
                 with Horizontal(classes="group-actions"):
                     yield Button("Select all", id="group-select-all", compact=True)
                     yield Button("Clear all", id="group-clear-all", compact=True)

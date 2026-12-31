@@ -920,7 +920,7 @@ def test_difference_bulk_marks_versions_and_queues_after_review(bulk_difference_
             await choose_difference(app, pilot, "second.jpg", "a")
             await pilot.click("#difference-mark")
             assert set(app.screen.marked) == {"first.jpg", "second.jpg"}
-            assert "[x]" in str(app.screen.query_one("#difference-paths", OptionList).get_option_at_index(0).prompt)
+            assert "[✓]" in str(app.screen.query_one("#difference-paths", OptionList).get_option_at_index(0).prompt)
             await pilot.click("#difference-queue-marked")
             assert isinstance(app.screen, ConfirmBulkQueueScreen)
             details = str(app.screen.query_one("#bulk-queue-details", Static).content)
@@ -1080,7 +1080,7 @@ def test_difference_bulk_keeps_marks_across_pages(tmp_path):
             await pilot.click("#difference-previous")
             await app.workers.wait_for_complete()
             await pilot.pause()
-            assert "[x]" in str(app.screen.query_one("#difference-paths", OptionList).get_option_at_index(0).prompt)
+            assert "[✓]" in str(app.screen.query_one("#difference-paths", OptionList).get_option_at_index(0).prompt)
 
     asyncio.run(exercise())
 

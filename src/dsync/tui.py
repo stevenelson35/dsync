@@ -274,7 +274,7 @@ class DirectoryPane(Vertical):
 
     def _entry_label(self, name: str, directory: bool, link: bool) -> Text:
         kind = "[D]" if directory else "[L]" if link else "[F]"
-        return Text(f"{'[x]' if name in self.marked else '[ ]'} {kind} {name}")
+        return Text(f"{'[✓]' if name in self.marked else '[ ]'} {kind} {name}")
 
     def _mark_controls(self) -> None:
         mark = self.query_one(".mark-entry", Button)
@@ -1436,7 +1436,7 @@ class DifferenceScreen(Screen):
         return source if source.kind == "file" and source.digest is not None and source.size is not None else None
 
     def _path_label(self, item: Difference) -> Text:
-        marked = "[x] " if item.path in self.marked else "[ ] "
+        marked = "[✓] " if item.path in self.marked else "[ ] "
         return Text(f"{marked}{item.path}  ({item.present}/{len(self.result.members)}; {item.versions} versions)")
 
     def _mark_controls(self) -> None:
